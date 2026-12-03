@@ -42,3 +42,13 @@ python -m scanmerge3d.studio ~/ScanMergeWorkspace --objectcapture-worker "$PWD/a
 ```
 
 Put each object's original image set in its own folder under the workspace photos directory. Select folder and detail in the Studio, start the native job, then download the USDZ model and JSONL diagnostic log. Jobs share the existing single-worker processing queue. The worker path is a server startup setting, not remotely supplied by the browser. Output remains in the workspace results directory. No browser camera, external cloud, or automatic alignment. This UI does not yet support interactive landmark selection, model masking or persistent reconstruction job history.
+
+## Immutable reviewed object catalogue
+
+After checking the model and independently measured landmarks, publish a version with a meaningful manual review note:
+
+```bash
+python -m scanmerge3d.assets ~/ScanMergeWorkspace machine.usdz landmarks.json --review-note "Checked reference measurements and visible machine surfaces"
+```
+
+This copies the self-contained USDZ or GLB, stores the precise landmark input, checksums, transform, checkpoint diagnostics and reference session UUID under objects/OBJECT_ID/VERSION. The CLI recomputes placement and refuses failed gates. Each version has a new UUID and never replaces an existing version. Studio lists published versions across restarts. This is a local metadata catalogue, not a geometry compositor. The original room model is not masked or modified. The catalogue currently trusts local file formats by extension and does not parse the model archive; no claim of validated asset topology is made.

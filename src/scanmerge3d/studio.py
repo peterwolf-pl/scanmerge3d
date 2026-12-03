@@ -17,6 +17,7 @@ from .registry import Registry
 from .pointcloud import export_capture
 from .cad import read_plan
 from .preview import sample_ply
+from .assets import list_assets
 
 class NetworkRequest(BaseModel):
     reference: str
@@ -121,6 +122,10 @@ def create_app(workspace, objectcapture_worker=None):
             return Response(sample_ply(p),media_type="application/octet-stream")
         except (ValueError,OSError) as exc:
             raise HTTPException(400,str(exc))
+
+    @app.get("/api/assets")
+    def assets():
+        return list_assets(root)
 
     @app.get("/api/photos")
     def list_photos():

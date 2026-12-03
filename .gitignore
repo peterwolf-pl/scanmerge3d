@@ -11,3 +11,7 @@ storage/
 output/
 *.scanmerge
 *.scanmerge/
+
+.build/
+.swiftpm/
+*.xcodeproj/
