@@ -73,3 +73,7 @@ Install `python -m pip install -e '.[test,studio,fusion]'`. The confidence-weigh
 ## High-resolution machine reconstruction
 
 Optional native Apple RealityKit worker: build in apps/macos-objectcapture with SwiftPM. Start Studio with --objectcapture-worker pointing at its executable. Each object uses an independent folder of original still images, producing a textured USDZ. The placement CLI estimates a separately validated similarity transform from explicit paired control landmarks and withheld checkpoints; it does not modify source assets. See docs/OBJECT_CAPTURE.md. RealityKit build and field validation are pending.
+
+## Secure local transfer
+
+Start the separate HTTPS receiver with `python -m scanmerge3d.transfer ~/ScanMergeWorkspace --cert /path/to/cert.pem --key /path/to/key.pem`. The native iOS Transfer to Mac screen supports foreground file-level resume and verified publication. See docs/TRANSFER.md for certificate setup and limits. Native build and device validation are pending.

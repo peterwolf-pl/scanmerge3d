@@ -24,6 +24,7 @@ struct CameraPreview: UIViewRepresentable {
 struct CaptureView: View {
     @StateObject private var capture = CaptureController()
     @State private var label = "Room 01"
+    @State private var showTransfer = false
     @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         VStack(spacing: 12) {
@@ -53,10 +54,14 @@ struct CaptureView: View {
                     .buttonStyle(.bordered)
                     .disabled(!capture.active)
             }
+            Button("Transfer to Mac") { showTransfer = true }
+                .buttonStyle(.bordered)
+                .disabled(capture.active || capture.finishing)
             Text("Export in Files → On My iPhone → ScanMergeCapture. Keep every session independent.")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding()
+        .sheet(isPresented: $showTransfer) { TransferView() }
         .preferredColorScheme(.dark)
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { capture.stop(reason: "app inactive") }
