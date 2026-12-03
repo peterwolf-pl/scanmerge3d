@@ -65,3 +65,7 @@ The Studio now supports a network of up to 100 sessions and a persistent SQLite 
 ## CAD plans and 3D preview
 
 Copy DXF files into the workspace `plans` directory. In Studio, load a plan, toggle layers and use click-to-place to populate marker coordinates. After processing a scan network, inspect sampled aligned clouds in the local WebGL2 viewer. See docs/CAD_VIEWER.md for supported entities, unit overrides and current limitations. Direct DWG import and CAD-to-scan alignment are not implemented.
+
+## Surface reconstruction and optional ICP
+
+Install `python -m pip install -e '.[test,studio,fusion]'`. The confidence-weighted bounded TSDF module creates triangular PLY meshes in explicit metric regions; see docs/FUSION.md. The optional ICP CLI produces review-only correction proposals, validated against original marker observations; see docs/REFINEMENT.md. Neither module modifies source captures or automatically replaces approved transforms.
