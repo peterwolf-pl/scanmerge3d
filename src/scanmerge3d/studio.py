@@ -19,6 +19,7 @@ from .cad import read_plan
 from .preview import sample_ply
 from .assets import list_assets
 from .quality import inspect_capture
+from .scenes import mount_scenes
 
 class NetworkRequest(BaseModel):
     reference: str
@@ -85,6 +86,12 @@ def create_app(workspace, objectcapture_worker=None):
     @app.get("/", response_class=HTMLResponse)
     def home():
         return (Path(__file__).parent / "studio.html").read_text()
+
+    @app.get("/studio-scene.js")
+    def scene_js():
+        return FileResponse(Path(__file__).parent / "studio-scene.js", media_type="application/javascript")
+
+    mount_scenes(app,root)
 
     @app.get("/studio-visual.js")
     def visual_js():
