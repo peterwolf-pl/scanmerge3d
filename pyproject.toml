@@ -10,10 +10,14 @@ requires-python = ">=3.11,<3.14"
 dependencies = ["numpy>=1.26,<3", "opencv-contrib-python-headless>=4.8,<5", "reportlab>=4,<5"]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10"]
+test = ["pytest>=8,<10", "httpx>=0.27,<1", "fastapi>=0.115,<1"]
+studio = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1"]
 
 [project.scripts]
 scanmerge3d = "scanmerge3d.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+scanmerge3d = ["studio.html"]

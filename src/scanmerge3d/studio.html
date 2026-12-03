@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScanMerge3D Studio</title>
+<style>
+*{box-sizing:border-box}body{background:#121416;color:#eee;font:15px system-ui;margin:0}header{padding:24px;border-bottom:1px solid #444}main{max-width:1000px;margin:auto;padding:24px}section{border:1px solid #444;padding:20px;margin-bottom:16px}h1,h2{margin-top:0}h2{font-size:17px}label{display:block;margin:12px 0}select,button{background:#24282b;color:#eee;border:1px solid #777;padding:10px;font:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b8d7c6}a{color:#a7d9ff;margin-right:15px;display:inline-block}small{color:#aaa}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #333}
+</style>
+<header><strong>SCANMERGE 3D / RECONSTRUCTION STUDIO</strong></header>
+<main><section><h2>Capture sessions</h2><p>Copy complete .scanmerge folders into the workspace captures directory.</p><button id="refresh">Refresh sessions</button><table><thead><tr><th>Session</th><th>Frames</th><th>State</th></tr></thead><tbody id="rows"></tbody></table></section>
+<section><h2>Pairwise registration</h2><small>Requires a measured marker registry and three consistent shared tags. This is a feasibility workflow, not global optimization.</small><label>Reference session <select id="target"></select></label><label>Moving session <select id="source"></select></label><button id="run">Register and export</button></section>
+<section><h2>Processing and diagnostics</h2><pre id="status">Ready</pre><div id="files"></div></section></main>
+<script>
+const el=id=>document.getElementById(id);
+async function request(path,opts){const r=await fetch(path,opts);const data=await r.json();if(!r.ok)throw Error(data.detail||r.status);return data}
+async function refresh(){try{const scans=await request('/api/scans');el('rows').replaceChildren();for(const id of ['source','target'])el(id).replaceChildren();for(const s of scans){const tr=document.createElement('tr');for(const v of [s.label||s.name,s.frames??'-',s.error||s.state]){const td=document.createElement('td');td.textContent=v;tr.append(td)}el('rows').append(tr);if(!s.error){for(const id of ['source','target']){const o=document.createElement('option');o.value=s.name;o.textContent=(s.label||'')+' / '+s.name;el(id).append(o)}}}if(el('source').options.length>1)el('source').selectedIndex=1;el('run').disabled=el('source').options.length<2}catch(e){el('status').textContent=e.message}}
+el('refresh').onclick=refresh;
+el('run').onclick=async()=>{el('run').disabled=true;el('refresh').disabled=true;el('files').replaceChildren();try{const j=await request('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:el('source').value,target:el('target').value})});while(true){const s=await request('/api/jobs/'+j.id);el('status').textContent=JSON.stringify(s,null,2);if(['complete','failed'].includes(s.state)){if(s.state==='complete')for(const name of ['target.ply','source-aligned.ply','alignment.json','source.json','target.json']){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}break}await new Promise(r=>setTimeout(r,1000))}}catch(e){el('status').textContent=e.message}finally{el('run').disabled=false;el('refresh').disabled=false}};
+refresh();
+</script></html>

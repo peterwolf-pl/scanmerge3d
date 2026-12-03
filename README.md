@@ -4,7 +4,7 @@ Native iOS capture and local Mac reconstruction for cultural heritage, initially
 
 ## Status
 
-Feasibility build: printable AprilTag 36h11 labels, per-sheet registry, metric rigid registration, native SwiftUI/ARKit RGB/pose/depth/confidence disk recorder, offline multi-view AprilTag corner reconstruction, and streaming colored PLY depth export. Not yet a complete scanner. Native iOS compilation and real device validation are pending; CAD import, native tag detection, optimized depth fusion, global graph, photogrammetry and desktop UI are not implemented.
+Feasibility build: printable AprilTag 36h11 labels, per-sheet registry, metric rigid registration, native SwiftUI/ARKit RGB/pose/depth/confidence disk recorder, offline multi-view AprilTag corner reconstruction, and streaming colored PLY depth export. Not yet a complete scanner. Native iOS compilation and real device validation are pending; CAD import, native tag detection, optimized depth fusion, global graph, photogrammetry and full 3D desktop UI are not implemented.
 
 ## Run on a Mac
 
@@ -53,3 +53,7 @@ Allocate non-overlapping tag ID ranges across sheets in the same project until a
 ## Development
 
 See AGENTS.md and docs/ARCHITECTURE.md. Keep the original data immutable. Never add actual museum scans or floor plans to this public repository.
+
+## Local Studio
+
+Install `python -m pip install -e '.[test,studio]'` and run `python -m scanmerge3d.studio ~/ScanMergeWorkspace`. Open the local interface at port 8765. See docs/STUDIO.md. Capture v2 rotates storage segments without resetting tracking; see docs/CAPTURE_V2.md.
