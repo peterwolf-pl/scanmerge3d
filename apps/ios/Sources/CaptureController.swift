@@ -24,6 +24,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var busy = false
     private var lastTimestamp = -Double.infinity
     private var stopReason = ""
+    private var segmentIndex = 0
+    private var segmentStart: Double?
+    private let segmentDuration = 120.0
+    private let maxSegmentFrames = 240
+    private var segmentFrames = 0
+    @Published private(set) var segmentNumber = 1
     // Initial bounded sampling policy; tune from device benchmarks.
     private let interval = 0.5
     private let minimumFreeBytes: Int64 = 512 * 1024 * 1024
@@ -42,7 +48,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             let id = UUID().uuidString
             let url = docs.appendingPathComponent(id + ".scanmerge", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-            let info = Manifest(schema_version: 1, session_id: id, label: label,
+            let info = Manifest(schema_version: 2, session_id: id, label: label,
                                 created_at: ISO8601DateFormatter().string(from: Date()),
                                 device_model: UIDevice.current.model,
                                 os_version: UIDevice.current.systemVersion,
@@ -52,6 +58,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             root = url
             manifest = info
             frames = 0
+            segmentIndex = 0
+            segmentNumber = 1
+            segmentStart = nil
+            segmentFrames = 0
             lastTimestamp = -.infinity
             busy = false
             active = true
@@ -120,15 +130,24 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         busy = true
         lastTimestamp = frame.timestamp
         let index = frames
+        if let start = segmentStart, frame.timestamp - start >= segmentDuration || segmentFrames >= maxSegmentFrames {
+            segmentIndex += 1
+            segmentNumber = segmentIndex + 1
+            segmentStart = nil
+            segmentFrames = 0
+        }
+        if segmentStart == nil { segmentStart = frame.timestamp }
+        let segment = root.appendingPathComponent(String(format: "segment_%06d", segmentIndex), isDirectory: true)
         writer.async { [weak self] in
             guard let self else { return }
             let result: Result<Void, Error> = Result {
-                try self.persist(frame: frame, root: root, index: index)
+                try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
+                try self.persist(frame: frame, root: segment, index: index)
             }
             DispatchQueue.main.async {
                 self.busy = false
                 switch result {
-                case .success: self.frames += 1
+                case .success: self.frames += 1; self.segmentFrames += 1
                 case .failure(let error):
                     self.stopReason = "error: " + error.localizedDescription
                     if self.active { self.stop(reason: self.stopReason) }

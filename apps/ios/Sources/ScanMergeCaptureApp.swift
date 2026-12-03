@@ -39,7 +39,7 @@ struct CaptureView: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(capture.active || capture.finishing)
             HStack {
-                Text("Frames: \(capture.frames)")
+                Text("Frames: \(capture.frames) | Segment: \(capture.segmentNumber)")
                 Spacer()
                 Text(capture.tracking)
             }.font(.caption.monospaced())

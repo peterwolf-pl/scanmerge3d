@@ -10,6 +10,7 @@ import tempfile
 import cv2
 import numpy as np
 from .capture import projection
+from .layout import frame_directories
 
 VERTEX = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                    ("red", "u1"), ("green", "u1"), ("blue", "u1")])
@@ -63,7 +64,7 @@ def _raster(folder, descriptor, dtype, expected_name):
 def export_capture(root, output, stride=2, min_confidence=2, alignment=None):
     root, output = Path(root), Path(output)
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") not in (1, 2):
         raise ValueError("Unsupported capture schema")
     A = np.eye(4) if alignment is None else np.asarray(alignment, float)
     projection(np.eye(3), A)
@@ -72,7 +73,7 @@ def export_capture(root, output, stride=2, min_confidence=2, alignment=None):
     skipped = 0
     # Keep only one frame and one binary spool in memory/disk at a time.
     with tempfile.TemporaryFile(dir=output.parent) as spool:
-        for folder in sorted(root.glob("frame_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]")):
+        for folder in frame_directories(root, manifest):
             meta = json.loads((folder / "frame.json").read_text())
             if not meta.get("depth") or not meta.get("confidence"):
                 skipped += 1

@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from .markers import dictionary
+from .layout import frame_directories
 
 ARKIT_FROM_CV = np.diag([1., -1., -1., 1.])
 
@@ -88,7 +89,7 @@ def estimate_tag(views, size_m, max_views=60):
 def extract(root, registry):
     root = Path(root)
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") not in (1, 2):
         raise ValueError("Unsupported capture schema")
     if registry.get("family") != "tag36h11":
         raise ValueError("Expected tag36h11 registry")
@@ -104,7 +105,7 @@ def extract(root, registry):
     rejected_frames = []
     frame_count = 0
     previous_timestamp = -float("inf")
-    for folder in sorted(root.glob("frame_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]")):
+    for folder in frame_directories(root, manifest):
         try:
             meta = json.loads((folder / "frame.json").read_text())
             timestamp = float(meta["timestamp_s"])
