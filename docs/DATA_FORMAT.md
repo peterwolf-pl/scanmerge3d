@@ -1,6 +1,6 @@
 # Coordinate and initial observation contract
 
-All 3D positions are right-handed Cartesian coordinates in meters. A transformation T_A_B maps a point in frame B to frame A, using column homogeneous vectors. Matrices are serialized row-major as nested JSON arrays. Python row-vector batches use p @ R.T + t. Building frame convention: X and Y in the floor plane, Z upward. ARKit and OpenCV adapters must explicitly convert their own conventions; no adapter is implemented yet.
+All 3D positions are right-handed Cartesian coordinates in meters. A transformation T_A_B maps a point in frame B to frame A, using column homogeneous vectors. Matrices are serialized row-major as nested JSON arrays. Python row-vector batches use p @ R.T + t. Building frame convention: X and Y in the floor plane, Z upward. ARKit and OpenCV adapters must explicitly convert their own conventions. The initial camera projection adapter is implemented in capture.py; it retains the local ARKit Y-up session frame and does not yet map it to the building Z-up frame.
 
 ## Pairwise registration input (phase 0)
 
@@ -25,3 +25,5 @@ The associated JSON contains family, metric nominal size and nullable measured s
 
 ## Future scan package
 Use a versioned immutable manifest, device calibration, timestamps, camera transforms, RGB originals, depth and confidence, ordered 2D detections, tracking state, checksums and explicit session/segment IDs. Specify exact binary layouts and test on devices before freezing the schema.
+
+The native prototype format is now specified in CAPTURE_V1.md. It is experimental, not a frozen archival schema.

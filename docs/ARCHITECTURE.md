@@ -17,4 +17,4 @@ Accepted for future implementation. Independent buildings, floors, rooms, object
 5. Register independent real scans and validate with independent checkpoints; only then implement global factor graph, ICP, TSDF and texture reconstruction.
 6. Machine photogrammetry, geometry replacement, archival export and tiled viewer.
 
-The repository does not yet contain a native iOS app or end-to-end sensor pipeline. Those are hardware-gated. No actual MKA floor plans or scan data should be pushed to the public repo.
+The repository now contains an XcodeGen native iOS recorder prototype, offline AprilTag multi-view corner extraction, and streaming PLY preview export. The prototype is not yet compiled on iOS or verified against physical captures. Native tag detection, calibration verification and full reconstruction are hardware-gated. See CAPTURE_V1.md. No actual MKA floor plans or scan data should be pushed to the public repo.
