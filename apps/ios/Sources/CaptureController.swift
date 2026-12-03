@@ -47,6 +47,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var motionTimestamp: Double?
     private var lastAttempt = -Double.infinity
     private var surfaceCells: Set<SurfaceCell> = []
+    private var floorCells: Set<FloorCell> = []
     private let cellLimit = 50000
     private let minimumFreeBytes: Int64 = 512 * 1024 * 1024
 
@@ -83,6 +84,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             coveredCells = 0
             coverageCapped = false
             surfaceCells = []
+            floorCells = []
             observedFloorCells = []
             tagCounts = [:]
             guidance = "Move slowly and capture shared tags"
@@ -120,7 +122,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             finishing = false
             return
         }
-        info.state = stopReason.hasPrefix("error:") ? "partial" : "complete"
+        info.state = stopReason.hasPrefix("error:") || frames == 0 ? "partial" : "complete"
         info.frame_count = frames
         info.stop_reason = stopReason
         do {
@@ -139,12 +141,15 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         case .normal: tracking = "Normal"
         case .limited(let reason):
             tracking = "Limited: \(reason)"
+            motionPose = nil; motionTimestamp = nil
             return
         case .notAvailable:
             tracking = "Unavailable"
+            motionPose = nil; motionTimestamp = nil
             return
         @unknown default:
             tracking = "Unknown"
+            motionPose = nil; motionTimestamp = nil
             return
         }
         let pose = frame.camera.transform
@@ -212,10 +217,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             if self.surfaceCells.count >= self.cellLimit {
                                 self.coverageCapped = true; break
                             }
-                            self.surfaceCells.insert(cell)
+                            if self.surfaceCells.insert(cell).inserted {
+                                self.floorCells.insert(FloorCell(x: cell.x, z: cell.z))
+                            }
                         }
                         self.coveredCells = self.surfaceCells.count
-                        self.observedFloorCells = Set(self.surfaceCells.map { FloorCell(x: $0.x, z: $0.z) })
+                        self.observedFloorCells = self.floorCells
                     } else {
                         self.blurredFrames += 1
                         self.guidance = "Low image detail / possible blur"

@@ -80,3 +80,7 @@ Optional native Apple RealityKit worker: build in apps/macos-objectcapture with 
 Start the separate HTTPS receiver with `python -m scanmerge3d.transfer ~/ScanMergeWorkspace --cert /path/to/cert.pem --key /path/to/key.pem`. The native iOS Transfer to Mac screen supports foreground file-level resume and verified publication. See docs/TRANSFER.md for certificate setup and limits. Native build and device validation are pending.
 
 Native tag36h11 detection now uses the pinned AprilTag 3.4.5 C library on recorded frames. See docs/NATIVE_APRILTAG.md. Live IDs are sampled, not a graphical overlay. Native compilation remains pending.
+
+## Intelligent capture
+
+Adaptive keyframes, motion and low-detail guidance, timed fallback, sparse depth coverage preview and native tag observation counts are now implemented in the iOS prototype. The Mac preflight is available in Studio or `python -m scanmerge3d.quality PATH.scanmerge`. See docs/INTELLIGENT_CAPTURE.md. Run `bash apps/ios/test-policy.sh` to verify pure Swift policy logic without ARKit.

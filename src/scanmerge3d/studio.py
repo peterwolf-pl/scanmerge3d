@@ -18,6 +18,7 @@ from .pointcloud import export_capture
 from .cad import read_plan
 from .preview import sample_ply
 from .assets import list_assets
+from .quality import inspect_capture
 
 class NetworkRequest(BaseModel):
     reference: str
@@ -88,6 +89,13 @@ def create_app(workspace, objectcapture_worker=None):
     @app.get("/studio-visual.js")
     def visual_js():
         return FileResponse(Path(__file__).parent / "studio-visual.js", media_type="application/javascript")
+
+    @app.get("/api/scans/{name}/quality")
+    def capture_quality(name: str):
+        try:
+            return inspect_capture(scan(name))
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(400,str(exc))
 
     @app.get("/api/plans")
     def list_plans():
