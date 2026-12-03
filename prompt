@@ -1,0 +1,1147 @@
+# PROJECT: ScanMerge 3D
+## Professional Cultural Heritage Digitization Platform
+
+Act as a principal software architect, senior computer vision engineer, photogrammetry specialist, computational geometry researcher, and cultural heritage digitization expert.
+
+Design and implement a professional-grade modular 3D digitization platform specifically intended for documenting the Museum of Artistic Books in Łódź, Poland.
+
+The museum contains historic interiors, printing workshops, letterpress machines, typesetting equipment, mechanical components, furniture, books, and architectural details.
+
+The primary objective is to achieve the highest practically achievable reconstruction quality using iPhone 15 and iPhone 17 devices, particularly LiDAR-capable Pro models, and Apple Silicon Mac computers.
+
+The current problem is that attempting to scan an entire museum room in a single iPhone scanning session produces excessively large models, memory pressure, tracking drift, and insufficient detail.
+
+Solve this problem through distributed capture, independent scanning sessions, global spatial registration, hierarchical geometry storage, and offline high-quality reconstruction.
+
+Quality, geometric consistency, preservation of original data, and long-term archival value are more important than reconstruction speed.
+
+## 1. Non-negotiable architecture requirements
+
+- Native iOS capture application.
+- macOS reconstruction server.
+- Desktop web-based reconstruction and project management interface.
+- AprilTag fiducial markers exclusively.
+- No browser-based scanning.
+- No PWA capture application.
+- No mandatory cloud services.
+- No mandatory subscriptions.
+- No artificial limits on the number of scans.
+- No requirement to generate a single monolithic mesh.
+- No destructive processing of source data.
+- No fabricated reconstruction results.
+
+The iPhone must act primarily as a professional data acquisition device.
+
+The Mac must perform computationally expensive reconstruction, optimization, registration, texturing, and export.
+
+Support multiple iPhones capturing different parts of the museum simultaneously.
+
+## 2. Technology stack
+
+### Native iOS application
+
+Use:
+
+- Swift.
+- SwiftUI.
+- ARKit.
+- RealityKit.
+- AVFoundation.
+- Metal.
+- Accelerate.
+- Core Image.
+- Core Motion.
+- Native AprilTag 3 C library integrated through a Swift-compatible wrapper.
+
+Detect all hardware capabilities dynamically.
+
+Support iPhone 15 Pro and iPhone 17 Pro LiDAR capture when available.
+
+Provide a native RGB photogrammetry capture mode for devices without LiDAR.
+
+### macOS reconstruction platform
+
+Use:
+
+- Python.
+- FastAPI.
+- Open3D.
+- NumPy.
+- SciPy.
+- OpenCV.
+- SQLite.
+- Native C++ modules where necessary.
+- Ceres Solver for nonlinear optimization.
+- GTSAM or an equivalent factor graph optimization backend.
+- AprilTag 3.
+- Native Swift command-line workers for supported Apple reconstruction APIs.
+
+### Desktop interface
+
+Use:
+
+- React.
+- TypeScript.
+- Vite.
+- Three.js.
+- WebGL2.
+- Web Workers.
+- Spatially indexed geometry streaming.
+
+Do not require an NVIDIA GPU for the default macOS processing pipeline.
+
+Evaluate dependency compatibility with M2 and newer Apple Silicon processors.
+
+Evaluate Apple Object Capture and alternative photogrammetry engines using actual reconstruction benchmarks.
+
+Do not assume that COLMAP dense reconstruction is available natively on Apple Silicon.
+
+Provide interchangeable reconstruction backends.
+
+## 3. Repository structure
+
+```text
+scanmerge-3d/
+├── apps/
+│   ├── ios/
+│   └── desktop-web/
+├── services/
+│   ├── api/
+│   ├── capture-ingestion/
+│   ├── marker-detection/
+│   ├── calibration/
+│   ├── factor-graph/
+│   ├── registration/
+│   ├── lidar-fusion/
+│   ├── photogrammetry/
+│   ├── mesh-reconstruction/
+│   ├── texturing/
+│   ├── gaussian-splatting/
+│   ├── cad-import/
+│   ├── marker-generator/
+│   └── export/
+├── packages/
+│   ├── geometry-core/
+│   ├── coordinate-systems/
+│   ├── scan-format/
+│   └── shared-types/
+├── datasets/
+├── benchmarks/
+├── tests/
+├── scripts/
+├── docs/
+├── AGENTS.md
+└── README.md
+```
+
+## 4. Hierarchical spatial project architecture
+
+Organize every project as a spatial scene graph:
+
+```text
+Museum
+  Building
+    Floor
+      Room
+        Structural geometry
+        Object
+          Object geometry
+          Detail geometry
+        Scan session
+          Capture segment
+            RGB frames
+            Depth frames
+            Camera poses
+            Marker observations
+```
+
+Every component must have:
+
+- Persistent UUID.
+- Parent UUID.
+- Independent coordinate system.
+- Local-to-global transformation.
+- Bounding box.
+- Version history.
+- Source scan references.
+- Reconstruction quality metadata.
+- Resolution metadata.
+- Spatial uncertainty.
+
+Support arbitrarily large projects.
+
+Never load all museum geometry into RAM or GPU memory simultaneously.
+
+Use hierarchical spatial indexing, streaming, octrees, tiled meshes, level-of-detail selection, and bounded caching.
+
+Support independent replacement of room geometry, machine geometry, and small detail regions.
+
+## 5. AprilTag reference network
+
+Use AprilTag tag36h11 as the primary marker family.
+
+Implement a complete marker registry.
+
+Every marker record must contain:
+
+```text
+marker_uuid
+marker_family
+tag_id
+project_id
+building_id
+floor_id
+room_id
+marker_role
+physical_size_mm
+measured_size_mm
+position_xyz
+orientation_quaternion
+pose_covariance
+placement_date
+placement_status
+observations
+control_point_status
+notes
+```
+
+Marker roles:
+
+- Global reference marker.
+- Room reference marker.
+- Transition marker.
+- Object registration marker.
+- Detail registration marker.
+- Independent validation marker.
+
+Prevent duplicate active physical tag IDs within a connected survey network.
+
+Respect the finite capacity of each AprilTag family. For projects exceeding the capacity of tag36h11, implement a validated expansion strategy without introducing ambiguous tag identities.
+
+Support marker sizes from 20 mm to 250 mm.
+
+Generate:
+
+- Printable A4 PDF sheets.
+- SVG files.
+- Individual marker files.
+- Multi-marker rigid boards.
+- Corner-shaped reference boards with markers on different planes.
+- Calibration rulers.
+- Metric scale bars.
+
+All printed markers must include a human-readable ID and their nominal physical dimensions.
+
+Require actual printed marker dimensions to be verified.
+
+Marker size used by pose estimation must match the detector's documented tag boundary convention.
+
+Do not use the outer paper dimensions for pose estimation.
+
+Implement marker placement guidance for museum environments.
+
+Avoid attaching markers directly to historic objects and sensitive surfaces.
+
+Support freestanding marker stands and rigid reference boards.
+
+## 6. CAD floor plan integration
+
+Support DWG and DXF architectural drawings.
+
+Implement DXF import using ezdxf.
+
+Implement DWG conversion through a legally compatible local conversion adapter.
+
+Provide an explicit DXF fallback when DWG conversion is unavailable.
+
+Preserve drawing coordinates, layers, units, and building orientation.
+
+Create a CAD-style marker placement editor.
+
+Allow the user to:
+
+- Place AprilTags on the floor plan.
+- Set mounting height.
+- Set marker orientation.
+- Select a reference wall.
+- Snap to walls and corners.
+- Enter measured coordinates.
+- Enter laser distance measurements.
+- Define floor elevations.
+- Define the building coordinate origin.
+- Add reference scale bars.
+- Lock surveyed control points.
+
+Treat CAD positions as uncertain priors unless independently surveyed.
+
+Never force reconstructed geometry to match inaccurate historical drawings.
+
+Support comparison between historical drawings and actual scanned geometry.
+
+## 7. Native iOS capture modes
+
+Implement four dedicated modes.
+
+### Mode A: Reference Survey
+
+Build the global spatial control network.
+
+Prioritize:
+
+- Camera trajectory.
+- AprilTag corner observations.
+- Multi-marker visibility.
+- Accurate marker pose estimation.
+- Repeated observations from different angles.
+- Tracking quality.
+- Control network connectivity.
+
+Dense reconstruction is optional in this mode.
+
+### Mode B: Room Scan
+
+Capture architectural geometry.
+
+Record:
+
+- LiDAR scene depth.
+- Depth confidence maps.
+- RGB camera frames.
+- ARKit camera poses.
+- Camera intrinsics.
+- Mesh anchors.
+- Gravity direction.
+- Marker observations.
+- Tracking state.
+- Frame timestamps.
+
+Support independent scanning of walls, floors, ceilings, corridors, stairs, and room sections.
+
+Do not require the entire room to be scanned in one session.
+
+### Mode C: Object Scan
+
+Capture individual printing machines and museum objects.
+
+Support:
+
+- Object selection from the project registry.
+- Multiple partial scanning sessions.
+- Full 360-degree capture where physically accessible.
+- Top and lower surface capture.
+- Multiple camera elevations.
+- Detailed RGB photographs.
+- LiDAR geometry.
+- Object-local coordinate systems.
+- Reference markers around the object.
+
+Provide explicit visibility and occlusion monitoring.
+
+The same machine must be reconstructable from multiple independent sessions.
+
+### Mode D: Detail Scan
+
+Capture individual components at maximum practical resolution.
+
+Examples:
+
+- Gears.
+- Printing mechanisms.
+- Manufacturer plates.
+- Engravings.
+- Mechanical assemblies.
+- Decorative elements.
+- Historical damage.
+- Surface details.
+
+Support high-resolution photography with camera-specific calibration.
+
+Do not depend on LiDAR for small details beyond its effective spatial resolution.
+
+Allow external DSLR or mirrorless camera photographs to be imported later.
+
+## 8. Acquisition pipeline
+
+Implement a streaming capture architecture.
+
+Do not accumulate the full scan in iPhone memory.
+
+Write capture data incrementally to persistent storage.
+
+Use bounded frame buffers and asynchronous writer queues.
+
+Capture adaptive keyframes based on:
+
+- Camera translation.
+- Camera rotation.
+- Scene novelty.
+- Feature count.
+- Marker visibility.
+- Depth coverage.
+- Image sharpness.
+- Exposure quality.
+- Tracking quality.
+
+Support high-resolution still images where the native device APIs allow it.
+
+Preserve original camera image files and metadata.
+
+Record the exact relationship between image dimensions, intrinsics, distortion models, camera orientation, and coordinate systems.
+
+Do not assume that high-resolution photographs and ARKit video frames share identical intrinsics or camera poses.
+
+Capture depth as sensor-provided measurements without inventing precision through image upscaling.
+
+Maintain separate raw and smoothed depth channels where supported.
+
+Keep ARKit meshes as supplementary geometry, not the sole reconstruction source.
+
+## 9. Automatic session segmentation
+
+This is a critical feature.
+
+Automatically divide long scanning operations into manageable capture segments and reconstruction submaps.
+
+Use configurable initial thresholds:
+
+- Maximum capture segment duration.
+- Maximum segment file size.
+- Maximum number of keyframes.
+- Memory pressure.
+- Device thermal state.
+- Tracking degradation.
+- Spatial extent.
+
+Suggested initial segment duration: 60-180 seconds.
+
+Do not reset ARKit unnecessarily when creating a new storage segment.
+
+Distinguish between file segmentation, reconstruction submaps, and independent AR tracking sessions.
+
+If a tracking session must restart:
+
+- Save the previous coordinate frame.
+- Preserve shared marker observations.
+- Request overlapping capture.
+- Establish a reliable transformation.
+- Detect failed relocalization.
+- Prevent silent coordinate corruption.
+
+Guide the operator to capture sufficient overlap before ending an independent session.
+
+Allow the user to scan for extended periods without requiring the complete reconstructed model to remain resident on the iPhone.
+
+## 10. Live quality monitoring
+
+Create a minimalist professional scanner interface.
+
+Display:
+
+- Current project.
+- Room or object.
+- Capture segment.
+- Tracking confidence.
+- Detected AprilTags.
+- Shared reference markers.
+- Estimated surface coverage.
+- Image coverage.
+- Image sharpness.
+- Depth confidence.
+- Storage consumption.
+- Available disk space.
+- Thermal state.
+- Upload queue.
+- Scan duration.
+
+Use a visual coverage overlay:
+
+- Green: sufficiently captured.
+- Yellow: additional observations recommended.
+- Red: insufficient observations.
+- Gray: unknown or occluded.
+
+Coverage must be computed from observable data.
+
+Never claim that unseen or inaccessible surfaces have been captured.
+
+Provide warnings for:
+
+- Fast camera movement.
+- Motion blur.
+- Insufficient illumination.
+- Excessive reflections.
+- Tracking loss.
+- Missing shared markers.
+- Insufficient overlap.
+- Poor marker observation angles.
+- Insufficient parallax.
+
+Provide haptic notifications for important quality problems.
+
+## 11. Native scan package
+
+Implement a documented, versioned archival format.
+
+```text
+scan.scanmerge/
+├── manifest.json
+├── device.json
+├── calibration/
+├── trajectory/
+├── markers/
+│   ├── detections.jsonl
+│   └── observations.jsonl
+├── rgb/
+├── high-resolution/
+├── depth/
+├── confidence/
+├── arkit-mesh/
+├── imu/
+├── quality/
+└── checksums.sha256
+```
+
+Store raw capture data independently from reconstruction outputs.
+
+Use lossless compression for depth and confidence data where appropriate.
+
+Support:
+
+- Incremental writing.
+- Crash recovery.
+- Partial package recovery.
+- Resumable uploads.
+- File checksums.
+- Version migration.
+- Immutable source data.
+
+Never discard original photographs merely because a processed texture exists.
+
+## 12. Camera calibration and device consistency
+
+Support separate calibration profiles for each device and camera configuration.
+
+Store:
+
+- Camera model.
+- Focal length.
+- Principal point.
+- Distortion coefficients where available.
+- Image resolution.
+- Lens selection.
+- Calibration uncertainty.
+- Depth-to-RGB alignment.
+- Calibration date.
+
+Implement optional printed calibration boards.
+
+Support calibration verification for each device.
+
+Detect automatic lens switching and changes in image resolution.
+
+Avoid treating iPhone 15 and iPhone 17 observations as if they were produced by identical camera systems.
+
+Provide cross-device reconstruction tests.
+
+## 13. Global spatial optimization
+
+Implement a factor graph representing the complete museum.
+
+Graph variables:
+
+- Camera poses.
+- Scan transformations.
+- Submap transformations.
+- AprilTag poses.
+- Room transformations.
+- Object transformations.
+- Optional photogrammetry scale parameters.
+
+Graph constraints:
+
+- AprilTag corner reprojection.
+- ARKit relative camera motion.
+- LiDAR geometric correspondence.
+- Photogrammetric feature correspondence.
+- Surveyed control points.
+- Measured distances.
+- Gravity direction.
+- Loop closures.
+- Soft CAD priors.
+
+Use robust nonlinear optimization.
+
+Optimize marker observations directly in image space wherever practical.
+
+Do not rely only on averaging independently estimated marker poses.
+
+Support multiple-view bundle adjustment.
+
+Handle planar pose ambiguity.
+
+Use robust loss functions and outlier rejection.
+
+Maintain covariance or uncertainty estimates.
+
+Use SE(3) transformations for metric LiDAR data.
+
+Use Sim(3) where monocular photogrammetric scale requires estimation.
+
+Do not arbitrarily rescale metric datasets.
+
+Define and document the global coordinate convention.
+
+Use meters internally and double precision for optimization.
+
+Convert coordinate systems explicitly between ARKit, OpenCV, CAD, and Three.js.
+
+## 14. Registration pipeline
+
+For each new scan:
+
+1. Validate source data.
+2. Load marker observations.
+3. Identify existing reference network connections.
+4. Calculate initial transformation.
+5. Reject inconsistent marker matches.
+6. Estimate scan overlap.
+7. Perform coarse geometric registration.
+8. Perform robust point-to-plane ICP or GICP.
+9. Add valid constraints to the global factor graph.
+10. Optimize the affected connected components.
+11. Evaluate alignment quality.
+12. Compare against independent validation measurements.
+13. Publish a new reconstruction version.
+
+Do not use ICP to force unrelated surfaces together.
+
+Do not assume repetitive printing machines or similar architectural elements belong to the same location.
+
+Reject ambiguous registration.
+
+Allow manual alignment as a controlled fallback.
+
+Maintain an auditable history of all transformations.
+
+## 15. High-quality LiDAR reconstruction
+
+Implement offline reconstruction from depth images and optimized camera trajectories.
+
+Use sparse voxel block structures or equivalent scalable volumetric representations.
+
+Implement confidence-weighted TSDF integration.
+
+Support configurable voxel resolution.
+
+Initial experimental reconstruction profiles:
+
+- Building structure: 10-20 mm voxels.
+- Rooms and large objects: 5-10 mm voxels.
+- Selected detail regions: experimentally determined resolution.
+
+Voxel resolution must not be presented as actual measurement accuracy.
+
+Use sensor confidence, viewing angle, distance, and observation consistency as integration weights.
+
+Support reintegration after camera trajectory optimization.
+
+Do not rely exclusively on ARKit-generated polygon meshes.
+
+Preserve depth discontinuities and sharp architectural edges where supported by observations.
+
+Avoid excessive smoothing of historic surfaces.
+
+## 16. Photogrammetry reconstruction
+
+Implement interchangeable photogrammetry backends.
+
+Evaluate:
+
+- Apple RealityKit Object Capture.
+- COLMAP sparse reconstruction.
+- Alternative Apple Silicon-compatible dense reconstruction engines.
+- Optional external GPU workers.
+
+Benchmark each backend using real museum-like objects.
+
+Support:
+
+- Feature extraction.
+- Feature matching.
+- Structure from Motion.
+- Bundle adjustment.
+- Multi-view stereo.
+- Dense point cloud reconstruction.
+- Mesh reconstruction.
+- Texture generation.
+
+Use AprilTag observations and calibrated scale references to establish metric scale and global position.
+
+When a backend does not expose camera poses or usable marker correspondences, implement an independently validated registration procedure.
+
+Do not assume that Object Capture output automatically shares the coordinate frame of the original ARKit session.
+
+Support combining high-resolution photogrammetry with lower-resolution LiDAR structural geometry.
+
+## 17. Printing machine reconstruction
+
+Treat each printing machine as an independent museum asset.
+
+Provide a machine workspace with:
+
+- Inventory ID.
+- Machine name.
+- Manufacturer.
+- Production date.
+- Dimensions.
+- Source photographs.
+- Scan sessions.
+- Reconstruction versions.
+- Global spatial placement.
+- Detail models.
+- Notes.
+
+Allow integration with an external museum inventory database through a configurable API adapter.
+
+Keep object metadata independent from geometry.
+
+Implement region replacement.
+
+A high-quality machine reconstruction must be able to replace the lower-resolution representation captured during room scanning.
+
+Prevent duplicated machine surfaces.
+
+Use explicit spatial masks and confidence-based geometry selection.
+
+Do not automatically invent hidden internal machinery.
+
+Distinguish observed, reconstructed, inferred, and missing surfaces.
+
+## 18. Advanced texture processing
+
+Preserve original high-resolution photographs.
+
+Implement:
+
+- Multi-view texture projection.
+- Visibility testing.
+- Occlusion rejection.
+- Viewing-angle weighting.
+- Sharpness weighting.
+- Exposure compensation.
+- Color balancing.
+- UV atlas generation.
+- Seam optimization.
+- Texture baking.
+
+Support multiple texture atlases rather than one extremely large texture.
+
+Generate configurable 2K, 4K, 8K, and higher-resolution tiled textures where supported.
+
+Avoid projecting AprilTag patterns into final textures.
+
+Mask marker regions.
+
+Only replace marker-covered surfaces using valid alternative observations.
+
+If alternative observations are unavailable, explicitly flag those texture regions as missing.
+
+Preserve material appearance and historical patina.
+
+Do not use generative AI to alter historical details in archival models.
+
+## 19. Reflective and difficult surfaces
+
+Historic printing machinery may contain:
+
+- Polished steel.
+- Black painted cast iron.
+- Brass.
+- Glass.
+- Oil-coated surfaces.
+- Fine repeating mechanical patterns.
+
+Implement capture guidance for difficult materials.
+
+Support controlled diffuse lighting and consistent exposure.
+
+Allow optional cross-polarized photographic capture.
+
+Never apply temporary scanning sprays or coatings to museum objects without explicit conservation approval.
+
+Detect unreliable depth and photogrammetric observations.
+
+Provide additional capture recommendations instead of silently generating incorrect surfaces.
+
+## 20. Optional Gaussian Splatting
+
+Implement an experimental visualization-only reconstruction backend.
+
+Use Gaussian Splatting for photorealistic museum walkthroughs.
+
+Keep Gaussian models independent from metric geometry.
+
+Support alignment to the museum coordinate system.
+
+Do not use Gaussian Splatting as a substitute for validated dimensional documentation.
+
+The feature must remain optional and must not block the core reconstruction workflow.
+
+## 21. Desktop reconstruction workspace
+
+Create a professional CAD-inspired interface.
+
+Use a black and dark gray visual theme.
+
+Workspace layout:
+
+- Left panel: project hierarchy.
+- Center: large interactive 3D viewport.
+- Right panel: selected object and reconstruction properties.
+- Bottom panel: synchronized CAD floor plan.
+- Processing panel: reconstruction jobs and diagnostics.
+
+Provide:
+
+- Room isolation.
+- Object isolation.
+- Scan visibility controls.
+- Marker visualization.
+- Camera trajectory visualization.
+- Point cloud mode.
+- Mesh mode.
+- Textured mode.
+- Wireframe mode.
+- Confidence visualization.
+- Residual error heatmaps.
+- Cross-sections.
+- Clipping planes.
+- Measurement tools.
+- Manual transform controls.
+- Before/after reconstruction comparison.
+- Undo and redo.
+
+Use progressive streaming and bounded memory consumption.
+
+Support millions of visible points and large tiled scene datasets without requiring the full source model to be loaded.
+
+## 22. Large model architecture
+
+Implement out-of-core processing.
+
+Use:
+
+- Spatial tiles.
+- Octrees.
+- Memory-mapped datasets where appropriate.
+- Chunked point cloud storage.
+- Independent object meshes.
+- Mesh level-of-detail hierarchies.
+- Compressed visualization assets.
+- GPU memory budgets.
+- Background processing queues.
+
+Maintain three output categories:
+
+1. Archival master.
+2. Working reconstruction.
+3. Optimized visualization.
+
+Support 3D Tiles, tiled GLB, and point cloud streaming formats where appropriate.
+
+Never simplify the archival master solely for viewer performance.
+
+Do not define quality by triangle count alone.
+
+## 23. Accuracy and quality assurance
+
+Calculate:
+
+- AprilTag reprojection error.
+- Marker position residuals.
+- Camera pose uncertainty.
+- Registration fitness.
+- ICP RMSE.
+- Scale error.
+- Loop closure error.
+- Surface consistency.
+- Observation count.
+- Coverage.
+- Independent checkpoint errors.
+
+Display measurement errors in millimeters.
+
+Distinguish:
+
+- Reconstruction resolution.
+- Relative registration precision.
+- Absolute spatial accuracy.
+- Texture resolution.
+- Visual completeness.
+
+Support independent checkpoints excluded from the optimization process.
+
+Use measured reference distances to validate reconstructed dimensions.
+
+Generate quality reports at scan, object, room, floor, and building level.
+
+Do not claim survey-grade or millimeter-level accuracy without independent validation.
+
+## 24. Museum-scale quality targets
+
+Use the following as experimental acceptance targets, not guaranteed device capabilities:
+
+- Local room registration: 5-15 mm residuals.
+- Building-wide independent checkpoints: 10-30 mm error.
+- Large machine geometry: 3-10 mm independently measured error where capture conditions allow.
+- Small details: photogrammetry-based, independently validated.
+
+The system must clearly report when these targets are not met.
+
+Prioritize repeatable validation over optimistic estimates.
+
+## 25. Multi-device operation
+
+Support multiple iPhones connected to a local Mac server.
+
+Use:
+
+- Bonjour/mDNS discovery.
+- Authenticated device pairing.
+- Local network transfers.
+- Resumable uploads.
+- Concurrent capture sessions.
+- Background upload where permitted by iOS.
+- Offline capture.
+- Automatic transfer recovery.
+
+Do not require continuous Wi-Fi connectivity during scanning.
+
+The native application must remain capable of recording data while disconnected.
+
+Automatically resume synchronization after reconnecting.
+
+## 26. Digital preservation
+
+Preserve all original capture data.
+
+Support:
+
+- Project versioning.
+- Immutable raw datasets.
+- Processing provenance.
+- Reconstruction parameter history.
+- SHA-256 checksums.
+- Backup and restoration.
+- Open archival formats.
+- Export of metadata.
+- Long-term migration.
+
+Each final geometry component must be traceable to its original observations.
+
+## 27. Export formats
+
+Support:
+
+- E57.
+- PLY.
+- LAS/LAZ.
+- OBJ.
+- GLB/GLTF.
+- USD/USDZ where appropriate.
+- STL.
+- 3D Tiles.
+- CSV and JSON marker coordinates.
+- Transformation matrices.
+- Camera trajectories.
+- Quality reports.
+
+Allow independent export of:
+
+- Single machine.
+- Machine component.
+- Room.
+- Floor.
+- Entire museum.
+- Raw survey data.
+- Optimized virtual exhibition.
+
+Preserve units, orientation, coordinate metadata, and scale.
+
+## 28. Testing and benchmarks
+
+Create deterministic synthetic datasets.
+
+Include:
+
+- Multiple rooms.
+- Narrow corridors.
+- Doorway transitions.
+- Repetitive machines.
+- Multiple AprilTags.
+- Different marker orientations.
+- Simulated camera drift.
+- Incorrect marker observations.
+- Disconnected scans.
+- Noisy depth maps.
+- Multiple device calibration profiles.
+
+Create automated tests for:
+
+- Marker generation and recognition.
+- Coordinate transformations.
+- Multi-view marker optimization.
+- SE(3) and Sim(3) registration.
+- Scale preservation.
+- Loop closure.
+- Outlier rejection.
+- Scan segmentation.
+- Tracking session resets.
+- Incremental reconstruction.
+- Partial upload recovery.
+- Raw data integrity.
+- Memory limits.
+- Export consistency.
+
+Create stress tests for large spatial datasets.
+
+Measure peak RAM, GPU memory, processing time, storage consumption, and registration accuracy.
+
+## 29. Implementation roadmap
+
+### Phase 0: Technical feasibility
+
+Validate:
+
+- Native AprilTag integration on iOS.
+- ARKit depth recording.
+- Incremental disk writing.
+- High-resolution image capture.
+- macOS reconstruction dependencies.
+- Marker-based registration accuracy.
+- Apple Silicon compatibility.
+
+Produce real benchmark results and architecture decision records.
+
+### Phase 1: Reference network
+
+Implement:
+
+- Project structure.
+- Printable AprilTags.
+- CAD import.
+- Marker placement.
+- Native marker capture.
+- Multi-view marker optimization.
+- Global coordinate system.
+
+### Phase 2: Multi-session scanning
+
+Implement:
+
+- Native LiDAR recording.
+- Automatic segmentation.
+- Local storage.
+- Mac ingestion.
+- Marker-based registration.
+- Shared 3D viewer.
+
+Demonstrate successful reconstruction from multiple independent iPhone sessions.
+
+### Phase 3: Professional geometry
+
+Implement:
+
+- Global optimization.
+- TSDF fusion.
+- ICP refinement.
+- Independent checkpoints.
+- Quality reporting.
+- Geometry streaming.
+
+### Phase 4: High-resolution machine reconstruction
+
+Implement:
+
+- Object capture.
+- Photogrammetry.
+- Texture processing.
+- Region replacement.
+- Detailed machine models.
+
+### Phase 5: Museum-scale production
+
+Implement:
+
+- Multiple floors.
+- Concurrent devices.
+- Large dataset processing.
+- Archival exports.
+- Project versioning.
+- Inventory integration.
+
+### Phase 6: Optional visualization
+
+Implement:
+
+- Photorealistic walkthroughs.
+- Gaussian Splatting.
+- Optimized virtual exhibitions.
+
+## 30. Initial acceptance scenario
+
+The first real-world acceptance test must contain:
+
+- Two adjacent rooms.
+- One connecting doorway.
+- Approximately 20-30 AprilTags.
+- Independent reference measurements.
+- At least six independent room scanning sessions.
+- One historical printing machine.
+- Multiple detailed machine scans.
+- Capture data from two devices if available.
+
+The system must reconstruct both rooms in a consistent metric coordinate system.
+
+The machine must be independently reconstructed at higher resolution and inserted into its correct location.
+
+Adding a new detail scan must not require reconstruction of the entire building.
+
+The system must detect incorrect alignments and report independent validation errors.
+
+## 31. Engineering rules
+
+Before implementation:
+
+- Inspect the repository.
+- Create AGENTS.md.
+- Document coordinate conventions.
+- Create ARCHITECTURE.md.
+- Create DATA_FORMAT.md.
+- Create CALIBRATION.md.
+- Create QUALITY_ASSURANCE.md.
+- Create BENCHMARKS.md.
+- Record architecture decisions.
+- Define measurable acceptance criteria.
+
+Implement functional modules incrementally.
+
+Do not build a complete UI before validating the core geometry pipeline.
+
+Do not create fake LiDAR datasets except explicitly labeled test fixtures.
+
+Do not implement placeholder registration algorithms.
+
+Do not fabricate quality metrics.
+
+Run automated tests after each significant change.
+
+Commit each verified implementation phase separately.
+
+Provide installation instructions for macOS and Xcode.
+
+Start with Phase 0, then implement the smallest complete end-to-end workflow using actual AprilTag observations and independent scan sessions.
+
+The final objective is not another mobile 3D scanner.
+
+The final objective is a professional, extensible, scientifically defensible cultural heritage digitization platform capable of reconstructing an entire museum from thousands of independent spatial observations.
