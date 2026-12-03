@@ -6,7 +6,7 @@ from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, Response
 from pydantic import BaseModel
 from .capture import extract
 from .layout import frame_directories
@@ -14,6 +14,8 @@ from .registration import align_tags
 from .network import register_network
 from .registry import Registry
 from .pointcloud import export_capture
+from .cad import read_plan
+from .preview import sample_ply
 
 class NetworkRequest(BaseModel):
     reference: str
@@ -40,6 +42,8 @@ def create_app(workspace):
     output = root / "results"
     scans.mkdir(parents=True, exist_ok=True)
     output.mkdir(exist_ok=True)
+    plans = root / "plans"
+    plans.mkdir(exist_ok=True)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     executor = ThreadPoolExecutor(max_workers=1)
     jobs = {}
@@ -71,6 +75,44 @@ def create_app(workspace):
     @app.get("/", response_class=HTMLResponse)
     def home():
         return (Path(__file__).parent / "studio.html").read_text()
+
+    @app.get("/studio-visual.js")
+    def visual_js():
+        return FileResponse(Path(__file__).parent / "studio-visual.js", media_type="application/javascript")
+
+    @app.get("/api/plans")
+    def list_plans():
+        return sorted(p.name for p in plans.glob("*.dxf") if p.is_file() and not p.is_symlink())
+
+    @app.get("/api/plans/{name}")
+    def plan(name: str, meters_per_unit: float | None = None):
+        p = plans / name
+        if Path(name).name != name or not name.endswith(".dxf") or p.is_symlink() or not p.is_file():
+            raise HTTPException(404,"Unknown plan")
+        try:
+            data = read_plan(p, meters_per_unit)
+            data["floor"] = p.stem
+            return data
+        except (ValueError, OverflowError, OSError) as exc:
+            raise HTTPException(400,str(exc))
+        except Exception as exc:
+            raise HTTPException(400,"DXF import failed: "+str(exc))
+
+    @app.get("/api/jobs/{job}/preview/{name}")
+    def preview(job: str, name: str):
+        import re
+        if name not in {"target.ply","source-aligned.ply"} and not re.fullmatch(r"cloud-\d{3}\.ply",name):
+            raise HTTPException(404)
+        with lock:
+            if job not in jobs or jobs[job]["state"] != "complete":
+                raise HTTPException(404)
+        p = output/job/name
+        if not p.is_file():
+            raise HTTPException(404)
+        try:
+            return Response(sample_ply(p),media_type="application/octet-stream")
+        except (ValueError,OSError) as exc:
+            raise HTTPException(400,str(exc))
 
     @app.get("/api/scans")
     def list_scans():
