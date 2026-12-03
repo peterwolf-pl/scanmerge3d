@@ -88,3 +88,5 @@ Adaptive keyframes, motion and low-detail guidance, timed fallback, sparse depth
 ## Museum-scale tiled TSDF
 
 Use `python -m scanmerge3d.tiles` to reconstruct a metric ROI as independently resumable PLY tiles on a shared lattice. See docs/TILED_RECONSTRUCTION.md. The manifest is ScanMerge-specific, not OGC 3D Tiles.
+
+Use `python -m scanmerge3d.glb_tiles SOURCE_TILES OUTPUT_SCENE --building MKA --floor Ground --room Workshop` to export self-contained untextured GLB tiles and scene metadata. See docs/TILED_RECONSTRUCTION.md.

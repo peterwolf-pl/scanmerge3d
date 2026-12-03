@@ -22,7 +22,10 @@ def plan_tiles(bounds, voxel, cells=96, halo=4):
         raise ValueError('Invalid ROI bounds')
     if not .003<=voxel<=.2 or not 8<=cells<=180 or not 4<=halo<=16:
         raise ValueError('Invalid voxel, tile or halo setting')
-    shape=tuple(math.ceil(float(x)) for x in (b[3:]-b[:3])/voxel)
+    ratio=(b[3:]-b[:3])/voxel
+    nearest=np.rint(ratio)
+    ratio=np.where(np.abs(ratio-nearest)<=1e-9,nearest,ratio)
+    shape=tuple(max(1,math.ceil(float(x))) for x in ratio)
     counts=tuple(math.ceil(n/cells) for n in shape)
     if math.prod(counts)>10000 or (cells+2*halo+1)**3>8_000_000:
         raise ValueError('Tile count or per-tile voxel budget exceeded')
