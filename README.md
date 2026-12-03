@@ -57,3 +57,7 @@ See AGENTS.md and docs/ARCHITECTURE.md. Keep the original data immutable. Never 
 ## Local Studio
 
 Install `python -m pip install -e '.[test,studio]'` and run `python -m scanmerge3d.studio ~/ScanMergeWorkspace`. Open the local interface at port 8765. See docs/STUDIO.md. Capture v2 rotates storage segments without resetting tracking; see docs/CAPTURE_V2.md.
+
+## Multi-session registration
+
+The Studio now supports a network of up to 100 sessions and a persistent SQLite measured marker registry. See docs/NETWORK.md. The global session optimizer uses marker corners, not per-camera bundle adjustment. Do not treat successful alignment as a surveyed accuracy certificate.
