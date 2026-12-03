@@ -94,3 +94,7 @@ Use `python -m scanmerge3d.glb_tiles SOURCE_TILES OUTPUT_SCENE --building MKA --
 ## Streaming LOD scenes
 
 Run `python -m scanmerge3d.lod SOURCE_TILES ~/ScanMergeWorkspace/scenes/ROOM --building MKA --floor Ground --room Workshop` and select the catalogue in Studio. See docs/SCENE_STREAMING.md. The renderer is a bounded local preview, not an OGC 3D Tiles renderer.
+
+## Derivative room compositions and experimental 3D Tiles export
+
+Use `python -m scanmerge3d.compose` to combine reviewed machine versions with conservatively masked copies of room tiles. The composition retains separate machine assets and their placement matrices; see docs/SCENE_COMPOSER.md. Use `python -m scanmerge3d.ogc_tiles` to export full-resolution room GLBs from a streaming catalogue to an experimental local Cartesian 3D Tiles 1.1 hierarchy; see docs/OGC_TILES.md. These exports do not alter original captures or archival geometry. Object compositions are not yet displayed by Studio or included in the 3D Tiles export.
