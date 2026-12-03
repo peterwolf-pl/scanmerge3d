@@ -15,3 +15,5 @@ output/
 .build/
 .swiftpm/
 *.xcodeproj/
+
+apps/ios/Vendor/

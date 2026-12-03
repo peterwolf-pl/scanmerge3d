@@ -6,11 +6,17 @@ targets:
   ScanMergeCapture:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - path: Sources
+      - path: Vendor/AprilTag
+        excludes: ["LICENSE.md", "LICENSE"]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: pl.scanmerge3d.capture
         SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/AprilTagBridge.h
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/AprilTag"
+        GCC_C_LANGUAGE_STANDARD: gnu99
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSCameraUsageDescription: Capture museum geometry and reference markers.
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Transfer completed scan sessions securely to your Mac.

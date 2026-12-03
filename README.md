@@ -26,6 +26,7 @@ Print at 100% / Actual size. Verify the 100 mm calibration line and the black-bo
 ```bash
 brew install xcodegen
 cd apps/ios
+bash prepare-apriltag.sh
 xcodegen generate
 open ScanMergeCapture.xcodeproj
 ```
@@ -77,3 +78,5 @@ Optional native Apple RealityKit worker: build in apps/macos-objectcapture with 
 ## Secure local transfer
 
 Start the separate HTTPS receiver with `python -m scanmerge3d.transfer ~/ScanMergeWorkspace --cert /path/to/cert.pem --key /path/to/key.pem`. The native iOS Transfer to Mac screen supports foreground file-level resume and verified publication. See docs/TRANSFER.md for certificate setup and limits. Native build and device validation are pending.
+
+Native tag36h11 detection now uses the pinned AprilTag 3.4.5 C library on recorded frames. See docs/NATIVE_APRILTAG.md. Live IDs are sampled, not a graphical overlay. Native compilation remains pending.

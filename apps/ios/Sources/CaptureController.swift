@@ -19,6 +19,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var tracking = "Idle"
     private let writer = DispatchQueue(label: "scanmerge.capture.writer", qos: .utility)
     private let context = CIContext(options: [.cacheIntermediates: false])
+    private let detector = NativeAprilTagDetector()
+    @Published private(set) var visibleTags: [Int] = []
+    @Published private(set) var seenTags: Set<Int> = []
     private var root: URL?
     private var manifest: Manifest?
     private var busy = false
@@ -58,6 +61,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             root = url
             manifest = info
             frames = 0
+            visibleTags = []
+            seenTags = []
             segmentIndex = 0
             segmentNumber = 1
             segmentStart = nil
@@ -140,14 +145,17 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         let segment = root.appendingPathComponent(String(format: "segment_%06d", segmentIndex), isDirectory: true)
         writer.async { [weak self] in
             guard let self else { return }
-            let result: Result<Void, Error> = Result {
+            let result: Result<[Int], Error> = Result {
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
-                try self.persist(frame: frame, root: segment, index: index)
+                return try self.persist(frame: frame, root: segment, index: index)
             }
             DispatchQueue.main.async {
                 self.busy = false
                 switch result {
-                case .success: self.frames += 1; self.segmentFrames += 1
+                case .success(let ids):
+                    self.frames += 1; self.segmentFrames += 1
+                    self.visibleTags = ids
+                    self.seenTags.formUnion(ids)
                 case .failure(let error):
                     self.stopReason = "error: " + error.localizedDescription
                     if self.active { self.stop(reason: self.stopReason) }
@@ -162,7 +170,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         stop(reason: "error: " + error.localizedDescription)
     }
 
-    private func persist(frame: ARFrame, root: URL, index: Int) throws {
+    private func persist(frame: ARFrame, root: URL, index: Int) throws -> [Int] {
         let name = String(format: "frame_%08d", index)
         let staging = root.appendingPathComponent("." + name + ".tmp", isDirectory: true)
         let target = root.appendingPathComponent(name, isDirectory: true)
@@ -170,6 +178,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
         let rgb = frame.capturedImage
+        let tags = try detector.detect(rgb)
+        try Self.writeJSON(tags, to: staging.appendingPathComponent("apriltags.json"))
         let image = CIImage(cvPixelBuffer: rgb)
         guard let color = CGColorSpace(name: CGColorSpace.sRGB),
               let jpeg = context.jpegRepresentation(of: image, colorSpace: color,
@@ -197,6 +207,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         try Self.writeJSON(meta, to: staging.appendingPathComponent("frame.json"))
         // Same-volume directory rename is the frame commit boundary.
         try fm.moveItem(at: staging, to: target)
+        return Array(Set(tags.detections.map(\.id))).sorted()
     }
 
     private static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,

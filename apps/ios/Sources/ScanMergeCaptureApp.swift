@@ -44,6 +44,8 @@ struct CaptureView: View {
                 Spacer()
                 Text(capture.tracking)
             }.font(.caption.monospaced())
+            Text("AprilTag: " + (capture.visibleTags.isEmpty ? "None" : capture.visibleTags.map(String.init).joined(separator: ", ")) + " | Total: " + String(capture.seenTags.count))
+                .font(.caption.monospaced()).lineLimit(2)
             Text(capture.status).font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {
