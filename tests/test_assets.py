@@ -9,7 +9,7 @@ def test_publish_preserves_versions(tmp_path):
     a=tmp_path/"machine.glb";a.write_bytes(b"synthetic fixture bytes, not a real GLB")
     landmarks=tmp_path/"landmarks.json"
     points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1],[.5,.4,.3],[.2,.7,.5],[.6,.1,.8]]
-    pairs=[{"id":str(i),"model_xyz":v,"reference_xyz_m":list(np.array(v)+[1,2,3])} for i,v in enumerate(points)]
+    pairs=[{"id":str(i),"model_xyz":v,"reference_xyz_m":(np.array(v)+[1,2,3]).tolist()} for i,v in enumerate(points)]
     data={"object_id":"MKA-001","reference_session":"reference.scanmerge","controls":pairs[:4],"checkpoints":pairs[4:]}
     landmarks.write_text(json.dumps(data))
     first=publish(tmp_path,a,landmarks,"synthetic review")
