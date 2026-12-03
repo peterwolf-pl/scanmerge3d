@@ -1,0 +1,65 @@
+import SwiftUI
+import ARKit
+import SceneKit
+import UIKit
+
+@main
+struct ScanMergeCaptureApp: App {
+    var body: some Scene {
+        WindowGroup { CaptureView() }
+    }
+}
+
+struct CameraPreview: UIViewRepresentable {
+    let session: ARSession
+    func makeUIView(context: Context) -> ARSCNView {
+        let view = ARSCNView(frame: .zero)
+        view.session = session
+        view.automaticallyUpdatesLighting = false
+        return view
+    }
+    func updateUIView(_ uiView: ARSCNView, context: Context) {}
+}
+
+struct CaptureView: View {
+    @StateObject private var capture = CaptureController()
+    @State private var label = "Room 01"
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("SCANMERGE 3D").font(.headline)
+                Spacer()
+                Text(capture.lidarAvailable ? "LiDAR" : "RGB ONLY")
+                    .font(.caption.monospaced())
+            }
+            CameraPreview(session: capture.session)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            TextField("Room / object", text: $label)
+                .textFieldStyle(.roundedBorder)
+                .disabled(capture.active || capture.finishing)
+            HStack {
+                Text("Frames: \(capture.frames)")
+                Spacer()
+                Text(capture.tracking)
+            }.font(.caption.monospaced())
+            Text(capture.status).font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Button("New scan") { capture.start(label: label) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(capture.active || capture.finishing || !capture.supported)
+                Button("Finish") { capture.stop(reason: "operator") }
+                    .buttonStyle(.bordered)
+                    .disabled(!capture.active)
+            }
+            Text("Export in Files → On My iPhone → ScanMergeCapture. Keep every session independent.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding()
+        .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { capture.stop(reason: "app inactive") }
+        }
+    }
+}
