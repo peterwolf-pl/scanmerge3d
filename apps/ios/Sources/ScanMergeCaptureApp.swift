@@ -36,6 +36,9 @@ struct CaptureView: View {
             }
             CameraPreview(session: capture.session)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+            Picker("Capture mode", selection: $capture.mode) {
+                ForEach(CapturePolicy.Mode.allCases) { mode in Text(mode.rawValue.capitalized).tag(mode) }
+            }.pickerStyle(.segmented).disabled(capture.active || capture.finishing)
             TextField("Room / object", text: $label)
                 .textFieldStyle(.roundedBorder)
                 .disabled(capture.active || capture.finishing)
@@ -46,6 +49,16 @@ struct CaptureView: View {
             }.font(.caption.monospaced())
             Text("AprilTag: " + (capture.visibleTags.isEmpty ? "None" : capture.visibleTags.map(String.init).joined(separator: ", ")) + " | Total: " + String(capture.seenTags.count))
                 .font(.caption.monospaced()).lineLimit(2)
+            Text(capture.guidance + " | Low-detail skips: " + String(capture.blurredFrames))
+                .font(.caption).foregroundStyle(.yellow)
+            if capture.lidarAvailable {
+                SurfaceCoverageView(cells: capture.observedFloorCells)
+                    .frame(height: 76)
+                Text("Observed 25 cm cells: " + String(capture.coveredCells) + (capture.coverageCapped ? " (cap)" : ""))
+                    .font(.caption2)
+            }
+            Text("Tags in ≥3 saved frames: " + String(capture.tagCounts.values.filter { $0 >= 3 }.count) + " (not verified shared tags)")
+                .font(.caption2)
             Text(capture.status).font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack {

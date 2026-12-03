@@ -34,7 +34,20 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var segmentFrames = 0
     @Published private(set) var segmentNumber = 1
     // Initial bounded sampling policy; tune from device benchmarks.
-    private let interval = 0.5
+    @Published var mode: CapturePolicy.Mode = .adaptive
+    @Published private(set) var guidance = "Ready"
+    @Published private(set) var blurredFrames = 0
+    @Published private(set) var coveredCells = 0
+    @Published private(set) var coverageCapped = false
+    @Published private(set) var observedFloorCells: Set<FloorCell> = []
+    @Published private(set) var tagCounts: [Int: Int] = [:]
+    private var policy = CapturePolicy()
+    private var lastPose: simd_float4x4?
+    private var motionPose: simd_float4x4?
+    private var motionTimestamp: Double?
+    private var lastAttempt = -Double.infinity
+    private var surfaceCells: Set<SurfaceCell> = []
+    private let cellLimit = 50000
     private let minimumFreeBytes: Int64 = 512 * 1024 * 1024
 
     override init() {
@@ -61,6 +74,18 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             root = url
             manifest = info
             frames = 0
+            policy.mode = mode
+            lastPose = nil
+            motionPose = nil
+            motionTimestamp = nil
+            lastAttempt = -.infinity
+            blurredFrames = 0
+            coveredCells = 0
+            coverageCapped = false
+            surfaceCells = []
+            observedFloorCells = []
+            tagCounts = [:]
+            guidance = "Move slowly and capture shared tags"
             visibleTags = []
             seenTags = []
             segmentIndex = 0
@@ -122,7 +147,25 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             tracking = "Unknown"
             return
         }
-        guard !busy, frame.timestamp - lastTimestamp >= interval else { return }
+        let pose = frame.camera.transform
+        let now = frame.timestamp
+        guard let previous = motionPose, let previousTime = motionTimestamp else {
+            motionPose = pose; motionTimestamp = now
+            return
+        }
+        let dt = now - previousTime
+        guard dt >= 0.10 else { return }
+        motionPose = pose; motionTimestamp = now
+        // Discontinuous timestamps invalidate the velocity estimate.
+        guard dt <= 1 else { guidance = "Waiting for stable motion"; return }
+        let speed = Double(poseDistance(previous, pose)) / dt
+        let angularSpeed = poseAngle(previous, pose) / dt
+        let decision = policy.decide(elapsed: now-lastTimestamp,
+            translation: lastPose.map { Double(poseDistance($0, pose)) } ?? 0,
+            rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
+            speed: speed, angularSpeed: angularSpeed, first: lastPose == nil)
+        guidance = decision.reason
+        guard !busy, now-lastAttempt >= 0.25, decision.capture else { return }
         if ProcessInfo.processInfo.thermalState == .critical {
             stop(reason: "thermal limit")
             return
@@ -133,7 +176,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         busy = true
-        lastTimestamp = frame.timestamp
+        lastAttempt = frame.timestamp
+        let capturedPolicy = policy
         let index = frames
         if let start = segmentStart, frame.timestamp - start >= segmentDuration || segmentFrames >= maxSegmentFrames {
             segmentIndex += 1
@@ -145,17 +189,37 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         let segment = root.appendingPathComponent(String(format: "segment_%06d", segmentIndex), isDirectory: true)
         writer.async { [weak self] in
             guard let self else { return }
-            let result: Result<[Int], Error> = Result {
+            let result: Result<CaptureResult?, Error> = Result {
+                let sharpness = try imageSharpness(frame.capturedImage)
+                guard capturedPolicy.accepts(sharpness: sharpness) else { return nil }
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
-                return try self.persist(frame: frame, root: segment, index: index)
+                return try self.persist(frame: frame, root: segment, index: index,
+                                        sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
+                                        mode: capturedPolicy.mode.rawValue)
             }
             DispatchQueue.main.async {
                 self.busy = false
                 switch result {
-                case .success(let ids):
-                    self.frames += 1; self.segmentFrames += 1
-                    self.visibleTags = ids
-                    self.seenTags.formUnion(ids)
+                case .success(let saved):
+                    if let saved {
+                        self.frames += 1; self.segmentFrames += 1
+                        self.lastTimestamp = now
+                        self.lastPose = pose
+                        self.visibleTags = saved.ids
+                        self.seenTags.formUnion(saved.ids)
+                        for id in saved.ids { self.tagCounts[id, default: 0] += 1 }
+                        for cell in saved.cells {
+                            if self.surfaceCells.count >= self.cellLimit {
+                                self.coverageCapped = true; break
+                            }
+                            self.surfaceCells.insert(cell)
+                        }
+                        self.coveredCells = self.surfaceCells.count
+                        self.observedFloorCells = Set(self.surfaceCells.map { FloorCell(x: $0.x, z: $0.z) })
+                    } else {
+                        self.blurredFrames += 1
+                        self.guidance = "Low image detail / possible blur"
+                    }
                 case .failure(let error):
                     self.stopReason = "error: " + error.localizedDescription
                     if self.active { self.stop(reason: self.stopReason) }
@@ -170,7 +234,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         stop(reason: "error: " + error.localizedDescription)
     }
 
-    private func persist(frame: ARFrame, root: URL, index: Int) throws -> [Int] {
+    private func persist(frame: ARFrame, root: URL, index: Int, sharpness: Double,
+                         speed: Double, angularSpeed: Double, mode: String) throws -> CaptureResult {
         let name = String(format: "frame_%08d", index)
         let staging = root.appendingPathComponent("." + name + ".tmp", isDirectory: true)
         let target = root.appendingPathComponent(name, isDirectory: true)
@@ -203,11 +268,14 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             rgb_width: CVPixelBufferGetWidth(rgb), rgb_height: CVPixelBufferGetHeight(rgb),
             intrinsics: (0..<3).map { r in (0..<3).map { c in Double(k[c][r]) } },
             T_arkit_camera: (0..<4).map { r in (0..<4).map { c in Double(t[c][r]) } },
-            depth: depthInfo, confidence: confidenceInfo, tracking: "normal")
+            depth: depthInfo, confidence: confidenceInfo, tracking: "normal",
+            quality: FrameQuality(mode: mode, sharpness: sharpness, speed_m_s: speed,
+                                  angular_speed_deg_s: angularSpeed))
         try Self.writeJSON(meta, to: staging.appendingPathComponent("frame.json"))
         // Same-volume directory rename is the frame commit boundary.
         try fm.moveItem(at: staging, to: target)
-        return Array(Set(tags.detections.map(\.id))).sorted()
+        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(),
+                             cells: observedSurfaceCells(frame))
     }
 
     private static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,
@@ -258,4 +326,13 @@ private struct FrameMetadata: Codable {
     let intrinsics, T_arkit_camera: [[Double]]
     let depth, confidence: Raster?
     let tracking: String
+    let quality: FrameQuality
+}
+private struct FrameQuality: Codable {
+    let mode: String
+    let sharpness, speed_m_s, angular_speed_deg_s: Double
+}
+private struct CaptureResult {
+    let ids: [Int]
+    let cells: Set<SurfaceCell>
 }
