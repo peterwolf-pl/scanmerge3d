@@ -4,7 +4,7 @@ Native iOS capture and local Mac reconstruction for cultural heritage, initially
 
 ## Status
 
-Phase 0 foundation: printable AprilTag 36h11 labels, per-sheet marker registry, metric rigid registration from ordered 3D tag corners, and synthetic regression tests. This is not yet a complete scanner. Native iOS capture, multi-view corner estimation, CAD import, geometry fusion and the desktop UI are pending.
+Feasibility build: printable AprilTag 36h11 labels, per-sheet registry, metric rigid registration, native SwiftUI/ARKit RGB/pose/depth/confidence disk recorder, offline multi-view AprilTag corner reconstruction, and streaming colored PLY depth export. Not yet a complete scanner. Native iOS compilation and real device validation are pending; CAD import, native tag detection, optimized depth fusion, global graph, photogrammetry and desktop UI are not implemented.
 
 ## Run on a Mac
 
@@ -21,15 +21,34 @@ scanmerge3d markers --first-id 0 --count 20 --size-mm 75 --output output/markers
 
 Print at 100% / Actual size. Verify the 100 mm calibration line and the black-border width with a physical ruler. Keep the white quiet zone. Do not use adhesive on historic surfaces without conservation approval.
 
-## Register two independent metric coordinate frames
+## Install the native capture prototype
 
 ```bash
-scanmerge3d align source.json target.json --threshold-mm 15 --output output/alignment.json
+brew install xcodegen
+cd apps/ios
+xcodegen generate
+open ScanMergeCapture.xcodeproj
 ```
 
-See docs/DATA_FORMAT.md for the input contract. The resulting transformation maps source points into the target frame. The default minimum is three consistent shared tags. The 15 mm threshold is an experimental residual gate, not absolute accuracy.
+Select your signing team and physical iPhone in Xcode. See apps/ios/README.md. Export the entire capture directory via Files or Finder.
 
-The project registry is currently per sheet. Allocate non-overlapping tag ID ranges across sheets in the same project until a persistent global registry is implemented.
+## Process independent captures
+
+Fill measured_size_m in a copy of the marker registry using actual measured print sizes. Use the same physical markers in both scans.
+
+```bash
+python -m scanmerge3d.capture /path/first.scanmerge measured-markers.json --output output/first.json
+python -m scanmerge3d.capture /path/second.scanmerge measured-markers.json --output output/second.json
+scanmerge3d align output/second.json output/first.json --threshold-mm 15 --output output/alignment.json
+python -m scanmerge3d.pointcloud /path/first.scanmerge --output output/first.ply
+python -m scanmerge3d.pointcloud /path/second.scanmerge --alignment output/alignment.json --output output/second-aligned.ply
+```
+
+Open both PLY files in a point cloud viewer. They share the first session's coordinate frame. The PLY files contain unoptimized metric depth samples, not a fused mesh. RGB-only sessions cannot generate depth clouds.
+
+See docs/CAPTURE_V1.md and docs/DATA_FORMAT.md. Three consistent common tags are required by default. Thresholds are experimental residual gates, not absolute accuracy.
+
+Allocate non-overlapping tag ID ranges across sheets in the same project until a persistent global registry is implemented.
 
 ## Development
 

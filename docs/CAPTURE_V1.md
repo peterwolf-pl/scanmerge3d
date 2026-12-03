@@ -22,3 +22,7 @@ scanmerge3d align second-corners.json first-corners.json --output alignment.json
 Extraction needs three views with baseline >= 80 mm, parallax >= 2 degrees and max reprojection error <= 3 pixels by default. It checks reconstructed tag size and diagonals. These experimental gates are not accuracy guarantees. It uses strict rejection, not robust multi-view bundle adjustment. Exit code 2 means fewer than three accepted tags; inspect diagnostics. No native marker overlay yet.
 
 Known limitations: fixed capture cadence, no per-frame checksum, no high-resolution photo API, no network transfer, no depth fusion, no global optimization, no independent control-point validation. JPEG and native camera coordinate alignment require physical verification. Do not use this prototype as an archival survey system until these gates pass.
+
+## Streaming depth preview
+
+The pointcloud module produces binary little-endian PLY files with metric XYZ and RGB. It samples every second depth pixel by default, accepts confidence level 2 by default, rejects invalid depth and applies the camera-to-session transform. An optional alignment JSON applies T_target_source to every point. It streams frame-sized batches to a temporary binary spool, then writes a final PLY with the correct vertex count. It requires sufficient free disk space for both spool and output. It does not merge duplicate points, optimize the trajectory or fuse depth. It relies on the documented sceneDepth alignment to RGB; physical calibration and orientation validation remain required.
