@@ -32,3 +32,13 @@ python -m scanmerge3d.placement machine.usdz landmarks.json --output machine-pla
 The result contains scale, a proper-rotation similarity matrix, control residuals, withheld checkpoint residuals, asset checksum and reference ID. Default error gate: 15 mm. This is a review-only proposal; no deformation or automatic replacement of LiDAR geometry. Use --metric only when the model's numeric units are independently confirmed to be meters. Never rescale a metric LiDAR scan. Coordinates are not automatically derived from AprilTags or Apple camera poses. A future adapter must validate model-to-pose frame semantics before doing so.
 
 A future scene compositor will consume the placement record, display a separate object asset and let the operator mask only the lower-resolution room representation of that object. The archival room scan and photo model must remain independent. The current module does not perform that masking or rendering.
+
+## Studio integration
+
+Build the worker in apps/macos-objectcapture using SwiftPM, then run Studio with the path to the executable:
+
+```bash
+python -m scanmerge3d.studio ~/ScanMergeWorkspace --objectcapture-worker "$PWD/apps/macos-objectcapture/.build/release/scanmerge-objectcapture"
+```
+
+Put each object's original image set in its own folder under the workspace photos directory. Select folder and detail in the Studio, start the native job, then download the USDZ model and JSONL diagnostic log. Jobs share the existing single-worker processing queue. The worker path is a server startup setting, not remotely supplied by the browser. Output remains in the workspace results directory. No browser camera, external cloud, or automatic alignment. This UI does not yet support interactive landmark selection, model masking or persistent reconstruction job history.

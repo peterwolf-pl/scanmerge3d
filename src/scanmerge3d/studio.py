@@ -1,6 +1,7 @@
 """Local-only reconstruction studio. Source captures are never modified."""
 import argparse
 import json
+import subprocess
 from pathlib import Path
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +37,11 @@ class Pair(BaseModel):
     source: str
     target: str
 
-def create_app(workspace):
+class PhotoRequest(BaseModel):
+    folder: str
+    detail: str = "full"
+
+def create_app(workspace, objectcapture_worker=None):
     root = Path(workspace).resolve()
     scans = root / "captures"
     output = root / "results"
@@ -44,6 +49,9 @@ def create_app(workspace):
     output.mkdir(exist_ok=True)
     plans = root / "plans"
     plans.mkdir(exist_ok=True)
+    photos = root / "photos"
+    photos.mkdir(exist_ok=True)
+    worker = Path(objectcapture_worker).expanduser().resolve() if objectcapture_worker else None
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     executor = ThreadPoolExecutor(max_workers=1)
     jobs = {}
@@ -113,6 +121,69 @@ def create_app(workspace):
             return Response(sample_ply(p),media_type="application/octet-stream")
         except (ValueError,OSError) as exc:
             raise HTTPException(400,str(exc))
+
+    @app.get("/api/photos")
+    def list_photos():
+        return {"worker_configured": bool(worker and worker.is_file()),
+                "folders": sorted(p.name for p in photos.iterdir()
+                                  if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))}
+
+    def run_photo(job, spec):
+        folder = output / job
+        try:
+            update(job,state="running",stage="Apple Object Capture",progress=0)
+            image_dir = photos / spec.folder
+            if image_dir.is_symlink() or not image_dir.is_dir():
+                raise ValueError("Photo directory no longer available")
+            log_path = folder / "objectcapture.jsonl"
+            finished = False
+            with log_path.open("x") as log, subprocess.Popen(
+                [str(worker), str(image_dir), str(folder/"model.usdz"), spec.detail],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", bufsize=1
+            ) as process:
+                for line in process.stdout:
+                    log.write(line); log.flush()
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event,dict):
+                        continue
+                    if event.get("event") == "progress":
+                        update(job,progress=event.get("fraction"))
+                    elif event.get("event") == "finished":
+                        finished = True
+                    elif event.get("event") in ("invalidSample","skippedSample","automaticDownsampling"):
+                        update(job,last_warning=event)
+                    elif event.get("event") == "error":
+                        update(job,worker_error=event.get("message"))
+                code = process.wait()
+            model = folder / "model.usdz"
+            if code != 0 or not finished or not model.is_file() or model.stat().st_size == 0:
+                raise RuntimeError(f"Object Capture did not complete (exit {code}); inspect local log")
+            update(job,state="complete",stage="Model generated; placement not validated",
+                   progress=1,files=["model.usdz","objectcapture.jsonl"])
+        except Exception as e:
+            update(job,state="failed",stage="Stopped",error=str(e),files=["objectcapture.jsonl"])
+
+    @app.post("/api/photos/reconstruct")
+    def submit_photo(spec: PhotoRequest):
+        if not worker or not worker.is_file():
+            raise HTTPException(503,"Build and configure the native Object Capture worker first")
+        if spec.detail not in ("preview","medium","full","raw"):
+            raise HTTPException(400,"Unsupported detail")
+        p = photos / spec.folder
+        if not spec.folder or Path(spec.folder).name != spec.folder or spec.folder in (".","..") or p.is_symlink() or not p.is_dir():
+            raise HTTPException(400,"Invalid photo folder")
+        with lock:
+            if any(j["state"] in ("queued","running") for j in jobs.values()):
+                raise HTTPException(409,"A reconstruction is already active")
+            job=uuid4().hex
+            (output/job).mkdir()
+            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[]}
+        executor.submit(run_photo,job,spec)
+        return {"id":job}
 
     @app.get("/api/scans")
     def list_scans():
@@ -245,7 +316,7 @@ def create_app(workspace):
     @app.get("/api/jobs/{job}/files/{name}")
     def download(job: str,name: str):
         import re
-        if name not in {"source.json","target.json","alignment.json","target.ply","source-aligned.ply","network.json"} and not re.fullmatch(r"(?:cloud-\d{3}\.ply|session-\d{3}\.json)",name):
+        if name not in {"source.json","target.json","alignment.json","target.ply","source-aligned.ply","network.json","model.usdz","objectcapture.jsonl"} and not re.fullmatch(r"(?:cloud-\d{3}\.ply|session-\d{3}\.json)",name):
             raise HTTPException(404)
         with lock:
             if job not in jobs or jobs[job]["state"] not in ("complete","failed"):
@@ -261,8 +332,9 @@ def main():
     import uvicorn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace",type=Path)
+    parser.add_argument("--objectcapture-worker",type=Path,help="Path to built native executable")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.workspace),host="127.0.0.1",port=8765)
+    uvicorn.run(create_app(args.workspace,args.objectcapture_worker),host="127.0.0.1",port=8765)
 
 if __name__ == "__main__":
     main()

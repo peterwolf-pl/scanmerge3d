@@ -4,7 +4,7 @@ Native iOS capture and local Mac reconstruction for cultural heritage, initially
 
 ## Status
 
-Feasibility build: printable AprilTag 36h11 labels, per-sheet registry, metric rigid registration, native SwiftUI/ARKit RGB/pose/depth/confidence disk recorder, offline multi-view AprilTag corner reconstruction, and streaming colored PLY depth export. Not yet a complete scanner. Native iOS compilation and real device validation are pending; CAD import, native tag detection, optimized depth fusion, global graph, photogrammetry and full 3D desktop UI are not implemented.
+Feasibility build: printable AprilTag 36h11 labels, per-sheet registry, metric rigid registration, native SwiftUI/ARKit RGB/pose/depth/confidence disk recorder, offline multi-view AprilTag corner reconstruction, and streaming colored PLY depth export. Not yet a complete scanner. Native iOS compilation and real device validation are pending; CAD import, global session alignment, bounded TSDF and local previews have since been added. Native tag detection, hardware validation, full-resolution streaming and automatic machine placement remain pending.
 
 ## Run on a Mac
 
@@ -69,3 +69,7 @@ Copy DXF files into the workspace `plans` directory. In Studio, load a plan, tog
 ## Surface reconstruction and optional ICP
 
 Install `python -m pip install -e '.[test,studio,fusion]'`. The confidence-weighted bounded TSDF module creates triangular PLY meshes in explicit metric regions; see docs/FUSION.md. The optional ICP CLI produces review-only correction proposals, validated against original marker observations; see docs/REFINEMENT.md. Neither module modifies source captures or automatically replaces approved transforms.
+
+## High-resolution machine reconstruction
+
+Optional native Apple RealityKit worker: build in apps/macos-objectcapture with SwiftPM. Start Studio with --objectcapture-worker pointing at its executable. Each object uses an independent folder of original still images, producing a textured USDZ. The placement CLI estimates a separately validated similarity transform from explicit paired control landmarks and withheld checkpoints; it does not modify source assets. See docs/OBJECT_CAPTURE.md. RealityKit build and field validation are pending.
