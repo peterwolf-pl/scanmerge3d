@@ -98,3 +98,7 @@ Run `python -m scanmerge3d.lod SOURCE_TILES ~/ScanMergeWorkspace/scenes/ROOM --b
 ## Derivative room compositions and experimental 3D Tiles export
 
 Use `python -m scanmerge3d.compose` to combine reviewed machine versions with conservatively masked copies of room tiles. The composition retains separate machine assets and their placement matrices; see docs/SCENE_COMPOSER.md. Use `python -m scanmerge3d.ogc_tiles` to export full-resolution room GLBs from a streaming catalogue to an experimental local Cartesian 3D Tiles 1.1 hierarchy; see docs/OGC_TILES.md. These exports do not alter original captures or archival geometry. Object compositions are not yet displayed by Studio or included in the 3D Tiles export.
+
+## Photographic vertex colors
+
+Run `python -m scanmerge3d.appearance SOURCE_TILES OUTPUT_SCENE CAPTURE...` with the original capture directories. The exported GLB tiles contain depth-checked linear vertex colors and frame-observation provenance. Studio supports color and geometry-only previews. See docs/APPEARANCE.md. UV texture atlases and exposure harmonization are not implemented.

@@ -1,11 +1,11 @@
-/* Streaming preview for ScanMerge-generated, untextured GLB tiles only. */
+/* Streaming preview for ScanMerge-generated GLB tiles with optional linear vertex colors. */
 (()=>{
 "use strict";
 const $=id=>document.getElementById(id);
 const canvas=$("sceneCanvas"),gl=canvas.getContext("webgl2",{antialias:false});
 const info=$("sceneInfo"),BUDGET=128*1024*1024,MAX_TILE=32*1024*1024,MAX_TILES=32;
 let manifest=null,name="",generation=0,cache=new Map(),resident=0,pending=null;
-let focus=[0,0,0],orbit=[.7,.3],distance=5,extent=10,program=null,U={},A=-1,drag=null;
+let focus=[0,0,0],orbit=[.7,.3],distance=5,extent=10,program=null,U={},A=-1,C=-1,drag=null;
 const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0), sub=(a,b)=>a.map((v,i)=>v-b[i]);
 const norm=a=>{const n=Math.hypot(...a);return a.map(v=>v/n)};
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
@@ -13,22 +13,22 @@ function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,sou
 try{
  if(!gl)throw Error("WebGL2 unavailable");
  const v=shader(gl.VERTEX_SHADER,`#version 300 es
- in vec3 position; uniform vec3 offset,eye,right,up,forward; uniform float aspect,nearZ,farZ;
+ in vec3 position; in vec4 vertexColor; out vec3 observedColor; uniform vec3 offset,eye,right,up,forward; uniform float aspect,nearZ,farZ;
  out vec3 viewPos;
- void main(){vec3 d=position+offset-eye;float z=dot(d,forward);
+ void main(){observedColor=vertexColor.rgb;vec3 d=position+offset-eye;float z=dot(d,forward);
  viewPos=vec3(dot(d,right),dot(d,up),z);
  gl_Position=vec4(viewPos.x*1.732/aspect,viewPos.y*1.732,((farZ+nearZ)*z-2.*farZ*nearZ)/(farZ-nearZ),z);}`);
  const f=shader(gl.FRAGMENT_SHADER,`#version 300 es
- precision highp float; in vec3 viewPos;out vec4 color;
+ precision highp float; in vec3 viewPos;in vec3 observedColor;uniform bool photographic;out vec4 color;
  void main(){vec3 n=normalize(cross(dFdx(viewPos),dFdy(viewPos)));
- float l=.28+.72*abs(dot(n,normalize(vec3(.4,.6,.7))));color=vec4(vec3(.72,.76,.80)*l,1.);}`);
+ float l=.28+.72*abs(dot(n,normalize(vec3(.4,.6,.7))));vec3 c=clamp(observedColor,0.,1.);vec3 srgb=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));color=vec4(photographic?srgb:vec3(.72,.76,.80)*l,1.);}`);
  program=gl.createProgram();gl.attachShader(program,v);gl.attachShader(program,f);gl.linkProgram(program);
  gl.deleteShader(v);gl.deleteShader(f);
  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
- A=gl.getAttribLocation(program,"position");for(const n of ["offset","eye","right","up","forward","aspect","nearZ","farZ"])U[n]=gl.getUniformLocation(program,n);
+ A=gl.getAttribLocation(program,"position");C=gl.getAttribLocation(program,"vertexColor");for(const n of ["offset","eye","right","up","forward","aspect","nearZ","farZ","photographic"])U[n]=gl.getUniformLocation(program,n);
  gl.enable(gl.DEPTH_TEST);
 }catch(e){info.textContent=e.message;return}
-function drop(key){const a=cache.get(key);if(!a)return;gl.deleteBuffer(a.vbo);gl.deleteBuffer(a.ibo);resident-=a.bytes;cache.delete(key)}
+function drop(key){const a=cache.get(key);if(!a)return;gl.deleteBuffer(a.vbo);gl.deleteBuffer(a.ibo);if(a.cbo)gl.deleteBuffer(a.cbo);resident-=a.bytes;cache.delete(key)}
 function clear(){for(const key of cache.keys())drop(key);if(pending)pending.controller.abort()}
 function camera(){
  const d=Math.min(devicePixelRatio||1,2),w=Math.max(1,Math.round(canvas.clientWidth*d)),h=Math.max(1,Math.round(canvas.clientHeight*d));
@@ -68,7 +68,13 @@ function decode(buffer){
  const vertices=new Float32Array(buffer,view(v,12),v.count*3),indices=new Uint32Array(buffer,view(f,4),f.count);
  if(!vertices.every(Number.isFinite)||indices.some(i=>i>=v.count))throw Error("Invalid geometry");
  const offset=node.translation||[0,0,0];if(offset.length!==3||!offset.every(Number.isFinite))throw Error("Invalid origin");
- return {vertices,indices,offset};
+ let colors=null;
+ if(p.attributes.COLOR_0!==undefined){
+  const c=j.accessors[p.attributes.COLOR_0];
+  if(c.componentType!==5121||c.type!=="VEC4"||!c.normalized||c.count!==v.count)throw Error("Unsupported vertex colors");
+  colors=new Uint8Array(buffer,view(c,4),c.count*4);
+ }
+ return {vertices,indices,offset,colors};
 }
 async function load(w,gen){
  const controller=new AbortController();pending={controller,key:w.level.uri};
@@ -78,13 +84,14 @@ async function load(w,gen){
   const buffer=await r.arrayBuffer();
   if(gen!==generation)return;
   if(buffer.byteLength!==w.level.bytes||buffer.byteLength>MAX_TILE)throw Error("Unexpected tile size");
-  const a=decode(buffer),bytes=a.vertices.byteLength+a.indices.byteLength;
+  const a=decode(buffer),bytes=a.vertices.byteLength+a.indices.byteLength+(a.colors?a.colors.byteLength:0);
   if(resident+bytes>BUDGET)return;
-  const vbo=gl.createBuffer(),ibo=gl.createBuffer();
+  const vbo=gl.createBuffer(),ibo=gl.createBuffer(),cbo=a.colors?gl.createBuffer():null;
   gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,a.vertices,gl.STATIC_DRAW);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,a.indices,gl.STATIC_DRAW);
-  if(gl.getError()!==gl.NO_ERROR){gl.deleteBuffer(vbo);gl.deleteBuffer(ibo);throw Error("GPU allocation failed")}
-  cache.set(w.level.uri,{vbo,ibo,bytes,count:a.indices.length,offset:a.offset});resident+=bytes;
+  if(cbo){gl.bindBuffer(gl.ARRAY_BUFFER,cbo);gl.bufferData(gl.ARRAY_BUFFER,a.colors,gl.STATIC_DRAW)}
+  if(gl.getError()!==gl.NO_ERROR){gl.deleteBuffer(vbo);gl.deleteBuffer(ibo);if(cbo)gl.deleteBuffer(cbo);throw Error("GPU allocation failed")}
+  cache.set(w.level.uri,{vbo,ibo,cbo,bytes,count:a.indices.length,offset:a.offset});resident+=bytes;
  }catch(e){if(e.name!=="AbortError"&&gen===generation){info.textContent=e.message;failed.add(w.level.uri)}}
  finally{pending=null;schedule()}
 }
@@ -98,7 +105,7 @@ function draw(){
  for(const k of ["eye","right","up","forward"])gl.uniform3fv(U[k],c[k]);
  gl.uniform1f(U.aspect,c.aspect);gl.uniform1f(U.nearZ,c.near);gl.uniform1f(U.farZ,c.far);
  let triangles=0;
- for(const w of wanted){const a=cache.get(w.level.uri);if(!a)continue;gl.uniform3fv(U.offset,a.offset);gl.bindBuffer(gl.ARRAY_BUFFER,a.vbo);gl.enableVertexAttribArray(A);gl.vertexAttribPointer(A,3,gl.FLOAT,false,0,0);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,a.ibo);gl.drawElements(gl.TRIANGLES,a.count,gl.UNSIGNED_INT,0);triangles+=a.count/3}
+ for(const w of wanted){const a=cache.get(w.level.uri);if(!a)continue;gl.uniform3fv(U.offset,a.offset);gl.bindBuffer(gl.ARRAY_BUFFER,a.vbo);gl.enableVertexAttribArray(A);gl.vertexAttribPointer(A,3,gl.FLOAT,false,0,0);if(a.cbo){gl.bindBuffer(gl.ARRAY_BUFFER,a.cbo);gl.enableVertexAttribArray(C);gl.vertexAttribPointer(C,4,gl.UNSIGNED_BYTE,true,0,0)}else{gl.disableVertexAttribArray(C);gl.vertexAttrib4f(C,1,1,1,1)}gl.uniform1i(U.photographic,a.cbo&&!$("sceneGeometryOnly").checked?1:0);gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,a.ibo);gl.drawElements(gl.TRIANGLES,a.count,gl.UNSIGNED_INT,0);triangles+=a.count/3}
  if(manifest)info.textContent=cache.size+" / "+wanted.length+" selected tiles | "+triangles.toLocaleString()+" triangles | "+(resident/1048576).toFixed(1)+" MiB GPU geometry"+(failed.size?" | Failed tiles: "+failed.size:"");
  const next=wanted.find(w=>!cache.has(w.level.uri)&&!failed.has(w.level.uri));if(next&&!pending)load(next,generation);
 }
@@ -107,6 +114,7 @@ function fit(){if(!manifest||!manifest.tiles.length)return;const lo=[Infinity,In
 $("sceneRefresh").onclick=refresh;
 $("sceneLoad").onclick=async()=>{const gen=++generation;clear();manifest=null;failed.clear();name=$("sceneSelect").value;try{const m=await request("/api/scenes/"+encodeURIComponent(name));if(gen!==generation)return;manifest=m;fit()}catch(e){if(gen===generation)info.textContent=e.message}};
 $("sceneFit").onclick=fit;
+$("sceneGeometryOnly").onchange=schedule;
 canvas.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,pan:e.shiftKey};canvas.setPointerCapture(e.pointerId)};
 canvas.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(drag.pan){const c=camera(),s=distance*.002;focus=focus.map((v,i)=>v-dx*s*c.right[i]+dy*s*c.up[i])}else{orbit[0]-=dx*.008;orbit[1]=Math.max(-1.5,Math.min(1.5,orbit[1]+dy*.008))}drag.x=e.clientX;drag.y=e.clientY;schedule()};
 canvas.onpointerup=canvas.onpointercancel=()=>{drag=null};
