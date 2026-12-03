@@ -38,7 +38,7 @@ def read_mesh(path):
         return v,faces['indices']
 
 
-def write_glb(path,vertices,faces,origin):
+def write_glb(path,vertices,faces,origin,colors=None):
     vertices,faces,origin=np.asarray(vertices),np.asarray(faces),np.asarray(origin,float)
     if vertices.ndim!=2 or vertices.shape[1]!=3 or not len(vertices) or not np.isfinite(vertices).all():
         raise ValueError('Invalid vertices')
@@ -59,15 +59,27 @@ def write_glb(path,vertices,faces,origin):
          'accessors':[{'bufferView':0,'componentType':5126,'count':len(local),'type':'VEC3',
                        'min':local.min(0).tolist(),'max':local.max(0).tolist()},
                       {'bufferView':1,'componentType':5125,'count':len(idx),'type':'SCALAR'}]}
+    color_bytes=b''
+    if colors is not None:
+        # glTF COLOR_0 is linear RGB; normalized RGBA8 keeps buffer alignment.
+        colors=np.asarray(colors)
+        if colors.shape!=(len(local),4) or colors.dtype!=np.uint8:
+            raise ValueError('Expected linear RGBA8 per vertex')
+        color_bytes=colors.tobytes()
+        doc['bufferViews'].append({'buffer':0,'byteOffset':vbytes+ibytes,'byteLength':len(color_bytes),'target':34962})
+        doc['accessors'].append({'bufferView':2,'componentType':5121,'normalized':True,'count':len(local),'type':'VEC4'})
+        doc['meshes'][0]['primitives'][0]['attributes']['COLOR_0']=2
+        doc['materials'][0]['pbrMetallicRoughness']['baseColorFactor']=[1.,1.,1.,1.]
+        doc['buffers'][0]['byteLength']+=len(color_bytes)
     data=json.dumps(doc,separators=(',',':'),allow_nan=False).encode('utf-8')
     data+=b' '*((-len(data))%4)
-    total=12+8+len(data)+8+vbytes+ibytes
+    total=12+8+len(data)+8+vbytes+ibytes+len(color_bytes)
     if total>=2**32: raise ValueError('GLB exceeds 32-bit container size')
     with Path(path).open('xb') as f:
         f.write(struct.pack('<4sII',b'glTF',2,total))
         f.write(struct.pack('<I4s',len(data),b'JSON'));f.write(data)
-        f.write(struct.pack('<I4s',vbytes+ibytes,b'BIN\0'))
-        f.write(local.tobytes());f.write(idx.tobytes())
+        f.write(struct.pack('<I4s',vbytes+ibytes+len(color_bytes),b'BIN\0'))
+        f.write(local.tobytes());f.write(idx.tobytes());f.write(color_bytes)
 
 
 def export(source,output,building='',floor='',room=''):
