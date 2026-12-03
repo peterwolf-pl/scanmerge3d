@@ -84,3 +84,7 @@ Native tag36h11 detection now uses the pinned AprilTag 3.4.5 C library on record
 ## Intelligent capture
 
 Adaptive keyframes, motion and low-detail guidance, timed fallback, sparse depth coverage preview and native tag observation counts are now implemented in the iOS prototype. The Mac preflight is available in Studio or `python -m scanmerge3d.quality PATH.scanmerge`. See docs/INTELLIGENT_CAPTURE.md. Run `bash apps/ios/test-policy.sh` to verify pure Swift policy logic without ARKit.
+
+## Museum-scale tiled TSDF
+
+Use `python -m scanmerge3d.tiles` to reconstruct a metric ROI as independently resumable PLY tiles on a shared lattice. See docs/TILED_RECONSTRUCTION.md. The manifest is ScanMerge-specific, not OGC 3D Tiles.

@@ -12,6 +12,9 @@ from .capture import projection
 from .layout import frame_directories
 from .pointcloud import _raster
 
+class NoSurface(ValueError):
+    pass
+
 class Volume:
     def __init__(self, lower, upper, voxel=.02, truncation=None, max_voxels=8_000_000):
         self.lower=np.asarray(lower,dtype=float)
@@ -30,6 +33,21 @@ class Volume:
         self.values=np.zeros(shape,dtype=np.float32)
         self.weights=np.zeros(shape,dtype=np.float32)
         self.frames=0
+        self.grid_origin=self.lower.copy()
+        self.grid_start=np.zeros(3,dtype=int)
+
+    @classmethod
+    def from_grid(cls,origin,start,stop,voxel,max_voxels=8_000_000):
+        import math
+        origin=np.asarray(origin,float);start=np.asarray(start,int);stop=np.asarray(stop,int)
+        shape=tuple(int(n) for n in stop-start+1)
+        if origin.shape!=(3,) or start.shape!=(3,) or stop.shape!=(3,) or not np.isfinite(origin).all() or not .003<=voxel<=.2 or min(shape)<2 or math.prod(shape)>max_voxels:
+            raise ValueError('Invalid lattice or voxel budget')
+        obj=cls.__new__(cls)
+        obj.grid_origin=origin;obj.grid_start=start;obj.lower=origin+start*voxel
+        obj.voxel=float(voxel);obj.trunc=4*voxel;obj.shape=shape
+        obj.values=np.zeros(shape,dtype=np.float32);obj.weights=np.zeros(shape,dtype=np.float32);obj.frames=0
+        return obj
 
     def integrate(self, depth, confidence, K, T, rgb_size, min_confidence=2, chunk=131072):
         depth=np.asarray(depth,dtype=float)
@@ -47,7 +65,7 @@ class Volume:
         n=val.size
         for start in range(0,n,chunk):
             ids=np.arange(start,min(start+chunk,n))
-            xyz=np.stack(np.unravel_index(ids,self.shape),axis=1)*self.voxel+self.lower
+            xyz=(np.stack(np.unravel_index(ids,self.shape),axis=1)+self.grid_start)*self.voxel+self.grid_origin
             q=xyz@P[:,:3].T+P[:,3]
             z=q[:,2]
             front=np.isfinite(q).all(axis=1)&(z>.15)&(z<=5+self.trunc)
@@ -72,15 +90,19 @@ class Volume:
             weight[ids]=old+add
         self.frames+=1
 
-    def mesh(self, min_weight=2.):
+    def mesh(self, min_weight=2., grid_coordinates=False):
         if not np.isfinite(min_weight) or min_weight<=0:
             raise ValueError("Invalid minimum weight")
         known=self.weights>=min_weight
         if not np.any(known) or not np.any(self.values[known]<0) or not np.any(self.values[known]>0):
-            raise ValueError("No observed zero crossing")
+            raise NoSurface("No observed zero crossing")
         field=self.values.copy()
         field[~known]=1.
-        verts,faces,_,_=marching_cubes(field,level=0,allow_degenerate=False,mask=known)
+        try:
+            verts,faces,_,_=marching_cubes(field,level=0,allow_degenerate=False,mask=known)
+        except RuntimeError as exc:
+            if 'No surface found' in str(exc): raise NoSurface(str(exc)) from exc
+            raise
         # Discard triangles from cells touching any unknown corner. This is
         # deliberately conservative near holes; no closure of unseen surfaces.
         cell=np.floor(verts[faces].mean(axis=1)+1e-6).astype(int)
@@ -91,9 +113,10 @@ class Volume:
                 for dz in (0,1):
                     valid &= known[cell[:,0]+dx,cell[:,1]+dy,cell[:,2]+dz]
         faces=faces[valid]
-        if not len(faces): raise ValueError("No fully observed surface cells")
+        if not len(faces): raise NoSurface("No fully observed surface cells")
         used,inv=np.unique(faces.ravel(),return_inverse=True)
-        return verts[used].astype(float)*self.voxel+self.lower,inv.reshape(-1,3)
+        vertices=verts[used].astype(float)
+        return (vertices if grid_coordinates else (vertices+self.grid_start)*self.voxel+self.grid_origin),inv.reshape(-1,3)
 
 def integrate_capture(volume, root, alignment=None, min_confidence=2, frame_step=1):
     root=Path(root)
