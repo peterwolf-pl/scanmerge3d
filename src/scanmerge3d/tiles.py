@@ -1,6 +1,7 @@
 """Sequential, resumable TSDF tiles on one metric lattice."""
 from collections import OrderedDict
 import argparse
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import itertools
@@ -15,6 +16,7 @@ import cv2
 from .calibration import load_calibration, has_distortion, has_rgb_depth_offset, depth_intrinsics, undistort_image
 from .capture import projection
 from .fusion import Volume, NoSurface, write_mesh
+from .fusion_metal import MetalTSDFClient, find_metal_worker, metal_capability
 from .layout import FRAME, frame_directories
 from .pointcloud import _raster
 
@@ -168,22 +170,52 @@ def _load_rasters(folder, m, snapshots, cache=None, max_cached=128):
     return d, c
 
 
-def reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,cache=None):
+def _open_metal_backend(backend):
+    if backend not in ('auto', 'metal', 'cpu'):
+        raise ValueError("Invalid TSDF backend; expected 'auto', 'metal', or 'cpu'")
+    if backend == 'cpu':
+        return None
+    if backend == 'metal':
+        if find_metal_worker() is None:
+            raise RuntimeError('Metal TSDF binary not found; run apps/macos-tsdf/build.sh')
+        return MetalTSDFClient()
+    return MetalTSDFClient() if metal_capability().get('available') else None
+
+
+def reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,cache=None,metal_client=None,frame_ids=None):
     low=np.asarray(tile['halo_lo']); high=np.asarray(tile['halo_hi'])
     vol=Volume.from_grid(origin,low,high,voxel)
     used=0
-    for folder,m,K,T,P,w,h,snapshots in frames:
-        P_d=m.get('_P_depth',P)
-        if not visible(P_d,w,h,origin+low*voxel,origin+high*voxel,vol.trunc): continue
-        d,c=_load_rasters(folder,m,snapshots,cache)
-        vol.integrate(d,c,K,m.get('_T_depth',T),(w,h),confidence);used+=1
+    if metal_client is not None:
+        views=[]
+        if frame_ids is None:
+            frame_ids={}
+        for folder,m,K,T,P,w,h,snapshots in frames:
+            P_d=m.get('_P_depth',P)
+            if not visible(P_d,w,h,origin+low*voxel,origin+high*voxel,vol.trunc): continue
+            d,c=_load_rasters(folder,m,snapshots,cache)
+            fid=frame_ids.get(folder)
+            if fid is None:
+                fid=len(frame_ids)+1
+                frame_ids[folder]=fid
+            metal_client.register_frame(fid,d,c)
+            views.append((fid,K,m.get('_T_depth',T),w,h,d.shape[1],d.shape[0]))
+            used+=1
+        if views:
+            metal_client.integrate_into_volume(vol,views,min_confidence=confidence)
+    else:
+        for folder,m,K,T,P,w,h,snapshots in frames:
+            P_d=m.get('_P_depth',P)
+            if not visible(P_d,w,h,origin+low*voxel,origin+high*voxel,vol.trunc): continue
+            d,c=_load_rasters(folder,m,snapshots,cache)
+            vol.integrate(d,c,K,m.get('_T_depth',T),(w,h),confidence);used+=1
     try: v,f=vol.mesh(min_weight,grid_coordinates=True)
     except NoSurface: return np.empty((0,3)),np.empty((0,3),int),used
     v,f=select_faces(v+low,f,tile['lo'],tile['hi'],shape)
     return origin+v*voxel,f,used
 
 
-def run(captures,output,bounds,voxel=.02,cells=96,halo=4,network=None,confidence=2,min_weight=2.,frame_step=1,progress=None):
+def run(captures,output,bounds,voxel=.02,cells=96,halo=4,network=None,confidence=2,min_weight=2.,frame_step=1,progress=None,backend='auto'):
     if confidence not in (0,1,2) or not math.isfinite(min_weight) or min_weight<=0:
         raise ValueError('Invalid confidence or weight')
     captures=[Path(p).resolve() for p in captures];output=Path(output).resolve()
@@ -203,34 +235,39 @@ def run(captures,output,bounds,voxel=.02,cells=96,halo=4,network=None,confidence
         else: atomic_json(p,config)
         records=[]
         raster_cache=OrderedDict()
-        for idx,tile in enumerate(tiles,1):
-            folder=output/tile['id']; meta=folder/'tile.json'
-            if folder.exists():
-                r=json.loads(meta.read_text())
-                if any(r[k]!=v for k,v in tile.items()): raise ValueError('Existing tile metadata mismatch')
-                if r['state']=='mesh':
-                    if sha(folder/'mesh.ply')!=r['sha256']: raise ValueError('Existing tile checksum mismatch')
-                elif r['state']!='empty': raise ValueError('Invalid tile state')
-            else:
-                stage=output/('.'+tile['id']+'-'+uuid4().hex);stage.mkdir()
-                try:
-                    v,f,used=reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,raster_cache)
-                    r={**tile,'state':'mesh' if len(f) else 'empty','frames_integrated':used,
-                       'vertices':len(v),'triangles':len(f), 'bounds_m':(origin+np.array([tile['lo'],tile['hi']])*voxel).tolist()}
-                    if len(f):
-                        write_mesh(stage/'mesh.ply',v,f);r['sha256']=sha(stage/'mesh.ply');r['uri']=tile['id']+'/mesh.ply'
-                    atomic_json(stage/'tile.json',r);stage.rename(folder)
-                finally: shutil.rmtree(stage,ignore_errors=True)
-            records.append(r)
-            if progress is not None:
-                progress(idx, len(tiles), f"TSDF tile {idx}/{len(tiles)} ({r['state']})")
-            print(tile['id'],r['state'],r['triangles'],flush=True)
-        result={**config,'state':'complete','tiles':records,'triangles':sum(r['triangles'] for r in records)}
+        frame_ids={}
+        with ExitStack() as stack:
+            client_ctx=_open_metal_backend(backend)
+            metal_client=stack.enter_context(client_ctx) if client_ctx is not None else None
+            used_backend='metal' if metal_client is not None else 'cpu'
+            for idx,tile in enumerate(tiles,1):
+                folder=output/tile['id']; meta=folder/'tile.json'
+                if folder.exists():
+                    r=json.loads(meta.read_text())
+                    if any(r[k]!=v for k,v in tile.items()): raise ValueError('Existing tile metadata mismatch')
+                    if r['state']=='mesh':
+                        if sha(folder/'mesh.ply')!=r['sha256']: raise ValueError('Existing tile checksum mismatch')
+                    elif r['state']!='empty': raise ValueError('Invalid tile state')
+                else:
+                    stage=output/('.'+tile['id']+'-'+uuid4().hex);stage.mkdir()
+                    try:
+                        v,f,used=reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,raster_cache,metal_client,frame_ids)
+                        r={**tile,'state':'mesh' if len(f) else 'empty','frames_integrated':used,
+                           'vertices':len(v),'triangles':len(f), 'bounds_m':(origin+np.array([tile['lo'],tile['hi']])*voxel).tolist()}
+                        if len(f):
+                            write_mesh(stage/'mesh.ply',v,f);r['sha256']=sha(stage/'mesh.ply');r['uri']=tile['id']+'/mesh.ply'
+                        atomic_json(stage/'tile.json',r);stage.rename(folder)
+                    finally: shutil.rmtree(stage,ignore_errors=True)
+                records.append(r)
+                if progress is not None:
+                    progress(idx, len(tiles), f"TSDF tile {idx}/{len(tiles)} [{used_backend}] ({r['state']})")
+                print(tile['id'],r['state'],r['triangles'],flush=True)
+        result={**config,'state':'complete','backend':used_backend,'tiles':records,'triangles':sum(r['triangles'] for r in records)}
         atomic_json(output/'tileset.json',result)
         return result
 
 
-def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progress=None):
+def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progress=None, backend='auto'):
     """Incrementally integrate new capture(s) onto an existing verified TSDF tileset.
 
     Untouched tiles whose halo AABB is not intersected by any new frame are reused
@@ -321,60 +358,65 @@ def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progre
         reused = 0
         recomputed = 0
         raster_cache = OrderedDict()
-        for idx, tile in enumerate(tiles, 1):
-            folder = output / tile['id']
-            halo_lo_m = origin + np.asarray(tile['halo_lo']) * voxel
-            halo_hi_m = origin + np.asarray(tile['halo_hi']) * voxel
-            bounds_m = (origin + np.array([tile['lo'], tile['hi']]) * voxel).tolist()
-            bkey = tuple(np.rint(np.asarray(bounds_m, float).ravel() * 10000).astype(int))
-            touched_by_new = any(visible(P, w, h, halo_lo_m, halo_hi_m, trunc) for _, _, _, _, P, w, h, _ in new_frames)
-            bt = base_tile_map.get(bkey)
-            can_reuse = (
-                not touched_by_new
-                and bt is not None
-                and np.allclose(origin + np.asarray(tile['halo_lo']) * voxel,
-                                base_origin + np.asarray(bt['halo_lo']) * voxel, atol=1e-7)
-                and np.allclose(origin + np.asarray(tile['halo_hi']) * voxel,
-                                base_origin + np.asarray(bt['halo_hi']) * voxel, atol=1e-7)
-            )
-            stage = output / ('.' + tile['id'] + '-' + uuid4().hex)
-            stage.mkdir()
-            try:
-                if can_reuse:
-                    r = {
-                        **tile, 'state': bt['state'], 'frames_integrated': bt['frames_integrated'],
-                        'vertices': bt['vertices'], 'triangles': bt['triangles'], 'bounds_m': bounds_m,
-                    }
-                    if bt['state'] == 'mesh':
-                        src_ply = base_dir / bt['id'] / 'mesh.ply'
-                        if sha(src_ply) != bt['sha256']:
-                            raise ValueError('Base tile checksum mismatch')
-                        shutil.copyfile(src_ply, stage / 'mesh.ply')
-                        r['sha256'] = bt['sha256']
-                        r['uri'] = tile['id'] + '/mesh.ply'
-                    atomic_json(stage / 'tile.json', r)
-                    stage.rename(folder)
-                    reused += 1
-                else:
-                    v, f, used = reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, raster_cache)
-                    r = {
-                        **tile, 'state': 'mesh' if len(f) else 'empty', 'frames_integrated': used,
-                        'vertices': len(v), 'triangles': len(f), 'bounds_m': bounds_m,
-                    }
-                    if len(f):
-                        write_mesh(stage / 'mesh.ply', v, f)
-                        r['sha256'] = sha(stage / 'mesh.ply')
-                        r['uri'] = tile['id'] + '/mesh.ply'
-                    atomic_json(stage / 'tile.json', r)
-                    stage.rename(folder)
-                    recomputed += 1
-            finally:
-                shutil.rmtree(stage, ignore_errors=True)
-            records.append(r)
-            if progress is not None:
-                progress(idx, len(tiles), f"Extending TSDF tile {idx}/{len(tiles)} ({'reused' if can_reuse else r['state']})")
+        frame_ids = {}
+        with ExitStack() as stack:
+            client_ctx = _open_metal_backend(backend)
+            metal_client = stack.enter_context(client_ctx) if client_ctx is not None else None
+            used_backend = 'metal' if metal_client is not None else 'cpu'
+            for idx, tile in enumerate(tiles, 1):
+                folder = output / tile['id']
+                halo_lo_m = origin + np.asarray(tile['halo_lo']) * voxel
+                halo_hi_m = origin + np.asarray(tile['halo_hi']) * voxel
+                bounds_m = (origin + np.array([tile['lo'], tile['hi']]) * voxel).tolist()
+                bkey = tuple(np.rint(np.asarray(bounds_m, float).ravel() * 10000).astype(int))
+                touched_by_new = any(visible(P, w, h, halo_lo_m, halo_hi_m, trunc) for _, _, _, _, P, w, h, _ in new_frames)
+                bt = base_tile_map.get(bkey)
+                can_reuse = (
+                    not touched_by_new
+                    and bt is not None
+                    and np.allclose(origin + np.asarray(tile['halo_lo']) * voxel,
+                                    base_origin + np.asarray(bt['halo_lo']) * voxel, atol=1e-7)
+                    and np.allclose(origin + np.asarray(tile['halo_hi']) * voxel,
+                                    base_origin + np.asarray(bt['halo_hi']) * voxel, atol=1e-7)
+                )
+                stage = output / ('.' + tile['id'] + '-' + uuid4().hex)
+                stage.mkdir()
+                try:
+                    if can_reuse:
+                        r = {
+                            **tile, 'state': bt['state'], 'frames_integrated': bt['frames_integrated'],
+                            'vertices': bt['vertices'], 'triangles': bt['triangles'], 'bounds_m': bounds_m,
+                        }
+                        if bt['state'] == 'mesh':
+                            src_ply = base_dir / bt['id'] / 'mesh.ply'
+                            if sha(src_ply) != bt['sha256']:
+                                raise ValueError('Base tile checksum mismatch')
+                            shutil.copyfile(src_ply, stage / 'mesh.ply')
+                            r['sha256'] = bt['sha256']
+                            r['uri'] = tile['id'] + '/mesh.ply'
+                        atomic_json(stage / 'tile.json', r)
+                        stage.rename(folder)
+                        reused += 1
+                    else:
+                        v, f, used = reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, raster_cache, metal_client, frame_ids)
+                        r = {
+                            **tile, 'state': 'mesh' if len(f) else 'empty', 'frames_integrated': used,
+                            'vertices': len(v), 'triangles': len(f), 'bounds_m': bounds_m,
+                        }
+                        if len(f):
+                            write_mesh(stage / 'mesh.ply', v, f)
+                            r['sha256'] = sha(stage / 'mesh.ply')
+                            r['uri'] = tile['id'] + '/mesh.ply'
+                        atomic_json(stage / 'tile.json', r)
+                        stage.rename(folder)
+                        recomputed += 1
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+                records.append(r)
+                if progress is not None:
+                    progress(idx, len(tiles), f"Extending TSDF tile {idx}/{len(tiles)} [{used_backend}] ({'reused' if can_reuse else r['state']})")
         result = {
-            **config, 'state': 'complete', 'tiles': records,
+            **config, 'state': 'complete', 'backend': used_backend, 'tiles': records,
             'triangles': sum(r['triangles'] for r in records),
             'base_tileset_sha256': sha(base_manifest),
             'reused_tiles': reused, 'recomputed_tiles': recomputed,
@@ -391,9 +433,10 @@ def main():
     parser.add_argument('--voxel-mm',type=float,default=20)
     parser.add_argument('--tile-cells',type=int,default=96)
     parser.add_argument('--frame-step',type=int,default=1)
+    parser.add_argument('--backend',choices=['auto','metal','cpu'],default='auto')
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
     network=json.loads(args.network.read_text()) if args.network else None
-    run(args.captures,args.output,args.bounds,args.voxel_mm/1000,args.tile_cells,network=network,frame_step=args.frame_step)
+    run(args.captures,args.output,args.bounds,args.voxel_mm/1000,args.tile_cells,network=network,frame_step=args.frame_step,backend=args.backend)
 
 if __name__=='__main__': main()

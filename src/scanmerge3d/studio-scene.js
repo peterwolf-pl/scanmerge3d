@@ -1,9 +1,10 @@
-/* Streaming preview for ScanMerge-generated GLB tiles with UV textures or linear vertex colors. */
+/* Streaming preview for ScanMerge room GLB tiles and composed Object Capture assets. */
 (()=>{
 "use strict";
 const $=id=>document.getElementById(id);
 const canvas=$("sceneCanvas"),gl=canvas.getContext("webgl2",{antialias:false});
-const info=$("sceneInfo"),BUDGET=256*1024*1024,MAX_TILE=48*1024*1024,MAX_TILES=32;
+const info=$("sceneInfo"),BUDGET=384*1024*1024,MAX_TILE=96*1024*1024,MAX_ITEMS=48;
+const IDENT=new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 let manifest=null,name="",generation=0,cache=new Map(),resident=0,pending=null;
 let focus=[0,0,0],orbit=[.7,.3],distance=5,extent=10,program=null,U={},A=-1,C=-1,T_UV=-1,drag=null,gridBuf=null,gridCount=0;
 const ANISO=gl?gl.getExtension("EXT_texture_filter_anisotropic"):null;
@@ -11,6 +12,7 @@ const MAX_ANISO=ANISO?gl.getParameter(ANISO.MAX_TEXTURE_MAX_ANISOTROPY_EXT):1;
 const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0), sub=(a,b)=>a.map((v,i)=>v-b[i]);
 const norm=a=>{const n=Math.hypot(...a);return a.map(v=>v/n)};
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+function toColMajor(m){if(!m)return IDENT;return new Float32Array([m[0][0],m[1][0],m[2][0],m[3][0], m[0][1],m[1][1],m[2][1],m[3][1], m[0][2],m[1][2],m[2][2],m[3][2], m[0][3],m[1][3],m[2][3],m[3][3]])}
 function shader(type,source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
 function buildGrid(){
  const verts=[];const push=(x,y,z,r,g,b)=>verts.push(x,y,z,r,g,b,1);
@@ -28,25 +30,41 @@ function buildGrid(){
 try{
  if(!gl)throw Error("WebGL2 unavailable");
  const v=shader(gl.VERTEX_SHADER,`#version 300 es
- in vec3 position; in vec4 vertexColor; in vec2 texCoord; out vec3 observedColor; out vec2 vUv; uniform vec3 offset,eye,right,up,forward; uniform float aspect,nearZ,farZ;
- out vec3 viewPos;
- void main(){observedColor=vertexColor.rgb;vUv=texCoord;vec3 d=position+offset-eye;float z=dot(d,forward);
- viewPos=vec3(dot(d,right),dot(d,up),z);
- gl_Position=vec4(viewPos.x*1.732/aspect,viewPos.y*1.732,((farZ+nearZ)*z-2.*farZ*nearZ)/(farZ-nearZ),z);}`);
+ in vec3 position; in vec4 vertexColor; in vec2 texCoord;
+ out vec3 observedColor; out vec2 vUv; out vec3 viewPos;
+ uniform vec3 offset,eye,right,up,forward; uniform mat4 modelMatrix; uniform float aspect,nearZ,farZ;
+ void main(){
+  observedColor=vertexColor.rgb; vUv=texCoord;
+  vec4 wp=modelMatrix*vec4(position,1.);
+  vec3 d=wp.xyz+offset-eye; float z=dot(d,forward);
+  viewPos=vec3(dot(d,right),dot(d,up),z);
+  gl_Position=vec4(viewPos.x*1.732/aspect,viewPos.y*1.732,((farZ+nearZ)*z-2.*farZ*nearZ)/(farZ-nearZ),z);
+ }`);
  const f=shader(gl.FRAGMENT_SHADER,`#version 300 es
- precision highp float; in vec3 viewPos;in vec3 observedColor;in vec2 vUv;uniform int renderMode;uniform sampler2D tex;out vec4 color;
- void main(){if(renderMode==2){color=vec4(observedColor,1.);return;}
- if(renderMode==3){color=vec4(texture(tex,vUv).rgb,1.);return;}
- vec3 n=normalize(cross(dFdx(viewPos),dFdy(viewPos)));
- float l=.28+.72*abs(dot(n,normalize(vec3(.4,.6,.7))));vec3 c=clamp(observedColor,0.,1.);vec3 srgb=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));color=vec4(renderMode==1?srgb:vec3(.72,.76,.80)*l,1.);}`);
+ precision highp float; in vec3 viewPos;in vec3 observedColor;in vec2 vUv;
+ uniform int renderMode; uniform sampler2D tex; uniform vec3 baseColor; out vec4 color;
+ void main(){
+  if(renderMode==2){color=vec4(observedColor,1.);return;}
+  if(renderMode==3){color=vec4(texture(tex,vUv).rgb,1.);return;}
+  vec3 n=normalize(cross(dFdx(viewPos),dFdy(viewPos)));
+  float l=.28+.72*abs(dot(n,normalize(vec3(.4,.6,.7))));
+  vec3 c=clamp(observedColor,0.,1.);
+  vec3 srgb=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));
+  color=vec4(renderMode==1?srgb:baseColor*l,1.);
+ }`);
  program=gl.createProgram();gl.attachShader(program,v);gl.attachShader(program,f);gl.linkProgram(program);
  gl.deleteShader(v);gl.deleteShader(f);
  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
  A=gl.getAttribLocation(program,"position");C=gl.getAttribLocation(program,"vertexColor");T_UV=gl.getAttribLocation(program,"texCoord");
- for(const n of ["offset","eye","right","up","forward","aspect","nearZ","farZ","renderMode","tex"])U[n]=gl.getUniformLocation(program,n);
+ for(const n of ["offset","eye","right","up","forward","modelMatrix","aspect","nearZ","farZ","renderMode","tex","baseColor"])U[n]=gl.getUniformLocation(program,n);
  gl.enable(gl.DEPTH_TEST);buildGrid();
 }catch(e){info.textContent=e.message;return}
-function drop(key){const a=cache.get(key);if(!a)return;gl.deleteBuffer(a.vbo);gl.deleteBuffer(a.ibo);if(a.cbo)gl.deleteBuffer(a.cbo);if(a.tbo)gl.deleteBuffer(a.tbo);if(a.tex)gl.deleteTexture(a.tex);resident-=a.bytes;cache.delete(key)}
+function drop(key){
+ const a=cache.get(key);if(!a)return;
+ for(const p of a.primitives){gl.deleteBuffer(p.vbo);gl.deleteBuffer(p.ibo);if(p.cbo)gl.deleteBuffer(p.cbo);if(p.tbo)gl.deleteBuffer(p.tbo)}
+ for(const t of a.textures)if(t)gl.deleteTexture(t);
+ resident-=a.bytes;cache.delete(key);
+}
 function clear(){for(const key of cache.keys())drop(key);if(pending)pending.controller.abort()}
 function camera(){
  const d=Math.min(devicePixelRatio||1,2),w=Math.max(1,Math.round(canvas.clientWidth*d)),h=Math.max(1,Math.round(canvas.clientHeight*d));
@@ -55,21 +73,32 @@ function camera(){
  const eye=focus.map((v,i)=>v+distance*dir[i]),forward=dir.map(v=>-v),right=norm(cross(forward,[0,1,0])),up=cross(right,forward);
  return {eye,forward,right,up,aspect:w/h,near:Math.max(.001,distance*.0005),far:Math.max(20,distance+extent*4)};
 }
+function inFrustum(bounds,c){
+ const [lo,hi]=bounds,center=lo.map((v,i)=>(v+hi[i])/2),r=Math.hypot(...sub(hi,lo))/2,d=sub(center,c.eye),z=dot(d,c.forward);
+ if(z+r<c.near||z-r>c.far||Math.abs(dot(d,c.right))>Math.max(0,z)*c.aspect/1.732+r*(1+c.aspect/1.732)||Math.abs(dot(d,c.up))>Math.max(0,z)/1.732+r*1.6)return null;
+ return {r,z,pixels:canvas.height*1.732*r/Math.max(c.near,z-r)};
+}
 function choose(c){
  if(!manifest)return [];
  const wanted=[];
- for(const t of manifest.tiles){
-  const [lo,hi]=t.bounds_m,center=lo.map((v,i)=>(v+hi[i])/2),r=Math.hypot(...sub(hi,lo))/2,d=sub(center,c.eye),z=dot(d,c.forward);
-  if(z+r<c.near||z-r>c.far||Math.abs(dot(d,c.right))>Math.max(0,z)*c.aspect/1.732+r*(1+c.aspect/1.732)||Math.abs(dot(d,c.up))>Math.max(0,z)/1.732+r*1.6)continue;
-  const pixels=canvas.height*1.732*r/Math.max(c.near,z-r);
-  const target=pixels<80?3:pixels<180?2:pixels<400?1:0;
+ for(const t of manifest.tiles||[]){
+  const f=inFrustum(t.bounds_m,c);if(!f)continue;
+  const target=f.pixels<80?3:f.pixels<180?2:f.pixels<400?1:0;
   let candidates=t.levels.filter(l=>l.bytes<=MAX_TILE).sort((a,b)=>a.level-b.level);
   if(!candidates.length)continue;
   const level=candidates.find(l=>l.level>=target)||candidates[candidates.length-1];
-  wanted.push({tile:t,level,z,pixels});
+  wanted.push({kind:"tile",level,z:f.z,pixels:f.pixels,matrix:IDENT});
+ }
+ const showObjs=$("sceneShowObjects")?$("sceneShowObjects").checked:true;
+ if(showObjs){
+  for(const o of manifest.objects||[]){
+   if(o.bytes>MAX_TILE)continue;
+   const f=inFrustum(o.bounds_m,c);if(!f)continue;
+   wanted.push({kind:"object",level:{uri:o.uri,bytes:o.bytes,level:0},z:f.z,pixels:f.pixels+1e6,matrix:toColMajor(o.T_reference_model)});
+  }
  }
  wanted.sort((a,b)=>b.pixels-a.pixels);
- let used=0;return wanted.filter(w=>{if(used+w.level.bytes>BUDGET)return false;used+=w.level.bytes;return true}).slice(0,MAX_TILES);
+ let used=0;return wanted.filter(w=>{if(used+w.level.bytes>BUDGET)return false;used+=w.level.bytes;return true}).slice(0,MAX_ITEMS);
 }
 function decode(buffer){
  const dv=new DataView(buffer);
@@ -77,69 +106,92 @@ function decode(buffer){
  const n=dv.getUint32(12,true),b=20+n;
  if(b+8>buffer.byteLength||dv.getUint32(16,true)!==0x4e4f534a||dv.getUint32(b+4,true)!==0x004e4942||b+8+dv.getUint32(b,true)!==buffer.byteLength)throw Error("Invalid GLB chunks");
  const j=JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,20,n)));
- const node=j.nodes[0],p=j.meshes[0].primitives[0],v=j.accessors[p.attributes.POSITION],f=j.accessors[p.indices];
- if(v.componentType!==5126||v.type!=="VEC3"||f.componentType!==5125||f.type!=="SCALAR"||p.mode!==4||f.count%3)throw Error("Unsupported tile format");
- function view(a,width){const bv=j.bufferViews[a.bufferView],offset=(bv.byteOffset||0)+(a.byteOffset||0),size=a.count*width;
-  if(bv.buffer!==0||bv.byteStride||!Number.isSafeInteger(offset)||!Number.isSafeInteger(size)||offset<0||size<=0||offset+size>dv.getUint32(b,true)||size>bv.byteLength)throw Error("Invalid buffer view");
-  return b+8+offset;
- }
- const vertices=new Float32Array(buffer,view(v,12),v.count*3),indices=new Uint32Array(buffer,view(f,4),f.count);
- if(!vertices.every(Number.isFinite)||indices.some(i=>i>=v.count))throw Error("Invalid geometry");
+ const node=(j.nodes&&j.nodes[0])||{};
  const offset=node.translation||[0,0,0];if(offset.length!==3||!offset.every(Number.isFinite))throw Error("Invalid origin");
- let colors=null,uvs=null,texBytes=null;
- if(p.attributes.COLOR_0!==undefined){
-  const c=j.accessors[p.attributes.COLOR_0];
-  if(c.componentType!==5121||c.type!=="VEC4"||!c.normalized||c.count!==v.count)throw Error("Unsupported vertex colors");
-  colors=new Uint8Array(buffer,view(c,4),c.count*4);
+ function view(a,width){const bv=j.bufferViews[a.bufferView],offsetBv=(bv.byteOffset||0)+(a.byteOffset||0),size=a.count*width;
+  if(bv.buffer!==0||bv.byteStride||!Number.isSafeInteger(offsetBv)||!Number.isSafeInteger(size)||offsetBv<0||size<=0||offsetBv+size>dv.getUint32(b,true)||size>bv.byteLength)throw Error("Invalid buffer view");
+  return b+8+offsetBv;
  }
- if(p.attributes.TEXCOORD_0!==undefined){
-  const t=j.accessors[p.attributes.TEXCOORD_0];
-  if(t.componentType!==5126||t.type!=="VEC2"||t.count!==v.count)throw Error("Unsupported UVs");
-  uvs=new Float32Array(buffer,view(t,8),t.count*2);
- }
- if(j.images&&j.images.length&&j.images[0].bufferView!==undefined){
-  const bv=j.bufferViews[j.images[0].bufferView],off=bv.byteOffset||0,sz=bv.byteLength;
+ const images=[];
+ for(const im of j.images||[]){
+  if(im.bufferView===undefined){images.push(null);continue}
+  const bv=j.bufferViews[im.bufferView],off=bv.byteOffset||0,sz=bv.byteLength;
   if(bv.buffer!==0||!Number.isSafeInteger(off)||!Number.isSafeInteger(sz)||off<0||sz<=0||off+sz>dv.getUint32(b,true))throw Error("Invalid image view");
-  texBytes=new Uint8Array(buffer,b+8+off,sz);
+  images.push({bytes:new Uint8Array(buffer,b+8+off,sz),mime:im.mimeType||"image/png"});
  }
- return {vertices,indices,offset,colors,uvs,texBytes};
+ const primitives=[];
+ for(const mesh of j.meshes||[]){
+  for(const p of mesh.primitives||[]){
+   if(p.mode!==undefined&&p.mode!==4)continue;
+   const v=j.accessors[p.attributes.POSITION],f=j.accessors[p.indices];
+   if(!v||!f||v.componentType!==5126||v.type!=="VEC3"||f.componentType!==5125||f.type!=="SCALAR"||f.count%3)throw Error("Unsupported GLB primitive");
+   const vertices=new Float32Array(buffer,view(v,12),v.count*3),indices=new Uint32Array(buffer,view(f,4),f.count);
+   if(!vertices.every(Number.isFinite)||indices.some(i=>i>=v.count))throw Error("Invalid geometry");
+   let colors=null,uvs=null,imgIdx=-1,factor=[.72,.76,.80];
+   if(p.attributes.COLOR_0!==undefined){
+    const c=j.accessors[p.attributes.COLOR_0];
+    if(c.componentType!==5121||c.type!=="VEC4"||!c.normalized||c.count!==v.count)throw Error("Unsupported vertex colors");
+    colors=new Uint8Array(buffer,view(c,4),c.count*4);
+   }
+   if(p.attributes.TEXCOORD_0!==undefined){
+    const t=j.accessors[p.attributes.TEXCOORD_0];
+    if(t.componentType!==5126||t.type!=="VEC2"||t.count!==v.count)throw Error("Unsupported UVs");
+    uvs=new Float32Array(buffer,view(t,8),t.count*2);
+   }
+   if(p.material!==undefined&&j.materials&&j.materials[p.material]){
+    const pbr=j.materials[p.material].pbrMetallicRoughness||{};
+    if(Array.isArray(pbr.baseColorFactor)&&pbr.baseColorFactor.length>=3)factor=pbr.baseColorFactor.slice(0,3);
+    if(pbr.baseColorTexture&&j.textures&&j.textures[pbr.baseColorTexture.index]){
+     const src=j.textures[pbr.baseColorTexture.index].source;
+     if(src!==undefined&&images[src])imgIdx=src;
+    }
+   }
+   primitives.push({vertices,indices,colors,uvs,imgIdx,factor});
+  }
+ }
+ return {primitives,images,offset};
 }
 async function load(w,gen){
  const controller=new AbortController();pending={controller,key:w.level.uri};
- let bmp=null;
+ let bitmaps=[];
  try{
   const r=await fetch("/api/scenes/"+encodeURIComponent(name)+"/asset/"+encodeURIComponent(w.level.uri),{signal:controller.signal});
-  if(!r.ok)throw Error("Tile request failed: "+r.status);
+  if(!r.ok)throw Error("Asset request failed: "+r.status);
   const buffer=await r.arrayBuffer();
   if(gen!==generation)return;
-  if(buffer.byteLength!==w.level.bytes||buffer.byteLength>MAX_TILE)throw Error("Unexpected tile size");
+  if(buffer.byteLength!==w.level.bytes||buffer.byteLength>MAX_TILE)throw Error("Unexpected asset size");
   const a=decode(buffer);
-  if(a.texBytes&&a.uvs){
-   bmp=await createImageBitmap(new Blob([a.texBytes],{type:"image/png"}));
-   if(gen!==generation){bmp.close();bmp=null;return}
-  }
-  const texGpuBytes=bmp?bmp.width*bmp.height*4:0;
-  const bytes=a.vertices.byteLength+a.indices.byteLength+(a.colors?a.colors.byteLength:0)+(a.uvs?a.uvs.byteLength:0)+texGpuBytes;
-  if(resident+bytes>BUDGET){if(bmp){bmp.close();bmp=null}return}
-  const vbo=gl.createBuffer(),ibo=gl.createBuffer(),cbo=a.colors?gl.createBuffer():null,tbo=a.uvs?gl.createBuffer():null,tex=bmp?gl.createTexture():null;
-  gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,a.vertices,gl.STATIC_DRAW);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,a.indices,gl.STATIC_DRAW);
-  if(cbo){gl.bindBuffer(gl.ARRAY_BUFFER,cbo);gl.bufferData(gl.ARRAY_BUFFER,a.colors,gl.STATIC_DRAW)}
-  if(tbo){gl.bindBuffer(gl.ARRAY_BUFFER,tbo);gl.bufferData(gl.ARRAY_BUFFER,a.uvs,gl.STATIC_DRAW)}
-  if(tex&&bmp){
+  bitmaps=await Promise.all(a.images.map(im=>im?createImageBitmap(new Blob([im.bytes],{type:im.mime})):Promise.resolve(null)));
+  if(gen!==generation){bitmaps.forEach(b=>b&&b.close());return}
+  let bytes=0;
+  for(const p of a.primitives)bytes+=p.vertices.byteLength+p.indices.byteLength+(p.colors?p.colors.byteLength:0)+(p.uvs?p.uvs.byteLength:0);
+  for(const b of bitmaps)if(b)bytes+=b.width*b.height*4;
+  if(resident+bytes>BUDGET){bitmaps.forEach(b=>b&&b.close());return}
+  const textures=bitmaps.map(bmp=>{
+   if(!bmp)return null;
+   const tex=gl.createTexture();
    gl.bindTexture(gl.TEXTURE_2D,tex);
    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,bmp);
-   bmp.close();bmp=null;
+   bmp.close();
    gl.generateMipmap(gl.TEXTURE_2D);
    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
    if(ANISO)gl.texParameterf(gl.TEXTURE_2D,ANISO.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(8,MAX_ANISO));
-  }
-  if(gl.getError()!==gl.NO_ERROR){gl.deleteBuffer(vbo);gl.deleteBuffer(ibo);if(cbo)gl.deleteBuffer(cbo);if(tbo)gl.deleteBuffer(tbo);if(tex)gl.deleteTexture(tex);throw Error("GPU allocation failed")}
-  cache.set(w.level.uri,{vbo,ibo,cbo,tbo,tex,bytes,count:a.indices.length,offset:a.offset});resident+=bytes;
- }catch(e){if(bmp){bmp.close();bmp=null}if(e.name!=="AbortError"&&gen===generation){info.textContent=e.message;failed.add(w.level.uri)}}
+   return tex;
+  });
+  bitmaps=[];
+  const primitives=a.primitives.map(p=>{
+   const vbo=gl.createBuffer(),ibo=gl.createBuffer(),cbo=p.colors?gl.createBuffer():null,tbo=p.uvs?gl.createBuffer():null;
+   gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,p.vertices,gl.STATIC_DRAW);
+   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,p.indices,gl.STATIC_DRAW);
+   if(cbo){gl.bindBuffer(gl.ARRAY_BUFFER,cbo);gl.bufferData(gl.ARRAY_BUFFER,p.colors,gl.STATIC_DRAW)}
+   if(tbo){gl.bindBuffer(gl.ARRAY_BUFFER,tbo);gl.bufferData(gl.ARRAY_BUFFER,p.uvs,gl.STATIC_DRAW)}
+   return {vbo,ibo,cbo,tbo,imgIdx:p.imgIdx,factor:p.factor,count:p.indices.length};
+  });
+  cache.set(w.level.uri,{primitives,textures,bytes,offset:a.offset,matrix:w.matrix,kind:w.kind});resident+=bytes;
+ }catch(e){bitmaps.forEach(b=>b&&b.close());if(e.name!=="AbortError"&&gen===generation){info.textContent=e.message;failed.add(w.level.uri)}}
  finally{pending=null;schedule()}
 }
 let failed=new Set(),scheduled=false;
@@ -152,6 +204,7 @@ function draw(){
  for(const k of ["eye","right","up","forward"])gl.uniform3fv(U[k],c[k]);
  gl.uniform1f(U.aspect,c.aspect);gl.uniform1f(U.nearZ,c.near);gl.uniform1f(U.farZ,c.far);
  if(gridBuf){
+  gl.uniformMatrix4fv(U.modelMatrix,false,IDENT);
   gl.uniform3fv(U.offset,[0,0,0]);gl.uniform1i(U.renderMode,2);
   gl.bindBuffer(gl.ARRAY_BUFFER,gridBuf);
   gl.enableVertexAttribArray(A);gl.vertexAttribPointer(A,3,gl.FLOAT,false,28,0);
@@ -159,36 +212,54 @@ function draw(){
   if(T_UV>=0)gl.disableVertexAttribArray(T_UV);
   gl.drawArrays(gl.LINES,0,gridCount);
  }
- let triangles=0;
+ let triangles=0,objLoaded=0;
  const geomOnly=$("sceneGeometryOnly").checked;
  for(const w of wanted){
   const a=cache.get(w.level.uri);if(!a)continue;
+  if(w.kind==="object")objLoaded++;
+  gl.uniformMatrix4fv(U.modelMatrix,false,w.matrix);
   gl.uniform3fv(U.offset,a.offset);
-  gl.bindBuffer(gl.ARRAY_BUFFER,a.vbo);gl.enableVertexAttribArray(A);gl.vertexAttribPointer(A,3,gl.FLOAT,false,0,0);
-  if(a.tex&&a.tbo&&!geomOnly){
-   gl.disableVertexAttribArray(C);gl.vertexAttrib4f(C,1,1,1,1);
-   gl.bindBuffer(gl.ARRAY_BUFFER,a.tbo);gl.enableVertexAttribArray(T_UV);gl.vertexAttribPointer(T_UV,2,gl.FLOAT,false,0,0);
-   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,a.tex);gl.uniform1i(U.tex,0);
-   gl.uniform1i(U.renderMode,3);
-  }else{
-   if(T_UV>=0)gl.disableVertexAttribArray(T_UV);
-   if(a.cbo){gl.bindBuffer(gl.ARRAY_BUFFER,a.cbo);gl.enableVertexAttribArray(C);gl.vertexAttribPointer(C,4,gl.UNSIGNED_BYTE,true,0,0)}
-   else{gl.disableVertexAttribArray(C);gl.vertexAttrib4f(C,1,1,1,1)}
-   gl.uniform1i(U.renderMode,a.cbo&&!geomOnly?1:0);
+  for(const p of a.primitives){
+   gl.bindBuffer(gl.ARRAY_BUFFER,p.vbo);gl.enableVertexAttribArray(A);gl.vertexAttribPointer(A,3,gl.FLOAT,false,0,0);
+   const tex=p.imgIdx>=0?a.textures[p.imgIdx]:null;
+   if(tex&&p.tbo&&!geomOnly){
+    gl.disableVertexAttribArray(C);gl.vertexAttrib4f(C,1,1,1,1);
+    gl.bindBuffer(gl.ARRAY_BUFFER,p.tbo);gl.enableVertexAttribArray(T_UV);gl.vertexAttribPointer(T_UV,2,gl.FLOAT,false,0,0);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);gl.uniform1i(U.tex,0);
+    gl.uniform1i(U.renderMode,3);
+   }else{
+    if(T_UV>=0)gl.disableVertexAttribArray(T_UV);
+    if(p.cbo){gl.bindBuffer(gl.ARRAY_BUFFER,p.cbo);gl.enableVertexAttribArray(C);gl.vertexAttribPointer(C,4,gl.UNSIGNED_BYTE,true,0,0)}
+    else{gl.disableVertexAttribArray(C);gl.vertexAttrib4f(C,1,1,1,1)}
+    gl.uniform3fv(U.baseColor,p.factor||[.72,.76,.80]);
+    gl.uniform1i(U.renderMode,p.cbo&&!geomOnly?1:0);
+   }
+   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,p.ibo);gl.drawElements(gl.TRIANGLES,p.count,gl.UNSIGNED_INT,0);triangles+=p.count/3;
   }
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,a.ibo);gl.drawElements(gl.TRIANGLES,a.count,gl.UNSIGNED_INT,0);triangles+=a.count/3;
  }
- if(manifest)info.textContent=cache.size+" / "+wanted.length+" selected tiles | "+triangles.toLocaleString()+" triangles | "+(resident/1048576).toFixed(1)+" MiB GPU geometry"+(failed.size?" | Failed tiles: "+failed.size:"");
+ if(manifest){
+  const objTotal=(manifest.objects||[]).length;
+  const objTxt=objTotal?(" | "+objLoaded+"/"+objTotal+" Object Capture models"):"";
+  info.textContent=cache.size+" / "+wanted.length+" assets"+objTxt+" | "+triangles.toLocaleString()+" triangles | "+(resident/1048576).toFixed(1)+" MiB GPU"+(failed.size?" | Failed: "+failed.size:"");
+ }
  const next=wanted.find(w=>!cache.has(w.level.uri)&&!failed.has(w.level.uri));if(next&&!pending)load(next,generation);
 }
-async function refresh(){try{const rows=await request("/api/scenes");const sel=$("sceneSelect");if(!rows.length){sel.replaceChildren(new Option("No TSDF scenes built yet — reconstruct below",""));if(!manifest)info.textContent="No TSDF 3D scenes yet. Use 'Surface reconstruction & streaming' below to build one.";return}sel.replaceChildren(...rows.map(s=>new Option([s.scene.building,s.scene.floor,s.scene.room,s.name].filter(Boolean).join(" / "),s.name)));if(!manifest&&!name)await loadScene(rows[0].name)}catch(e){info.textContent=e.message}}
-function fit(){if(!manifest||!manifest.tiles.length)return;const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];for(const t of manifest.tiles)for(let i=0;i<3;i++){lo[i]=Math.min(lo[i],t.bounds_m[0][i]);hi[i]=Math.max(hi[i],t.bounds_m[1][i])}focus=lo.map((v,i)=>(v+hi[i])/2);extent=Math.max(.1,Math.hypot(...sub(hi,lo)));distance=extent*1.3;schedule()}
-async function loadScene(sceneName){const gen=++generation;clear();manifest=null;failed.clear();name=sceneName;if(!name){info.textContent="No TSDF 3D scene selected — build one in 'Surface reconstruction & streaming' below.";$("recRun")?.scrollIntoView({behavior:"smooth",block:"nearest"});return}try{const m=await request("/api/scenes/"+encodeURIComponent(name));if(gen!==generation)return;manifest=m;fit()}catch(e){if(gen===generation)info.textContent=e.message}}
+async function refresh(){try{const rows=await request("/api/scenes");const sel=$("sceneSelect");if(!rows.length){sel.replaceChildren(new Option("No TSDF scenes built yet — reconstruct below",""));if(!manifest)info.textContent="No TSDF 3D scenes yet. Use 'Surface reconstruction & streaming' below to build one.";return}sel.replaceChildren(...rows.map(s=>new Option(([s.scene.building,s.scene.floor,s.scene.room,s.name].filter(Boolean).join(" / "))+(s.objects?` (+${s.objects} obj)`:""),s.name)));if(!manifest&&!name)await loadScene(rows[0].name)}catch(e){info.textContent=e.message}}
+function fit(){
+ if(!manifest)return;
+ const boxes=[...(manifest.tiles||[]).map(t=>t.bounds_m),...(manifest.objects||[]).map(o=>o.bounds_m)];
+ if(!boxes.length)return;
+ const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+ for(const b of boxes)for(let i=0;i<3;i++){lo[i]=Math.min(lo[i],b[0][i]);hi[i]=Math.max(hi[i],b[1][i])}
+ focus=lo.map((v,i)=>(v+hi[i])/2);extent=Math.max(.1,Math.hypot(...sub(hi,lo)));distance=extent*1.3;schedule();
+}
+async function loadScene(sceneName){const gen=++generation;clear();manifest=null;failed.clear();name=sceneName;if(!name){info.textContent="No TSDF 3D scene selected — build one below.";$("recRun")?.scrollIntoView({behavior:"smooth",block:"nearest"});return}try{const m=await request("/api/scenes/"+encodeURIComponent(name));if(gen!==generation)return;manifest=m;fit()}catch(e){if(gen===generation)info.textContent=e.message}}
 window.loadSceneByName=async sceneName=>{await refresh();$("sceneSelect").value=sceneName;await loadScene(sceneName)};
 $("sceneRefresh").onclick=refresh;
 $("sceneLoad").onclick=()=>loadScene($("sceneSelect").value);
 $("sceneFit").onclick=fit;
 $("sceneGeometryOnly").onchange=schedule;
+if($("sceneShowObjects"))$("sceneShowObjects").onchange=schedule;
 canvas.oncontextmenu=e=>e.preventDefault();
 canvas.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,pan:e.shiftKey||e.button===2};canvas.setPointerCapture(e.pointerId)};
 canvas.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(drag.pan){const c=camera(),s=distance*.002;focus=focus.map((v,i)=>v-dx*s*c.right[i]+dy*s*c.up[i])}else{orbit[0]-=dx*.008;orbit[1]=Math.max(-1.5,Math.min(1.5,orbit[1]+dy*.008))}drag.x=e.clientX;drag.y=e.clientY;schedule()};

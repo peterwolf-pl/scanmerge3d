@@ -15,8 +15,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
 from pydantic import BaseModel
 from .appearance import export as export_colored_scene
+from .assets import list_assets, publish as publish_asset
 from .calibration import load_calibration, save_calibration
 from .capture import extract
+from .compose_scene import compose_streaming_scene
+from .fusion_metal import find_objectcapture_worker, metal_capability
 from .layout import frame_directories
 from .lod import export_lod
 from .registration import align_tags, rigid_fit, transform_points
@@ -26,7 +29,6 @@ from .pointcloud import export_capture
 from .cad import read_plan
 from .preview import estimate_bounds, sample_capture, sample_capture_vertices, sample_ply
 from .refine import check_tags, refine
-from .assets import list_assets
 from .quality import inspect_capture
 from .scenes import NAME as SCENE_NAME, mount_scenes
 from .submap_ba import optimize_submaps
@@ -52,12 +54,36 @@ class ReconstructRequest(BaseModel):
     mask_tags: bool = True
     harmonize: bool = True
     bundle_adjust: bool = True
+    tsdf_backend: str = "auto"
     network_job: str | None = None
     base_scene: str | None = None
     building: str = ""
     floor: str = ""
     room: str = ""
     bounds: list[float] | None = None
+
+class PublishAssetRequest(BaseModel):
+    object_id: str
+    reference_session: str
+    asset_job: str | None = None
+    asset_path: str | None = None
+    controls: list[dict]
+    checkpoints: list[dict]
+    review_note: str
+    threshold_mm: float = 15.0
+    metric: bool = False
+
+class ComposeObjectItem(BaseModel):
+    object_id: str
+    version: str
+    mask: dict | None = None
+    mask_review: str | None = None
+
+class ComposeSceneRequest(BaseModel):
+    base_scene: str
+    scene_name: str
+    objects: list[ComposeObjectItem]
+    review_note: str
 
 class MarkerInput(BaseModel):
     tag_id: int
@@ -345,6 +371,74 @@ def create_app(workspace, objectcapture_worker=None):
     @app.get("/api/assets")
     def assets():
         return list_assets(root)
+
+    @app.get("/api/capabilities")
+    def capabilities():
+        mc = metal_capability()
+        return {
+            "metal_tsdf": mc["available"],
+            "metal_device": mc.get("device"),
+            "object_capture": bool(worker and worker.is_file()),
+        }
+
+    @app.post("/api/assets/publish")
+    def api_publish_asset(spec: PublishAssetRequest):
+        import tempfile
+        try:
+            if spec.asset_job:
+                if not JOB_ID.fullmatch(spec.asset_job):
+                    raise ValueError("Invalid asset job ID")
+                asset_file = output / spec.asset_job / "model.usdz"
+            elif spec.asset_path:
+                cand = (root / spec.asset_path).resolve()
+                if cand != root and root not in cand.parents:
+                    raise ValueError("Asset path must stay inside workspace")
+                asset_file = cand
+            else:
+                raise ValueError("Specify asset_job or asset_path")
+            if not asset_file.is_file() or asset_file.is_symlink():
+                raise ValueError("Asset file not found")
+            with tempfile.NamedTemporaryFile("w", suffix=".json", dir=root / "objects" if (root / "objects").exists() else root) as tf:
+                json.dump({
+                    "object_id": spec.object_id,
+                    "reference_session": spec.reference_session,
+                    "controls": spec.controls,
+                    "checkpoints": spec.checkpoints,
+                }, tf)
+                tf.flush()
+                meta = publish_asset(
+                    root, asset_file, Path(tf.name), spec.review_note,
+                    threshold_m=spec.threshold_mm / 1000.0, metric=spec.metric,
+                )
+            return meta
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/compose")
+    def api_compose_scene(req: ComposeSceneRequest):
+        try:
+            if not SCENE_NAME.fullmatch(req.base_scene) or not SCENE_NAME.fullmatch(req.scene_name):
+                raise ValueError("Invalid base or output scene name")
+            base_dir = root / "scenes" / req.base_scene
+            out_dir = root / "scenes" / req.scene_name
+            if not (base_dir / "scene.json").is_file():
+                raise ValueError("Base scene not found")
+            if out_dir.exists():
+                raise ValueError("Output scene name already exists")
+            res = compose_streaming_scene(
+                root,
+                base_dir,
+                {"review_note": req.review_note, "objects": [o.model_dump() for o in req.objects]},
+                out_dir,
+            )
+            return {
+                "scene_name": req.scene_name,
+                "tiles": len(res["tiles"]),
+                "objects": len(res["objects"]),
+                "removed_triangles_by_object": res["removed_triangles_by_object"],
+            }
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc))
 
     @app.get("/api/photos")
     def list_photos():
@@ -981,11 +1075,11 @@ def create_app(workspace, objectcapture_worker=None):
             cb = lambda done, total, msg: update(job, stage=msg, progress=round(done / max(1, total), 3))
             if base_tiles_dir is not None:
                 update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
-                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb)
+                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=req.tsdf_backend)
             else:
                 update(job, stage=f"Integrating TSDF tiles ({req.voxel_mm:g} mm)")
                 tiles_res = run_tiles(captures, tiles_dir, bounds, voxel=req.voxel_mm / 1000.0,
-                                      network=network, frame_step=req.frame_step, progress=cb)
+                                      network=network, frame_step=req.frame_step, progress=cb, backend=req.tsdf_backend)
             mode = "none" if not req.colorize else req.appearance_mode
             if mode in ("uv", "vertex"):
                 msg = ("Baking photographic UV textures & exporting GLB scene"
@@ -1024,6 +1118,8 @@ def create_app(workspace, objectcapture_worker=None):
                 raise ValueError("Frame step must be 1-10")
             if req.appearance_mode not in ("uv", "vertex", "none"):
                 raise ValueError("Invalid appearance mode")
+            if req.tsdf_backend not in ("auto", "metal", "cpu"):
+                raise ValueError("Invalid TSDF backend")
             if not 128 <= int(req.atlas_size) <= 4096:
                 raise ValueError("Atlas size must be 128-4096")
             scene_dir = root / "scenes" / req.scene_name
@@ -1114,7 +1210,8 @@ def main():
     parser.add_argument("workspace",type=Path)
     parser.add_argument("--objectcapture-worker",type=Path,help="Path to built native executable")
     args = parser.parse_args()
-    uvicorn.run(create_app(args.workspace,args.objectcapture_worker),host="127.0.0.1",port=8765)
+    worker_path = args.objectcapture_worker or find_objectcapture_worker()
+    uvicorn.run(create_app(args.workspace,worker_path),host="127.0.0.1",port=8765)
 
 if __name__ == "__main__":
     main()

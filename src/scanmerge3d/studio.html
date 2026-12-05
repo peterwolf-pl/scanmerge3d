@@ -91,6 +91,7 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
       <button id="sceneLoad">Load scene</button>
       <button id="sceneFit">Fit</button>
       <label class="inline"><input id="sceneGeometryOnly" type="checkbox"> Geometry only</label>
+      <label class="inline"><input id="sceneShowObjects" type="checkbox" checked> Show machines</label>
       <button type="button" class="fs-btn" data-fs="sceneBox">Fullscreen</button>
     </div>
     <canvas id="sceneCanvas"></canvas>
@@ -134,7 +135,8 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
     <div style="flex:1;min-width:240px">
       <label>Scene name <input id="recSceneName" value="room-01" placeholder="room-01"></label>
       <label>Extend existing scene (incremental — reuses untouched tiles) <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
-      <label>Voxel spacing (mm) <input id="recVoxel" type="number" min="5" max="100" step="5" value="25"></label>
+      <label>Voxel spacing (mm) <input id="recVoxel" type="number" min="5" max="100" step="5" value="10"></label>
+      <label>TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy</option></select></label>
       <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (slowest, full)</option><option value="2" selected>Every 2nd frame (2x faster)</option><option value="4">Every 4th frame (quick preview)</option></select></label>
       <label>Alignment job (optional — auto-fills sessions if left unselected) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
       <label>Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas (museum quality)</option><option value="vertex">Vertex colors (fast)</option><option value="none">Geometry only (no RGB)</option></select></label>
@@ -144,6 +146,7 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
       <label class="inline"><input id="recBundleAdjust" type="checkbox" checked> Submap bundle adjustment (remove ARKit drift)</label>
     </div>
   </div>
+  <p id="recCapInfo"><small>Checking Metal GPU TSDF accelerator...</small></p>
   <div class="row">
     <button id="recRun">Reconstruct &amp; stream scene</button>
     <span id="recInfo"><small>Computes bounds automatically from depth observations.</small></span>
@@ -215,10 +218,41 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 </section>
 
 <section>
-  <h2>Published object versions</h2>
-  <p>Models published by the reviewed placement CLI. Room geometry stays unchanged.</p>
-  <button id="assetRefresh">Refresh object catalogue</button>
+  <h2>Published object versions &amp; Scene Composer</h2>
+  <p>Inspect published Object Capture assets, publish a reviewed machine model (USDZ/GLB), or compose high-res machines cleanly into a masked room scene.</p>
+  <div class="row">
+    <button id="assetRefresh">Refresh object catalogue</button>
+  </div>
   <pre id="assetList"></pre>
+  <div class="grid2" style="margin-top:10px">
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>Publish Object Capture model</h3>
+      <label>Object ID <input id="pubObjId" placeholder="MKA-press-01"></label>
+      <label>Reference scan <select id="pubRefScan"></select></label>
+      <label>Object Capture job <select id="pubJob"><option value="">Pick completed Object Capture job</option></select></label>
+      <label>Controls &amp; checkpoints JSON (<code>{"controls":[...],"checkpoints":[...]}</code>)
+        <textarea id="pubLandmarks" rows="4" style="width:100%;font:12px ui-monospace,monospace;background:#0e1216;color:#e6edf3;border:1px solid #303a43;border-radius:4px" placeholder='{"controls":[{"id":"c1","model_xyz":[0,0,0],"reference_xyz_m":[0,0,0]}...],"checkpoints":[...]}'></textarea>
+      </label>
+      <label>Review note <input id="pubNote" placeholder="Checked scale &amp; landmarks"></label>
+      <button id="pubRun">Publish validated object version</button>
+      <p id="pubInfo"><small></small></p>
+    </div>
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>Compose Room + Machine Scene</h3>
+      <label>Base room scene <select id="compBaseScene"></select></label>
+      <label>Composed scene name <input id="compSceneName" value="workshop-composed" placeholder="workshop-composed"></label>
+      <label>Published objects <select id="compObjects" multiple size="3" style="width:100%"></select></label>
+      <label class="inline"><input id="compUseMask" type="checkbox"> Mask room triangles inside box</label>
+      <div class="row">
+        <label style="flex:1">Box center (x,y,z m) <input id="compMaskCenter" value="0,0,0"></label>
+        <label style="flex:1">Half extents (m) <input id="compMaskHalf" value="0.5,0.8,0.5"></label>
+        <label style="flex:1">Yaw (deg) <input id="compMaskYaw" type="number" step="1" value="0"></label>
+      </div>
+      <label>Composition review note <input id="compNote" value="Reviewed machine placement &amp; room mask"></label>
+      <button id="compRun">Compose &amp; open scene</button>
+      <p id="compInfo"><small></small></p>
+    </div>
+  </div>
 </section>
 </div>
 
@@ -251,10 +285,21 @@ async function refreshResults(){
       }
     }
     if(rn.options.length>1&&!rn.value)rn.selectedIndex=1;
+    const oj=el('pubJob');
+    if(oj){
+      const curO=oj.value;
+      oj.replaceChildren(new Option('Pick completed Object Capture job',''));
+      for(const item of savedResults)if((item.files||[]).includes('model.usdz'))oj.append(new Option(item.id.slice(0,8)+' (model.usdz)',item.id));
+      if(curO)oj.value=curO;
+    }
     const scenes=await request('/api/scenes').catch(()=>[]);
-    const rbs=el('recBaseScene');
+    const rbs=el('recBaseScene'), cbs=el('compBaseScene');
     rbs.replaceChildren(new Option('New scene from scratch',''));
-    for(const sc of scenes)rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+    if(cbs)cbs.replaceChildren();
+    for(const sc of scenes){
+      rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+      if(cbs)cbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+    }
   }catch(e){el('status').textContent=e.message}
 }
 el('resultLoad').onclick=()=>{
@@ -288,8 +333,9 @@ async function refresh(){
         const b2=document.createElement('button');b2.className='small';b2.textContent='Frames';
         b2.onclick=()=>openFrames(s.name);
         act.append(b2);
-        for(const id of ['source','target','network','recSessions']){
-          const o=document.createElement('option');o.value=s.name;o.textContent=(s.label||'')+' / '+s.name;el(id).append(o);
+        for(const id of ['source','target','network','recSessions','pubRefScan']){
+          const node=el(id);
+          if(node){const o=document.createElement('option');o.value=s.name;o.textContent=(s.label||'')+' / '+s.name;node.append(o);}
         }
       }
       tr.append(act);
@@ -412,6 +458,7 @@ el('recRun').onclick=async()=>{
   const sceneName=el('recSceneName').value.trim();
   const voxel=Number(el('recVoxel').value);
   const frameStep=Number(el('recFrameStep').value);
+  const tsdfBackend=el('recBackend').value;
   const networkJob=el('recNetworkJob').value||null;
   const baseScene=el('recBaseScene').value||null;
   const appearanceMode=el('recAppearance').value;
@@ -422,7 +469,7 @@ el('recRun').onclick=async()=>{
   const colorize=appearanceMode!=='none';
   el('recInfo').textContent='Submitting TSDF reconstruction...';
   try{
-    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions,scene_name:sceneName,voxel_mm:voxel,frame_step:frameStep,colorize,appearance_mode:appearanceMode,atlas_size:atlasSize,mask_tags:maskTags,harmonize,bundle_adjust:bundleAdjust,network_job:networkJob,base_scene:baseScene})});
+    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions,scene_name:sceneName,voxel_mm:voxel,frame_step:frameStep,colorize,appearance_mode:appearanceMode,atlas_size:atlasSize,mask_tags:maskTags,harmonize,bundle_adjust:bundleAdjust,tsdf_backend:tsdfBackend,network_job:networkJob,base_scene:baseScene})});
     await pollJob(j.id,async s=>{
       const reuseInfo=s.reused_tiles!=null?` | reused ${s.reused_tiles}, recomputed ${s.recomputed_tiles} tiles`:'';
       el('recInfo').textContent='Ready: '+s.scene_name+' ('+(s.triangles||0).toLocaleString()+' triangles'+reuseInfo+')';
@@ -440,8 +487,32 @@ el('recRun').onclick=async()=>{
 async function photoRefresh(){try{const p=await request('/api/photos');el('photoFolder').replaceChildren(...p.folders.map(n=>new Option(n,n)));el('photoRun').disabled=!p.worker_configured||!p.folders.length;el('photoInfo').textContent=p.worker_configured?'Native worker configured. Model requires geometric validation.':'Build and configure the native worker (see docs).'}catch(e){el('photoInfo').textContent=e.message}}
 el('photoRefresh').onclick=photoRefresh;
 el('photoRun').onclick=async()=>{el('photoRun').disabled=true;el('files').replaceChildren();try{const j=await request('/api/photos/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:el('photoFolder').value,detail:el('photoDetail').value})});await pollJob(j.id,async s=>{for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}})}catch(e){el('status').textContent=e.message}finally{await photoRefresh()}};
-async function assetRefresh(){try{const assets=await request("/api/assets");el("assetList").textContent=JSON.stringify(assets.map(a=>({object_id:a.object_id,version:a.version,reference:a.reference_session,checkpoint_rmse_mm:a.placement.checkpoint_rmse_m*1000,review:a.review_note})),null,2)}catch(e){el("assetList").textContent=e.message}}
+async function capRefresh(){try{const c=await request('/api/capabilities');el('recCapInfo').textContent=c.metal_tsdf?`Metal GPU TSDF active (${c.metal_device}) — fast 5-10 mm room fusion ready.`:'Using CPU NumPy TSDF backend (build apps/macos-tsdf for Metal GPU).'}catch(_){}}
+async function assetRefresh(){try{const assets=await request("/api/assets");el("assetList").textContent=JSON.stringify(assets.map(a=>({object_id:a.object_id,version:a.version,reference:a.reference_session,checkpoint_rmse_mm:a.placement.checkpoint_rmse_m*1000,review:a.review_note})),null,2);const co=el('compObjects');if(co){co.replaceChildren(...assets.map(a=>new Option(`${a.object_id} [${a.version.slice(0,8)}] (${a.reference_session})`,JSON.stringify({object_id:a.object_id,version:a.version}))))}}catch(e){el("assetList").textContent=e.message}}
 el("assetRefresh").onclick=assetRefresh;
+if(el('pubRun'))el('pubRun').onclick=async()=>{
+  try{
+    const parsed=JSON.parse(el('pubLandmarks').value||'{}');
+    const r=await request('/api/assets/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({object_id:el('pubObjId').value.trim(),reference_session:el('pubRefScan').value,asset_job:el('pubJob').value||null,controls:parsed.controls||[],checkpoints:parsed.checkpoints||[],review_note:el('pubNote').value.trim()})});
+    el('pubInfo').textContent='Published '+r.object_id+' ('+r.version.slice(0,8)+')';
+    await assetRefresh();
+  }catch(e){el('pubInfo').textContent=e.message}
+};
+if(el('compRun'))el('compRun').onclick=async()=>{
+  try{
+    const objs=Array.from(el('compObjects').selectedOptions,o=>JSON.parse(o.value));
+    if(el('compUseMask').checked){
+      const c=el('compMaskCenter').value.split(',').map(Number);
+      const h=el('compMaskHalf').value.split(',').map(Number);
+      const yaw=Number(el('compMaskYaw').value)*Math.PI/180;
+      const R=[[Math.cos(yaw),0,Math.sin(yaw)],[0,1,0],[-Math.sin(yaw),0,Math.cos(yaw)]];
+      for(const o of objs){o.mask={center_m:c,half_extents_m:h,rotation:R};o.mask_review=el('compNote').value.trim();}
+    }
+    const r=await request('/api/compose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_scene:el('compBaseScene').value,scene_name:el('compSceneName').value.trim(),objects:objs,review_note:el('compNote').value.trim()})});
+    el('compInfo').textContent='Composed '+r.scene_name+' ('+r.objects+' object(s))';
+    await window.loadSceneByName?.(r.scene_name);
+  }catch(e){el('compInfo').textContent=e.message}
+};
 el('qualityRun').onclick=async()=>{try{const n=el('target').value;if(!n)throw Error('Select a reference session first');el('qualityResult').textContent=JSON.stringify(await request('/api/scans/'+encodeURIComponent(n)+'/quality'),null,2)}catch(e){el('qualityResult').textContent=e.message}};
 
 function updateFsButtons(){
@@ -476,5 +547,5 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

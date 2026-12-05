@@ -120,6 +120,78 @@ def write_glb(path,vertices,faces,origin,colors=None,uvs=None,texture_png=None):
             f.write(chunk)
 
 
+def _parse_glb(path):
+    raw = Path(path).read_bytes()
+    if len(raw) < 28:
+        raise ValueError('Invalid GLB file')
+    magic, version, total = struct.unpack_from('<4sII', raw, 0)
+    if magic != b'glTF' or version != 2 or total != len(raw):
+        raise ValueError('Unsupported GLB container')
+    json_len, json_tag = struct.unpack_from('<I4s', raw, 12)
+    if json_tag != b'JSON' or 20 + json_len + 8 > len(raw):
+        raise ValueError('Invalid GLB JSON chunk')
+    doc = json.loads(raw[20:20 + json_len].decode('utf-8'))
+    bin_off = 20 + json_len
+    bin_len, bin_tag = struct.unpack_from('<I4s', raw, bin_off)
+    if bin_tag != b'BIN\0' or bin_off + 8 + bin_len != len(raw):
+        raise ValueError('Invalid GLB BIN chunk')
+    return doc, memoryview(raw)[bin_off + 8:bin_off + 8 + bin_len]
+
+
+def _read_accessor(doc, bin_view, acc_idx, expected_dtype, width):
+    acc = doc['accessors'][acc_idx]
+    bv = doc['bufferViews'][acc['bufferView']]
+    offset = int(bv.get('byteOffset', 0)) + int(acc.get('byteOffset', 0))
+    count = int(acc['count'])
+    arr = np.frombuffer(bin_view, dtype=expected_dtype, count=count * width, offset=offset)
+    return arr.reshape(count, width).copy() if width > 1 else arr.copy()
+
+
+def read_glb(path):
+    """Read a ScanMerge tile GLB into world vertices, faces, origin, colors, uvs, texture_png."""
+    doc, bin_view = _parse_glb(path)
+    node = doc['nodes'][0]
+    origin = np.asarray(node.get('translation', [0.0, 0.0, 0.0]), dtype=float)
+    prim = doc['meshes'][0]['primitives'][0]
+    attrs = prim['attributes']
+    local = _read_accessor(doc, bin_view, attrs['POSITION'], '<f4', 3).astype(float)
+    vertices = local + origin[None, :]
+    idx_acc = doc['accessors'][prim['indices']]
+    idx_dt = '<u4' if idx_acc['componentType'] == 5125 else '<u2'
+    faces = _read_accessor(doc, bin_view, prim['indices'], idx_dt, 1).astype(np.int32).reshape(-1, 3)
+    colors = _read_accessor(doc, bin_view, attrs['COLOR_0'], 'u1', 4) if 'COLOR_0' in attrs else None
+    uvs = _read_accessor(doc, bin_view, attrs['TEXCOORD_0'], '<f4', 2) if 'TEXCOORD_0' in attrs else None
+    texture_png = None
+    if doc.get('images'):
+        bv = doc['bufferViews'][doc['images'][0]['bufferView']]
+        off = int(bv.get('byteOffset', 0))
+        sz = int(bv['byteLength'])
+        texture_png = bytes(bin_view[off:off + sz])
+    return vertices, faces, origin, colors, uvs, texture_png
+
+
+def glb_world_bounds(path, transform_4x4):
+    """Compute world AABB [[lo], [hi]] of all vertices in a GLB under 4x4 transform."""
+    doc, bin_view = _parse_glb(path)
+    T = np.asarray(transform_4x4, float)
+    lo = np.full(3, np.inf, dtype=float)
+    hi = np.full(3, -np.inf, dtype=float)
+    for mesh in doc.get('meshes', []):
+        for prim in mesh.get('primitives', []):
+            pos_idx = prim.get('attributes', {}).get('POSITION')
+            if pos_idx is None:
+                continue
+            pts = _read_accessor(doc, bin_view, pos_idx, '<f4', 3).astype(float)
+            if len(pts) == 0:
+                continue
+            world = pts @ T[:3, :3].T + T[:3, 3]
+            lo = np.minimum(lo, world.min(axis=0))
+            hi = np.maximum(hi, world.max(axis=0))
+    if not np.isfinite(lo).all() or not np.isfinite(hi).all():
+        raise ValueError('GLB contains no valid vertex positions')
+    return [lo.tolist(), hi.tolist()]
+
+
 def export(source,output,building='',floor='',room=''):
     source=Path(source).resolve();output=Path(output).resolve()
     if source==output or source in output.parents or output.exists():
