@@ -1,6 +1,9 @@
 #include "AprilTagBridge.h"
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wstrict-prototypes"
 #include "apriltag.h"
 #include "tag36h11.h"
+#pragma clang diagnostic pop
 #include <stdlib.h>
 #include <string.h>
 

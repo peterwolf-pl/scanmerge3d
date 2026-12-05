@@ -1,0 +1,14 @@
+name: ScanMergeMetalTSDF
+options:
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  scanmerge-metal-tsdf:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/ScanMergeMetalTSDF
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_NAME: scanmerge-metal-tsdf

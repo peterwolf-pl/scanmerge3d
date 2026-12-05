@@ -12,9 +12,7 @@ if test -e Vendor/AprilTag; then
   exit 1
 fi
 mkdir "$tmp/AprilTag"
-cp "$tmp/upstream"/apriltag{,_quad_thresh,_pose}.{c,h} "$tmp/AprilTag/" 2>/dev/null || {
-  cp "$tmp/upstream"/apriltag.c "$tmp/upstream"/apriltag.h "$tmp/upstream"/apriltag_quad_thresh.c "$tmp/upstream"/apriltag_pose.{c,h} "$tmp/AprilTag/"
-}
+cp "$tmp/upstream"/apriltag.c "$tmp/upstream"/apriltag.h "$tmp/upstream"/apriltag_math.h "$tmp/upstream"/apriltag_quad_thresh.c "$tmp/upstream"/apriltag_pose.{c,h} "$tmp/AprilTag/"
 cp "$tmp/upstream"/tag36h11.{c,h} "$tmp/AprilTag/"
 cp -R "$tmp/upstream/common" "$tmp/AprilTag/common"
 find "$tmp/AprilTag/common" -type f ! -name '*.c' ! -name '*.h' -delete

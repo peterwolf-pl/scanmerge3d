@@ -16,7 +16,7 @@ struct CapturePolicy {
     let minimumRotation = 5.0
     let maximumSpeed = 0.65
     let maximumAngularSpeed = 60.0
-    let minimumSharpness = 12.0
+    let minimumSharpness = 4.0
 
     func decide(elapsed: Double, translation: Double, rotation: Double,
                 speed: Double, angularSpeed: Double, first: Bool) -> Decision {
@@ -36,8 +36,9 @@ struct CapturePolicy {
         return Decision(capture: moved || due, reason: moved || due ? "Keyframe" : "Change viewpoint")
     }
 
-    func accepts(sharpness: Double) -> Bool {
-        sharpness.isFinite && (mode == .timed || sharpness >= minimumSharpness)
+    func accepts(sharpness: Double, tagsDetected: Int = 0) -> Bool {
+        let floor = tagsDetected > 0 ? 2.5 : minimumSharpness
+        return sharpness.isFinite && (mode == .timed || sharpness >= floor)
     }
 }
 

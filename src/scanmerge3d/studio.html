@@ -1,36 +1,551 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>ScanMerge3D Studio</title>
 <style>
-*{box-sizing:border-box}body{background:#121416;color:#eee;font:15px system-ui;margin:0}header{padding:24px;border-bottom:1px solid #444}main{max-width:1000px;margin:auto;padding:24px}section{border:1px solid #444;padding:20px;margin-bottom:16px}h1,h2{margin-top:0}h2{font-size:17px}label{display:block;margin:12px 0}select,button{background:#24282b;color:#eee;border:1px solid #777;padding:10px;font:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b8d7c6}a{color:#a7d9ff;margin-right:15px;display:inline-block}small{color:#aaa}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #333}
-canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:none}input{background:#24282b;color:#eee;border:1px solid #777;padding:7px} #layerList label{display:inline-block;margin:4px 12px 4px 0} </style>
-<header><strong>SCANMERGE 3D / RECONSTRUCTION STUDIO</strong></header>
-<main><section><h2>Capture sessions</h2><p>Copy complete .scanmerge folders into the workspace captures directory.</p><button id="refresh">Refresh sessions</button><table><thead><tr><th>Session</th><th>Frames</th><th>State</th></tr></thead><tbody id="rows"></tbody></table></section>
-<section><h2>Pairwise registration</h2><small>Requires a measured marker registry and three consistent shared tags. This is a feasibility workflow, not global optimization.</small><label>Reference session <select id="target"></select></label><label>Moving session <select id="source"></select></label><button id="run">Register and export</button></section>
-<section><h2>Capture quality preflight</h2><p>Inspect the selected reference session before reconstruction. Counts are not geometric validation.</p><button id="qualityRun">Inspect selected session</button><pre id="qualityResult"></pre></section>
-<section><h2>Multi-session network</h2><p>Choose the reference above, then select all sessions to align (including the reference). Use Cmd-click on Mac.</p><select id="network" multiple size="8" style="width:100%"></select><p><button id="runNetwork">Optimize and export network</button></p></section>
-<section><h2>CAD floor plan</h2><p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID.</p><select id="planSelect"></select> <button id="planRefresh">Refresh</button> <input id="planScale" type="number" step="any" min="0" placeholder="m per unit (optional)"> <button id="planLoad">Load DXF</button><p id="planInfo"></p><div id="layerList"></div><canvas id="planCanvas"></canvas><p><button id="planFit">Fit plan</button> <label><input id="placeMode" type="checkbox"> Click to place marker (fills form below)</label><small>Drag to pan, scroll to zoom. Coordinates remain CAD priors.</small></p></section>
-<section><h2>Measured AprilTag registry</h2><p>Enter the measured black-border width. Optional floor plan coordinates are metadata only; they are not yet survey constraints. Once populated, this registry replaces the JSON fallback.</p>
-<form id="markerForm"><label>Tag ID <input id="tagID" type="number" min="0" max="586" required></label><label>Measured width (mm) <input id="tagSize" type="number" min="20" max="250" step="0.01" required></label><label>Floor <input id="floor"></label><label>Yaw (deg) <input id="yaw" type="number" step="any"> Note <input id="markerNote"></label><label>Room <input id="room"></label><label>X (m) <input id="mx" type="number" step="any"> Y (m) <input id="my" type="number" step="any"> Z (m) <input id="mz" type="number" step="any"></label><button>Save marker</button></form><pre id="markers"></pre></section>
-<section><h2>High-resolution object reconstruction</h2><p>Copy original still photos into a separate folder in the workspace photos directory. Processing uses the optional native Mac Object Capture worker. Geometry is not automatically aligned.</p><select id="photoFolder"></select> <select id="photoDetail"><option value="preview">Preview</option><option value="medium">Medium</option><option value="full" selected>Full</option><option value="raw">Raw archival</option></select> <button id="photoRefresh">Refresh folders</button> <button id="photoRun">Reconstruct object</button><p id="photoInfo"></p></section>
-<section><h2>Published object versions</h2><p>Models published by the reviewed placement CLI. Room geometry stays unchanged.</p><button id="assetRefresh">Refresh object catalogue</button><pre id="assetList"></pre></section>
-<section><h2>Streaming room geometry</h2><p>Select a local LOD scene. Drag to orbit, Shift-drag to pan, scroll to zoom.</p><select id="sceneSelect"></select> <button id="sceneRefresh">Refresh</button> <button id="sceneLoad">Load scene</button> <button id="sceneFit">Fit</button><label><input id="sceneGeometryOnly" type="checkbox"> Geometry only</label><canvas id="sceneCanvas"></canvas><p id="sceneInfo">No scene selected</p><small>Bounded preview, not archival measurement. Invisible tiles are unloaded.</small></section>
-<section><h2>3D cloud preview</h2><p>After successful processing, select up to five clouds and inspect their alignment.</p><select id="cloudSelect" multiple size="5" style="width:100%"></select><p><button id="cloudLoad">Display selected clouds</button> <button id="cloudFit">Fit view</button> <label><input type="checkbox" id="cloudColor"> Color by scan</label></p><canvas id="cloudCanvas"></canvas><p id="cloudInfo">No preview loaded.</p><small>Drag to orbit, scroll to zoom. Preview only, maximum 100,000 sampled points per scan.</small></section>
-<section><h2>Processing and diagnostics</h2><pre id="status">Ready</pre><div id="files"></div></section></main>
+*{box-sizing:border-box}
+body{background:#121416;color:#eee;font:15px system-ui;margin:0}
+header{padding:18px 24px;border-bottom:1px solid #353a40;display:flex;justify-content:space-between;align-items:center;background:#16191c}
+main{max-width:1180px;margin:auto;padding:20px}
+section{border:1px solid #353a40;background:#16191c;padding:18px;margin-bottom:16px;border-radius:4px}
+h1,h2{margin-top:0}
+h2{font-size:17px;margin-bottom:10px}
+label{display:block;margin:10px 0}
+label.inline{display:inline-flex;align-items:center;gap:6px;margin:0 12px 0 0}
+select,button,input{background:#24282b;color:#eee;border:1px solid #555c63;padding:8px 10px;font:inherit;max-width:100%;border-radius:3px}
+button{cursor:pointer}
+button:hover:not(:disabled){border-color:#8bbce8}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.small{padding:4px 8px;font-size:13px;margin-right:4px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b8d7c6;background:#0e1012;padding:10px;border:1px solid #2b3035;max-height:260px;overflow:auto}
+a{color:#a7d9ff;margin-right:15px;display:inline-block}
+small{color:#aaa}
+table{width:100%;border-collapse:collapse}
+td,th{text-align:left;padding:8px;border-bottom:1px solid #2c3136}
+canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:none;border:1px solid #2a2f34}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:16px}
+#layerList label{display:inline-block;margin:4px 12px 4px 0}
+#frameInspector{display:none;margin-top:12px;padding-top:12px;border-top:1px solid #2c3136}
+#frameCanvas{height:auto;max-height:460px;width:100%;object-fit:contain}
+.viewport-box:fullscreen,.viewport-box.is-fullscreen{position:fixed;inset:0;z-index:9999;background:#0e1012;padding:14px;display:flex;flex-direction:column;width:100vw;height:100vh;margin:0;border:none}
+.viewport-box:fullscreen canvas,.viewport-box.is-fullscreen canvas{flex:1 1 auto;height:auto !important;min-height:0;max-height:none !important;width:100%}
+.viewport-box:fullscreen pre,.viewport-box.is-fullscreen pre{max-height:120px}
+</style>
+<header>
+  <strong>SCANMERGE 3D / RECONSTRUCTION STUDIO</strong>
+  <small>Metric SE(3) &amp; Local Apple Silicon Workspace</small>
+</header>
+<main>
+<section>
+  <h2>Capture sessions</h2>
+  <p>Copy complete <code>.scanmerge</code> folders into the workspace captures directory, or transfer via iPhone. Click <strong>Preview 3D</strong> to view any LiDAR scan immediately.</p>
+  <div class="row"><button id="refresh">Refresh sessions</button></div>
+  <table>
+    <thead><tr><th>Session</th><th>Frames</th><th>Native tags</th><th>State</th><th>Actions</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="frameInspector" class="viewport-box">
+    <div class="row">
+      <strong id="frameTitle">Frame inspector</strong>
+      <input id="frameRange" type="range" min="0" max="0" value="0" style="flex:1;min-width:180px">
+      <span id="frameLabel"></span>
+      <button type="button" class="small fs-btn" data-fs="frameInspector">Fullscreen</button>
+      <button id="frameClose" class="small">Close</button>
+    </div>
+    <canvas id="frameCanvas" width="960" height="720"></canvas>
+    <pre id="frameMeta"></pre>
+  </div>
+</section>
+
+<div class="grid2">
+<section>
+  <h2>3D cloud preview</h2>
+  <p>Inspect any single capture (above), saved job results, or newly aligned clouds. Drag to orbit, Shift/right-drag to pan, scroll to zoom.</p>
+  <div class="row">
+    <select id="resultSelect" style="flex:1"><option value="">Saved results...</option></select>
+    <button id="resultLoad">Load saved result</button>
+  </div>
+  <select id="cloudSelect" multiple size="4" style="width:100%"></select>
+  <div id="cloudBox" class="viewport-box">
+    <div class="row">
+      <button id="cloudLoad">Display selected clouds</button>
+      <button id="cloudFit">Fit view</button>
+      <label class="inline"><input type="checkbox" id="cloudColor"> Color by scan</label>
+      <label class="inline">Pt size <input type="range" id="cloudPointSize" min="1" max="6" step="0.5" value="3"></label>
+      <button type="button" class="fs-btn" data-fs="cloudBox">Fullscreen</button>
+    </div>
+    <canvas id="cloudCanvas"></canvas>
+    <p id="cloudInfo">No preview loaded. Click Preview 3D on a session above.</p>
+  </div>
+  <small>Preview only, maximum 100,000 sampled points per scan. Reference grid: 1 m squares; RGB = XYZ axes.</small>
+</section>
+
+<section>
+  <h2>Streaming room geometry</h2>
+  <p>Select a local LOD/colored GLB scene. Drag to orbit, Shift/right-drag to pan, scroll to zoom.</p>
+  <div id="sceneBox" class="viewport-box">
+    <div class="row">
+      <select id="sceneSelect" style="flex:1"></select>
+      <button id="sceneRefresh">Refresh</button>
+      <button id="sceneLoad">Load scene</button>
+      <button id="sceneFit">Fit</button>
+      <label class="inline"><input id="sceneGeometryOnly" type="checkbox"> Geometry only</label>
+      <label class="inline"><input id="sceneShowObjects" type="checkbox" checked> Show machines</label>
+      <button type="button" class="fs-btn" data-fs="sceneBox">Fullscreen</button>
+    </div>
+    <canvas id="sceneCanvas"></canvas>
+    <p id="sceneInfo">No scene selected</p>
+  </div>
+  <small>Bounded preview, not archival measurement. Invisible tiles are unloaded.</small>
+</section>
+</div>
+
+<div class="grid2">
+<section>
+  <h2>Pairwise registration</h2>
+  <small>Align two sessions into one combined coordinate frame. Uses ≥3 shared tags by default, or optional 1–2 tag + ICP fallback when overlap exists.</small>
+  <label>Reference session <select id="target"></select></label>
+  <label>Moving session <select id="source"></select></label>
+  <label class="inline"><input type="checkbox" id="pairAssisted" checked> Allow 1–2 shared tags + ICP fallback</label>
+  <label class="inline"><input type="checkbox" id="pairIcp"> Refine ≥3 tags with ICP</label>
+  <div class="row"><button id="run">Register &amp; show combined view</button></div>
+</section>
+
+<section>
+  <h2>Multi-session network</h2>
+  <p>Choose the reference above, or select an existing alignment below to incrementally integrate only new scan(s) without recomputing previous ones.</p>
+  <label>Base alignment to extend (optional) <select id="netBaseJob"><option value="">From scratch (recompute all selected)</option></select></label>
+  <select id="network" multiple size="5" style="width:100%"></select>
+  <div class="row">
+    <label class="inline"><input type="checkbox" id="netAssisted" checked> Allow 1–2 tag + ICP fallback links</label>
+    <label class="inline"><input type="checkbox" id="netBundleAdjust" checked> Submap bundle adjustment (remove ARKit drift)</label>
+    <button id="runNetwork">Optimize and export network</button>
+  </div>
+</section>
+</div>
+
+<section>
+  <h2>Surface reconstruction &amp; streaming (TSDF &rarr; GLB)</h2>
+  <p>Build a metric TSDF mesh from one capture or multiple network-aligned captures and stream it directly into the 3D scene viewer above.</p>
+  <div class="row">
+    <div style="flex:1;min-width:240px">
+      <label>Capture session(s) <select id="recSessions" multiple size="4" style="width:100%"></select></label>
+    </div>
+    <div style="flex:1;min-width:240px">
+      <label>Scene name <input id="recSceneName" value="room-01" placeholder="room-01"></label>
+      <label>Extend existing scene (incremental — reuses untouched tiles) <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
+      <label>Voxel spacing (mm) <input id="recVoxel" type="number" min="5" max="100" step="5" value="10"></label>
+      <label>TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy</option></select></label>
+      <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (slowest, full)</option><option value="2" selected>Every 2nd frame (2x faster)</option><option value="4">Every 4th frame (quick preview)</option></select></label>
+      <label>Alignment job (optional — auto-fills sessions if left unselected) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
+      <label>Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas (museum quality)</option><option value="vertex">Vertex colors (fast)</option><option value="none">Geometry only (no RGB)</option></select></label>
+      <label>Texture atlas size <select id="recAtlasSize"><option value="512">512 px (preview)</option><option value="1024" selected>1024 px (standard)</option><option value="2048">2048 px (museum archival)</option></select></label>
+      <label class="inline"><input id="recMaskTags" type="checkbox" checked> Mask AprilTags out of wall textures</label>
+      <label class="inline"><input id="recHarmonize" type="checkbox" checked> Harmonize exposure across frames</label>
+      <label class="inline"><input id="recBundleAdjust" type="checkbox" checked> Submap bundle adjustment (remove ARKit drift)</label>
+    </div>
+  </div>
+  <p id="recCapInfo"><small>Checking Metal GPU TSDF accelerator...</small></p>
+  <div class="row">
+    <button id="recRun">Reconstruct &amp; stream scene</button>
+    <span id="recInfo"><small>Computes bounds automatically from depth observations.</small></span>
+  </div>
+</section>
+
+<section>
+  <h2>Capture quality preflight</h2>
+  <p>Inspect the selected reference session before reconstruction. Counts are not geometric validation.</p>
+  <button id="qualityRun">Inspect selected session</button>
+  <pre id="qualityResult"></pre>
+</section>
+
+<section>
+  <h2>Measured AprilTag registry</h2>
+  <p>Enter the measured black-border width. Optional floor plan coordinates are metadata only; they are not yet survey constraints. Once populated, this registry replaces the JSON fallback.</p>
+  <div class="row">
+    <span id="detectedTagsSummary"><small>Scanning captures for detected tag IDs...</small></span>
+    <input id="bulkTagSize" type="number" min="20" max="250" step="0.01" placeholder="mm (measured)" style="width:135px" title="Measured black border (mm)">
+    <button id="bulkRegisterTags" type="button">Register all detected tags (mm)</button>
+  </div>
+  <form id="markerForm">
+    <div class="row">
+      <label>Tag ID <input id="tagID" type="number" min="0" max="586" required style="width:90px"></label>
+      <label>Measured width (mm) <input id="tagSize" type="number" min="20" max="250" step="0.01" required style="width:110px"></label>
+      <label>Floor <input id="floor" style="width:100px"></label>
+      <label>Room <input id="room" style="width:110px"></label>
+      <label>Yaw (deg) <input id="yaw" type="number" step="any" style="width:90px"></label>
+    </div>
+    <div class="row">
+      <label>X (m) <input id="mx" type="number" step="any" style="width:100px"></label>
+      <label>Y (m) <input id="my" type="number" step="any" style="width:100px"></label>
+      <label>Z (m) <input id="mz" type="number" step="any" style="width:100px"></label>
+      <label>Note <input id="markerNote"></label>
+      <button>Save marker</button>
+    </div>
+  </form>
+  <pre id="markers"></pre>
+</section>
+
+<section>
+  <h2>CAD floor plan</h2>
+  <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID.</p>
+  <div class="row">
+    <select id="planSelect"></select>
+    <button id="planRefresh">Refresh</button>
+    <input id="planScale" type="number" step="any" min="0" placeholder="m per unit (optional)">
+    <button id="planLoad">Load DXF</button>
+  </div>
+  <p id="planInfo"></p>
+  <div id="planBox" class="viewport-box">
+    <div id="layerList"></div>
+    <canvas id="planCanvas"></canvas>
+    <p><button id="planFit">Fit plan</button> <button type="button" class="fs-btn" data-fs="planBox">Fullscreen</button> <label class="inline"><input id="placeMode" type="checkbox"> Click to place marker (fills form above)</label><small>Drag to pan, scroll to zoom. Coordinates remain CAD priors.</small></p>
+  </div>
+</section>
+
+<div class="grid2">
+<section>
+  <h2>High-resolution object reconstruction</h2>
+  <p>Copy original still photos into a separate folder in the workspace photos directory. Processing uses the optional native Mac Object Capture worker.</p>
+  <div class="row">
+    <select id="photoFolder"></select>
+    <select id="photoDetail"><option value="preview">Preview</option><option value="medium">Medium</option><option value="full" selected>Full</option><option value="raw">Raw archival</option></select>
+    <button id="photoRefresh">Refresh folders</button>
+    <button id="photoRun">Reconstruct object</button>
+  </div>
+  <p id="photoInfo"></p>
+</section>
+
+<section>
+  <h2>Published object versions &amp; Scene Composer</h2>
+  <p>Inspect published Object Capture assets, publish a reviewed machine model (USDZ/GLB), or compose high-res machines cleanly into a masked room scene.</p>
+  <div class="row">
+    <button id="assetRefresh">Refresh object catalogue</button>
+  </div>
+  <pre id="assetList"></pre>
+  <div class="grid2" style="margin-top:10px">
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>Publish Object Capture model</h3>
+      <label>Object ID <input id="pubObjId" placeholder="MKA-press-01"></label>
+      <label>Reference scan <select id="pubRefScan"></select></label>
+      <label>Object Capture job <select id="pubJob"><option value="">Pick completed Object Capture job</option></select></label>
+      <label>Controls &amp; checkpoints JSON (<code>{"controls":[...],"checkpoints":[...]}</code>)
+        <textarea id="pubLandmarks" rows="4" style="width:100%;font:12px ui-monospace,monospace;background:#0e1216;color:#e6edf3;border:1px solid #303a43;border-radius:4px" placeholder='{"controls":[{"id":"c1","model_xyz":[0,0,0],"reference_xyz_m":[0,0,0]}...],"checkpoints":[...]}'></textarea>
+      </label>
+      <label>Review note <input id="pubNote" placeholder="Checked scale &amp; landmarks"></label>
+      <button id="pubRun">Publish validated object version</button>
+      <p id="pubInfo"><small></small></p>
+    </div>
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>Compose Room + Machine Scene</h3>
+      <label>Base room scene <select id="compBaseScene"></select></label>
+      <label>Composed scene name <input id="compSceneName" value="workshop-composed" placeholder="workshop-composed"></label>
+      <label>Published objects <select id="compObjects" multiple size="3" style="width:100%"></select></label>
+      <label class="inline"><input id="compUseMask" type="checkbox"> Mask room triangles inside box</label>
+      <div class="row">
+        <label style="flex:1">Box center (x,y,z m) <input id="compMaskCenter" value="0,0,0"></label>
+        <label style="flex:1">Half extents (m) <input id="compMaskHalf" value="0.5,0.8,0.5"></label>
+        <label style="flex:1">Yaw (deg) <input id="compMaskYaw" type="number" step="1" value="0"></label>
+      </div>
+      <label>Composition review note <input id="compNote" value="Reviewed machine placement &amp; room mask"></label>
+      <button id="compRun">Compose &amp; open scene</button>
+      <p id="compInfo"><small></small></p>
+    </div>
+  </div>
+</section>
+</div>
+
+<section>
+  <h2>Processing and diagnostics</h2>
+  <pre id="status">Ready</pre>
+  <div id="files"></div>
+</section>
+</main>
 <script>
 const el=id=>document.getElementById(id);
+let detectedTagIDs=[], savedResults=[];
 async function request(path,opts){const r=await fetch(path,opts);const data=await r.json();if(!r.ok)throw Error(data.detail||r.status);return data}
-async function refresh(){try{const scans=await request('/api/scans');el('rows').replaceChildren();for(const id of ['source','target','network'])el(id).replaceChildren();for(const s of scans){const tr=document.createElement('tr');for(const v of [s.label||s.name,s.frames??'-',s.error||s.state]){const td=document.createElement('td');td.textContent=v;tr.append(td)}el('rows').append(tr);if(!s.error){for(const id of ['source','target','network']){const o=document.createElement('option');o.value=s.name;o.textContent=(s.label||'')+' / '+s.name;el(id).append(o)}}}if(el('source').options.length>1)el('source').selectedIndex=1;el('run').disabled=el('source').options.length<2}catch(e){el('status').textContent=e.message}}
+
+async function refreshResults(){
+  try{
+    savedResults=await request('/api/results');
+    const rs=el('resultSelect');
+    rs.replaceChildren(new Option(savedResults.length?'Select saved job result...':'No saved job results yet',''));
+    const rn=el('recNetworkJob');
+    rn.replaceChildren(new Option('Auto-detect / align from markers',''));
+    const nb=el('netBaseJob');
+    nb.replaceChildren(new Option('From scratch (recompute all selected)',''));
+    for(const item of savedResults){
+      if(item.clouds.length)rs.append(new Option(item.kind+' / '+item.id.slice(0,8)+' ('+item.clouds.length+' clouds)',item.id));
+      if(item.ready_for_export&&(item.kind==='network'||item.kind==='pairwise')){
+        const lbl=item.kind+' / '+item.id.slice(0,8)+' ('+item.clouds.length+' scans)';
+        rn.append(new Option(lbl,item.id));
+        nb.append(new Option(lbl,item.id));
+      }
+    }
+    if(rn.options.length>1&&!rn.value)rn.selectedIndex=1;
+    const oj=el('pubJob');
+    if(oj){
+      const curO=oj.value;
+      oj.replaceChildren(new Option('Pick completed Object Capture job',''));
+      for(const item of savedResults)if((item.files||[]).includes('model.usdz'))oj.append(new Option(item.id.slice(0,8)+' (model.usdz)',item.id));
+      if(curO)oj.value=curO;
+    }
+    const scenes=await request('/api/scenes').catch(()=>[]);
+    const rbs=el('recBaseScene'), cbs=el('compBaseScene');
+    rbs.replaceChildren(new Option('New scene from scratch',''));
+    if(cbs)cbs.replaceChildren();
+    for(const sc of scenes){
+      rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+      if(cbs)cbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+    }
+  }catch(e){el('status').textContent=e.message}
+}
+el('resultLoad').onclick=()=>{
+  const id=el('resultSelect').value;
+  const item=savedResults.find(r=>r.id===id);
+  if(item&&item.clouds.length)window.setCloudJob?.(item.id,item.clouds);
+};
+
+async function refresh(){
+  try{
+    const scans=await request('/api/scans');
+    el('rows').replaceChildren();
+    for(const id of ['source','target','network','recSessions'])el(id).replaceChildren();
+    const tagSet=new Set();
+    let firstDepth=null;
+    for(const s of scans){
+      const tr=document.createElement('tr');
+      const tagsText=(s.tags&&s.tags.length)?s.tags.join(', '):'-';
+      (s.tags||[]).forEach(t=>tagSet.add(t));
+      for(const v of [s.label||s.name,s.frames??'-',tagsText,s.error||s.state]){
+        const td=document.createElement('td');td.textContent=v;tr.append(td);
+      }
+      const act=document.createElement('td');
+      if(!s.error&&s.frames>0){
+        if(s.has_depth){
+          const b1=document.createElement('button');b1.className='small';b1.textContent='Preview 3D';
+          b1.onclick=()=>window.previewScan?.(s.name);
+          act.append(b1);
+          if(!firstDepth)firstDepth=s.name;
+        }
+        const b2=document.createElement('button');b2.className='small';b2.textContent='Frames';
+        b2.onclick=()=>openFrames(s.name);
+        act.append(b2);
+        for(const id of ['source','target','network','recSessions','pubRefScan']){
+          const node=el(id);
+          if(node){const o=document.createElement('option');o.value=s.name;o.textContent=(s.label||'')+' / '+s.name;node.append(o);}
+        }
+      }
+      tr.append(act);
+      el('rows').append(tr);
+    }
+    detectedTagIDs=Array.from(tagSet).sort((a,b)=>a-b);
+    el('detectedTagsSummary').textContent=detectedTagIDs.length?'Detected native tags in captures: '+detectedTagIDs.join(', '):'No native AprilTags detected in captures yet.';
+    if(el('source').options.length>1)el('source').selectedIndex=1;
+    el('run').disabled=el('source').options.length<2;
+    if(firstDepth&&el('cloudInfo').textContent.startsWith('No preview loaded')){
+      window.previewScan?.(firstDepth);
+    }
+  }catch(e){el('status').textContent=e.message}
+}
 el('refresh').onclick=refresh;
-el('run').onclick=async()=>{el('run').disabled=true;el('refresh').disabled=true;el('files').replaceChildren();try{const j=await request('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:el('source').value,target:el('target').value})});while(true){const s=await request('/api/jobs/'+j.id);el('status').textContent=JSON.stringify(s,null,2);if(['complete','failed'].includes(s.state)){if(s.state==='complete')window.setCloudJob?.(j.id,['target.ply','source-aligned.ply']);if(s.state==='complete')for(const name of ['target.ply','source-aligned.ply','alignment.json','source.json','target.json']){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}break}await new Promise(r=>setTimeout(r,1000))}}catch(e){el('status').textContent=e.message}finally{el('run').disabled=false;el('refresh').disabled=false}};
+
+let currentFrameScan=null, currentFrames=[];
+async function openFrames(name){
+  try{
+    const data=await request('/api/scans/'+encodeURIComponent(name)+'/frames');
+    currentFrameScan=name;currentFrames=data.frames;
+    if(!currentFrames.length)throw Error('No committed frames');
+    el('frameInspector').style.display='block';
+    el('frameRange').max=currentFrames.length-1;
+    el('frameRange').value=0;
+    await showFrame(0);
+  }catch(e){el('status').textContent=e.message}
+}
+async function showFrame(idx){
+  if(!currentFrameScan||!currentFrames[idx])return;
+  const f=currentFrames[idx];
+  el('frameLabel').textContent=(idx+1)+' / '+currentFrames.length+' ('+f.name+')';
+  const [info]=await Promise.all([
+    request('/api/scans/'+encodeURIComponent(currentFrameScan)+'/frames/'+idx+'/tags')
+  ]);
+  const img=new Image();
+  img.onload=()=>{
+    const c=el('frameCanvas'),g=c.getContext('2d');
+    c.width=img.naturalWidth;c.height=img.naturalHeight;
+    g.drawImage(img,0,0);
+    g.lineWidth=Math.max(3,img.naturalWidth/400);
+    g.font='bold '+Math.max(24,Math.round(img.naturalWidth/45))+'px system-ui';
+    for(const d of info.detections||[]){
+      g.strokeStyle='#46d8ad';g.fillStyle='#46d8ad';
+      g.beginPath();
+      d.corners_px.forEach(([x,y],i)=>{if(i===0)g.moveTo(x,y);else g.lineTo(x,y)});
+      g.closePath();g.stroke();
+      g.fillText('ID '+d.id,d.center_px[0]+10,d.center_px[1]-10);
+    }
+  };
+  img.src='/api/scans/'+encodeURIComponent(currentFrameScan)+'/frames/'+idx+'/rgb.jpg';
+  el('frameMeta').textContent=JSON.stringify({frame:f.name,timestamp_s:f.timestamp_s,quality:info.quality,tags:(info.detections||[]).map(d=>({id:d.id,margin:Number(d.decision_margin.toFixed(1))}))},null,2);
+}
+el('frameRange').oninput=e=>showFrame(Number(e.target.value));
+el('frameClose').onclick=()=>{el('frameInspector').style.display='none'};
+
+async function pollJob(id,onComplete,onTick){
+  while(true){
+    const s=await request('/api/jobs/'+id);
+    el('status').textContent=JSON.stringify(s,null,2);
+    onTick?.(s);
+    if(['complete','failed'].includes(s.state)){
+      if(s.state==='complete')await onComplete(s);
+      await refreshResults();
+      break;
+    }
+    await new Promise(r=>setTimeout(r,800));
+  }
+}
+
+el('run').onclick=async()=>{
+  el('run').disabled=true;el('refresh').disabled=true;el('files').replaceChildren();
+  const src=el('source').value, tgt=el('target').value;
+  try{
+    const j=await request('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:src,target:tgt,allow_assisted:el('pairAssisted').checked,use_icp:el('pairIcp').checked})});
+    await pollJob(j.id,async()=>{
+      window.setCloudJob?.(j.id,['target.ply','source-aligned.ply']);
+      for(const o of Array.from(el('recSessions').options))o.selected=(o.value===src||o.value===tgt);
+      for(const name of ['target.ply','source-aligned.ply','alignment.json','source.json','target.json']){
+        const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a);
+      }
+      el('cloudBox').scrollIntoView({behavior:'smooth',block:'nearest'});
+    });
+    if(el('recNetworkJob').querySelector(`option[value="${j.id}"]`))el('recNetworkJob').value=j.id;
+  }catch(e){el('status').textContent=e.message}
+  finally{el('run').disabled=false;el('refresh').disabled=false}
+};
+
 async function markerRefresh(){try{const m=await request('/api/markers');el('markers').textContent=JSON.stringify(m,null,2);window.setPlanMarkers?.(m)}catch(e){el('markers').textContent=e.message}}
 el('markerForm').onsubmit=async e=>{e.preventDefault();const n=id=>el(id).value===''?null:Number(el(id).value);try{const id=n('tagID');await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:n('tagSize')/1000,floor:el('floor').value,room:el('room').value,x_m:n('mx'),y_m:n('my'),z_m:n('mz'),yaw_deg:n('yaw'),note:el('markerNote').value})});await markerRefresh()}catch(e){el('markers').textContent=e.message}};
-el('runNetwork').onclick=async()=>{el('runNetwork').disabled=true;el('run').disabled=true;el('files').replaceChildren();try{const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:el('target').value,sessions:Array.from(el('network').selectedOptions,o=>o.value)})});while(true){const s=await request('/api/jobs/'+j.id);el('status').textContent=JSON.stringify(s,null,2);if(['complete','failed'].includes(s.state)){if(s.state==='complete')window.setCloudJob?.(j.id,(s.files||[]).filter(n=>n.endsWith('.ply')));for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}break}await new Promise(r=>setTimeout(r,1000))}}catch(e){el('status').textContent=e.message}finally{el('runNetwork').disabled=false;el('run').disabled=false}};
+el('bulkRegisterTags').onclick=async()=>{
+  const mm=Number(el('bulkTagSize').value);
+  if(!detectedTagIDs.length){el('markers').textContent='No detected tag IDs found in captures.';return}
+  if(!Number.isFinite(mm)||mm<20||mm>250){el('markers').textContent='Enter width between 20 and 250 mm.';return}
+  try{
+    for(const id of detectedTagIDs){
+      await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:mm/1000,floor:'',room:'',note:'Registered from Studio detected tags'})});
+    }
+    await markerRefresh();
+  }catch(e){el('markers').textContent=e.message}
+};
+
+el('runNetwork').onclick=async()=>{
+  el('runNetwork').disabled=true;el('run').disabled=true;el('files').replaceChildren();
+  const baseJob=el('netBaseJob').value||null;
+  try{
+    const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:baseJob?null:el('target').value,base_job:baseJob,sessions:Array.from(el('network').selectedOptions,o=>o.value),allow_assisted:el('netAssisted').checked,bundle_adjust:el('netBundleAdjust').checked})});
+    await pollJob(j.id,async s=>{
+      window.setCloudJob?.(j.id,(s.files||[]).filter(n=>n.endsWith('.ply')));
+      for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}
+    });
+    if(el('recNetworkJob').querySelector(`option[value="${j.id}"]`))el('recNetworkJob').value=j.id;
+  }catch(e){el('status').textContent=e.message}
+  finally{el('runNetwork').disabled=false;el('run').disabled=false}
+};
+
+el('recRun').onclick=async()=>{
+  el('recRun').disabled=true;
+  const sessions=Array.from(el('recSessions').selectedOptions,o=>o.value);
+  const sceneName=el('recSceneName').value.trim();
+  const voxel=Number(el('recVoxel').value);
+  const frameStep=Number(el('recFrameStep').value);
+  const tsdfBackend=el('recBackend').value;
+  const networkJob=el('recNetworkJob').value||null;
+  const baseScene=el('recBaseScene').value||null;
+  const appearanceMode=el('recAppearance').value;
+  const atlasSize=Number(el('recAtlasSize').value);
+  const maskTags=el('recMaskTags').checked;
+  const harmonize=el('recHarmonize').checked;
+  const bundleAdjust=el('recBundleAdjust').checked;
+  const colorize=appearanceMode!=='none';
+  el('recInfo').textContent='Submitting TSDF reconstruction...';
+  try{
+    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions,scene_name:sceneName,voxel_mm:voxel,frame_step:frameStep,colorize,appearance_mode:appearanceMode,atlas_size:atlasSize,mask_tags:maskTags,harmonize,bundle_adjust:bundleAdjust,tsdf_backend:tsdfBackend,network_job:networkJob,base_scene:baseScene})});
+    await pollJob(j.id,async s=>{
+      const reuseInfo=s.reused_tiles!=null?` | reused ${s.reused_tiles}, recomputed ${s.recomputed_tiles} tiles`:'';
+      el('recInfo').textContent='Ready: '+s.scene_name+' ('+(s.triangles||0).toLocaleString()+' triangles'+reuseInfo+')';
+      await window.loadSceneByName?.(s.scene_name);
+    },s=>{
+      if(s.state==='running'){
+        const pct=s.progress!=null?` (${Math.round(s.progress*100)}%)`:'';
+        el('recInfo').textContent=s.stage+pct;
+      }
+    });
+  }catch(e){el('recInfo').textContent=e.message;el('status').textContent=e.message}
+  finally{el('recRun').disabled=false}
+};
+
 async function photoRefresh(){try{const p=await request('/api/photos');el('photoFolder').replaceChildren(...p.folders.map(n=>new Option(n,n)));el('photoRun').disabled=!p.worker_configured||!p.folders.length;el('photoInfo').textContent=p.worker_configured?'Native worker configured. Model requires geometric validation.':'Build and configure the native worker (see docs).'}catch(e){el('photoInfo').textContent=e.message}}
 el('photoRefresh').onclick=photoRefresh;
-el('photoRun').onclick=async()=>{el('photoRun').disabled=true;el('files').replaceChildren();try{const j=await request('/api/photos/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:el('photoFolder').value,detail:el('photoDetail').value})});while(true){const s=await request('/api/jobs/'+j.id);el('status').textContent=JSON.stringify(s,null,2);if(['complete','failed'].includes(s.state)){for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}break}await new Promise(r=>setTimeout(r,1000))}}catch(e){el('status').textContent=e.message}finally{await photoRefresh()}};
-async function assetRefresh(){try{const assets=await request("/api/assets");el("assetList").textContent=JSON.stringify(assets.map(a=>({object_id:a.object_id,version:a.version,reference:a.reference_session,checkpoint_rmse_mm:a.placement.checkpoint_rmse_m*1000,review:a.review_note})),null,2)}catch(e){el("assetList").textContent=e.message}}
+el('photoRun').onclick=async()=>{el('photoRun').disabled=true;el('files').replaceChildren();try{const j=await request('/api/photos/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({folder:el('photoFolder').value,detail:el('photoDetail').value})});await pollJob(j.id,async s=>{for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}})}catch(e){el('status').textContent=e.message}finally{await photoRefresh()}};
+async function capRefresh(){try{const c=await request('/api/capabilities');el('recCapInfo').textContent=c.metal_tsdf?`Metal GPU TSDF active (${c.metal_device}) — fast 5-10 mm room fusion ready.`:'Using CPU NumPy TSDF backend (build apps/macos-tsdf for Metal GPU).'}catch(_){}}
+async function assetRefresh(){try{const assets=await request("/api/assets");el("assetList").textContent=JSON.stringify(assets.map(a=>({object_id:a.object_id,version:a.version,reference:a.reference_session,checkpoint_rmse_mm:a.placement.checkpoint_rmse_m*1000,review:a.review_note})),null,2);const co=el('compObjects');if(co){co.replaceChildren(...assets.map(a=>new Option(`${a.object_id} [${a.version.slice(0,8)}] (${a.reference_session})`,JSON.stringify({object_id:a.object_id,version:a.version}))))}}catch(e){el("assetList").textContent=e.message}}
 el("assetRefresh").onclick=assetRefresh;
+if(el('pubRun'))el('pubRun').onclick=async()=>{
+  try{
+    const parsed=JSON.parse(el('pubLandmarks').value||'{}');
+    const r=await request('/api/assets/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({object_id:el('pubObjId').value.trim(),reference_session:el('pubRefScan').value,asset_job:el('pubJob').value||null,controls:parsed.controls||[],checkpoints:parsed.checkpoints||[],review_note:el('pubNote').value.trim()})});
+    el('pubInfo').textContent='Published '+r.object_id+' ('+r.version.slice(0,8)+')';
+    await assetRefresh();
+  }catch(e){el('pubInfo').textContent=e.message}
+};
+if(el('compRun'))el('compRun').onclick=async()=>{
+  try{
+    const objs=Array.from(el('compObjects').selectedOptions,o=>JSON.parse(o.value));
+    if(el('compUseMask').checked){
+      const c=el('compMaskCenter').value.split(',').map(Number);
+      const h=el('compMaskHalf').value.split(',').map(Number);
+      const yaw=Number(el('compMaskYaw').value)*Math.PI/180;
+      const R=[[Math.cos(yaw),0,Math.sin(yaw)],[0,1,0],[-Math.sin(yaw),0,Math.cos(yaw)]];
+      for(const o of objs){o.mask={center_m:c,half_extents_m:h,rotation:R};o.mask_review=el('compNote').value.trim();}
+    }
+    const r=await request('/api/compose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_scene:el('compBaseScene').value,scene_name:el('compSceneName').value.trim(),objects:objs,review_note:el('compNote').value.trim()})});
+    el('compInfo').textContent='Composed '+r.scene_name+' ('+r.objects+' object(s))';
+    await window.loadSceneByName?.(r.scene_name);
+  }catch(e){el('compInfo').textContent=e.message}
+};
 el('qualityRun').onclick=async()=>{try{const n=el('target').value;if(!n)throw Error('Select a reference session first');el('qualityResult').textContent=JSON.stringify(await request('/api/scans/'+encodeURIComponent(n)+'/quality'),null,2)}catch(e){el('qualityResult').textContent=e.message}};
-refresh();markerRefresh();photoRefresh();assetRefresh();
+
+function updateFsButtons(){
+  for(const btn of document.querySelectorAll('.fs-btn')){
+    const box=el(btn.dataset.fs);
+    const active=document.fullscreenElement===box||box?.classList.contains('is-fullscreen');
+    btn.textContent=active?'Exit fullscreen':'Fullscreen';
+  }
+}
+for(const btn of document.querySelectorAll('.fs-btn')){
+  btn.onclick=async()=>{
+    const box=el(btn.dataset.fs);if(!box)return;
+    const isNative=document.fullscreenElement===box;
+    const isCss=box.classList.contains('is-fullscreen');
+    if(isNative){await document.exitFullscreen().catch(()=>{});}
+    else if(isCss){box.classList.remove('is-fullscreen');window.dispatchEvent(new Event('resize'));}
+    else{
+      if(document.fullscreenElement)await document.exitFullscreen().catch(()=>{});
+      document.querySelectorAll('.viewport-box.is-fullscreen').forEach(x=>x.classList.remove('is-fullscreen'));
+      if(box.requestFullscreen){
+        try{await box.requestFullscreen()}catch(_){box.classList.add('is-fullscreen')}
+      }else{box.classList.add('is-fullscreen')}
+    }
+    updateFsButtons();
+  };
+}
+document.addEventListener('fullscreenchange',updateFsButtons);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){
+    document.querySelectorAll('.viewport-box.is-fullscreen').forEach(x=>x.classList.remove('is-fullscreen'));
+    updateFsButtons();
+  }
+});
+
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

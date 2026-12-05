@@ -9,8 +9,15 @@ import shutil
 import tempfile
 import cv2
 import numpy as np
+from .calibration import (
+    load_calibration,
+    has_distortion,
+    has_rgb_depth_offset,
+    depth_intrinsics,
+    undistort_image,
+)
 from .capture import projection
-from .layout import frame_directories
+from .layout import FRAME, frame_directories
 
 VERTEX = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                    ("red", "u1"), ("green", "u1"), ("blue", "u1")])
@@ -61,13 +68,17 @@ def _raster(folder, descriptor, dtype, expected_name):
     return np.fromfile(path, dtype=dt).reshape(h, w)
 
 
-def export_capture(root, output, stride=2, min_confidence=2, alignment=None):
+def export_capture(root, output, stride=2, min_confidence=2, alignment=None, submap_corrections=None):
     root, output = Path(root), Path(output)
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest.get("schema_version") not in (1, 2):
         raise ValueError("Unsupported capture schema")
     A = np.eye(4) if alignment is None else np.asarray(alignment, float)
     projection(np.eye(3), A)
+    cal = load_calibration(root)
+    use_dist = has_distortion(cal)
+    T_rd = np.asarray(cal["T_rgb_depth"], float) if has_rgb_depth_offset(cal) else np.eye(4)
+    map_cache = {}
     count = 0
     used_frames = 0
     skipped = 0
@@ -83,8 +94,23 @@ def export_capture(root, output, stride=2, min_confidence=2, alignment=None):
             bgr = cv2.imread(str(folder / "rgb.jpg"), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
             if bgr is None or bgr.shape[:2] != (meta["rgb_height"], meta["rgb_width"]):
                 raise ValueError(f"Image/calibration mismatch in {folder.name}")
+            if use_dist:
+                dist = cal["distortion"]
+                bgr = undistort_image(bgr, meta["intrinsics"], dist, map_cache, cv2.INTER_LINEAR)
+                Kd = depth_intrinsics(meta["intrinsics"], (meta["rgb_width"], meta["rgb_height"]), (depth.shape[1], depth.shape[0]))
+                depth = undistort_image(depth, Kd, dist, map_cache, cv2.INTER_NEAREST)
+                confidence = undistort_image(confidence, Kd, dist, map_cache, cv2.INTER_NEAREST)
+            seg = folder.parent.name if manifest.get("schema_version") == 2 else ""
+            M_sm = np.eye(4)
+            if submap_corrections:
+                f_idx = int(meta["index"]) if "index" in meta else int(FRAME.fullmatch(folder.name)[1])
+                for e in submap_corrections:
+                    if (not e.get("segment") or e["segment"] == seg) and int(e["index_lo"]) <= f_idx <= int(e["index_hi"]):
+                        M_sm = np.asarray(e["M"], float)
+                        break
+            T_cam = M_sm @ (A @ np.asarray(meta["T_arkit_camera"], float)) @ T_rd
             vertices = backproject(depth, confidence, bgr[:,:,::-1], meta["intrinsics"],
-                                   A @ np.asarray(meta["T_arkit_camera"], float),
+                                   T_cam,
                                    stride, min_confidence)
             spool.write(vertices.tobytes())
             count += len(vertices)
