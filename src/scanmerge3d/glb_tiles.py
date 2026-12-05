@@ -1,0 +1,128 @@
+"""Convert completed TSDF PLY tiles to independent, self-contained GLB files."""
+import argparse
+import json
+import os
+import re
+import shutil
+import struct
+from pathlib import Path
+from uuid import uuid4
+import numpy as np
+from .tiles import atomic_json,sha
+
+TILE_ID=re.compile(r'tile-\d+-\d+-\d+')
+FACE=np.dtype([('n','u1'),('indices','<i4',(3,))])
+
+
+def read_mesh(path):
+    with Path(path).open('rb') as f:
+        lines=[]
+        for _ in range(32):
+            line=f.readline(512).strip()
+            if not line: raise ValueError('Invalid PLY header')
+            lines.append(line)
+            if line==b'end_header': break
+        if lines[:2]!=[b'ply',b'format binary_little_endian 1.0'] or lines[-1]!=b'end_header':
+            raise ValueError('Unsupported PLY encoding')
+        elements=[l for l in lines if l.startswith(b'element ')]
+        props=[l for l in lines if l.startswith(b'property ')]
+        if len(elements)!=2 or not elements[0].startswith(b'element vertex ') or not elements[1].startswith(b'element face ') or props!=[b'property float x',b'property float y',b'property float z',b'property list uchar int vertex_indices']:
+            raise ValueError('Unsupported mesh layout')
+        nv,nf=[int(l.split()[-1]) for l in elements]
+        if not (0<nv<=24_000_000 and 0<nf<=40_000_000): raise ValueError('Mesh count outside limits')
+        if os.fstat(f.fileno()).st_size!=f.tell()+nv*12+nf*FACE.itemsize:
+            raise ValueError('Mesh file length mismatch')
+        v=np.fromfile(f,dtype='<f4',count=nv*3).reshape(-1,3)
+        faces=np.fromfile(f,dtype=FACE,count=nf)
+        if np.any(faces['n']!=3): raise ValueError('Nontriangular face')
+        return v,faces['indices']
+
+
+def write_glb(path,vertices,faces,origin,colors=None):
+    vertices,faces,origin=np.asarray(vertices),np.asarray(faces),np.asarray(origin,float)
+    if vertices.ndim!=2 or vertices.shape[1]!=3 or not len(vertices) or not np.isfinite(vertices).all():
+        raise ValueError('Invalid vertices')
+    if faces.ndim!=2 or faces.shape[1]!=3 or not len(faces) or not np.issubdtype(faces.dtype,np.integer) or faces.min()<0 or faces.max()>=len(vertices):
+        raise ValueError('Invalid triangle indices')
+    if origin.shape!=(3,) or not np.isfinite(origin).all(): raise ValueError('Invalid tile origin')
+    local=np.asarray(vertices-origin,dtype='<f4')
+    if not np.isfinite(local).all(): raise ValueError('Invalid local positions')
+    idx=np.asarray(faces,dtype='<u4').ravel()
+    vbytes=local.nbytes; ibytes=idx.nbytes
+    doc={'asset':{'version':'2.0','generator':'ScanMerge3D'},'scene':0,
+         'scenes':[{'nodes':[0]}],'nodes':[{'mesh':0,'translation':origin.tolist()}],
+         'meshes':[{'primitives':[{'attributes':{'POSITION':0},'indices':1,'material':0,'mode':4}]}],
+         'materials':[{'doubleSided':True,'pbrMetallicRoughness':{'baseColorFactor':[.72,.72,.72,1.], 'metallicFactor':0.,'roughnessFactor':1.}}],
+         'buffers':[{'byteLength':vbytes+ibytes}],
+         'bufferViews':[{'buffer':0,'byteOffset':0,'byteLength':vbytes,'target':34962},
+                        {'buffer':0,'byteOffset':vbytes,'byteLength':ibytes,'target':34963}],
+         'accessors':[{'bufferView':0,'componentType':5126,'count':len(local),'type':'VEC3',
+                       'min':local.min(0).tolist(),'max':local.max(0).tolist()},
+                      {'bufferView':1,'componentType':5125,'count':len(idx),'type':'SCALAR'}]}
+    color_bytes=b''
+    if colors is not None:
+        # glTF COLOR_0 is linear RGB; normalized RGBA8 keeps buffer alignment.
+        colors=np.asarray(colors)
+        if colors.shape!=(len(local),4) or colors.dtype!=np.uint8:
+            raise ValueError('Expected linear RGBA8 per vertex')
+        color_bytes=colors.tobytes()
+        doc['bufferViews'].append({'buffer':0,'byteOffset':vbytes+ibytes,'byteLength':len(color_bytes),'target':34962})
+        doc['accessors'].append({'bufferView':2,'componentType':5121,'normalized':True,'count':len(local),'type':'VEC4'})
+        doc['meshes'][0]['primitives'][0]['attributes']['COLOR_0']=2
+        doc['materials'][0]['pbrMetallicRoughness']['baseColorFactor']=[1.,1.,1.,1.]
+        doc['buffers'][0]['byteLength']+=len(color_bytes)
+    data=json.dumps(doc,separators=(',',':'),allow_nan=False).encode('utf-8')
+    data+=b' '*((-len(data))%4)
+    total=12+8+len(data)+8+vbytes+ibytes+len(color_bytes)
+    if total>=2**32: raise ValueError('GLB exceeds 32-bit container size')
+    with Path(path).open('xb') as f:
+        f.write(struct.pack('<4sII',b'glTF',2,total))
+        f.write(struct.pack('<I4s',len(data),b'JSON'));f.write(data)
+        f.write(struct.pack('<I4s',vbytes+ibytes+len(color_bytes),b'BIN\0'))
+        f.write(local.tobytes());f.write(idx.tobytes());f.write(color_bytes)
+
+
+def export(source,output,building='',floor='',room=''):
+    source=Path(source).resolve();output=Path(output).resolve()
+    if source==output or source in output.parents or output.exists():
+        raise ValueError('Use a new output directory outside the source tileset')
+    manifest=source/'tileset.json'; data=json.loads(manifest.read_text())
+    if data.get('schema_version')!=1 or data.get('state')!='complete':
+        raise ValueError('Expected completed ScanMerge tileset')
+    output.parent.mkdir(parents=True,exist_ok=True)
+    stage=output.parent/('.'+output.name+'-'+uuid4().hex);stage.mkdir()
+    records=[];seen=set()
+    try:
+        for t in data['tiles']:
+            ident=t['id']
+            if not TILE_ID.fullmatch(ident) or ident in seen: raise ValueError('Invalid tile ID')
+            seen.add(ident)
+            record={'id':ident,'bounds_m':t['bounds_m'],'state':t['state']}
+            if t['state']=='mesh':
+                p=source/ident/'mesh.ply'
+                if t['uri']!=ident+'/mesh.ply' or sha(p)!=t['sha256']:
+                    raise ValueError('Source tile checksum mismatch')
+                v,f=read_mesh(p)
+                if len(v)!=t['vertices'] or len(f)!=t['triangles']: raise ValueError('Tile count mismatch')
+                dest=stage/(ident+'.glb')
+                write_glb(dest,v,f,t['bounds_m'][0])
+                record.update(uri=dest.name,sha256=sha(dest),triangles=len(f),vertices=len(v))
+            elif t['state']!='empty': raise ValueError('Invalid tile state')
+            records.append(record)
+        if not any(t['state']=='mesh' for t in records): raise ValueError('No observed surfaces to export')
+        result={'schema_version':1,'format':'scanmerge-glb-catalogue','reference':data['reference'],
+                'source_tileset_sha256':sha(manifest),'voxel_m':data['voxel_m'],
+                'scene':{'building':building,'floor':floor,'room':room},'coordinates':'metric reference session, Y up','tiles':records}
+        atomic_json(stage/'scene.json',result)
+        stage.rename(output)
+    finally: shutil.rmtree(stage,ignore_errors=True)
+    return result
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('source',type=Path);p.add_argument('output',type=Path)
+    p.add_argument('--building',default='');p.add_argument('--floor',default='');p.add_argument('--room',default='')
+    a=p.parse_args(); print(json.dumps(export(a.source,a.output,a.building,a.floor,a.room),indent=2))
+
+if __name__=='__main__': main()
