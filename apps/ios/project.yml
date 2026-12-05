@@ -14,6 +14,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: pl.scanmerge3d.capture
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/AprilTagBridge.h
         HEADER_SEARCH_PATHS: "$(SRCROOT)/Vendor/AprilTag"

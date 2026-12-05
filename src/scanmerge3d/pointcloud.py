@@ -23,17 +23,18 @@ VERTEX = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
                    ("red", "u1"), ("green", "u1"), ("blue", "u1")])
 
 
-def backproject(depth, confidence, rgb, K, T, stride=2, min_confidence=2,
-                min_depth=0.15, max_depth=5.0):
-    depth, confidence, rgb = map(np.asarray, (depth, confidence, rgb))
+def depth_points(depth, confidence, rgb_shape, K, T, stride=2, min_confidence=2,
+                 min_depth=0.15, max_depth=5.0):
+    """Return float64 ARKit points and corresponding RGB pixel coordinates."""
+    depth, confidence = map(np.asarray, (depth, confidence))
     K, T = np.asarray(K, float), np.asarray(T, float)
     projection(K, T)
-    if depth.ndim != 2 or confidence.shape != depth.shape or rgb.ndim != 3 or rgb.shape[2] != 3:
+    if depth.ndim != 2 or confidence.shape != depth.shape:
         raise ValueError("Invalid raster shapes")
     if stride < 1 or min_confidence not in (0, 1, 2) or not 0 < min_depth < max_depth:
         raise ValueError("Invalid sampling configuration")
     h, w = depth.shape
-    rh, rw = rgb.shape[:2]
+    rh, rw = rgb_shape
     yy, xx = np.mgrid[0:h:stride, 0:w:stride]
     z = depth[yy, xx]
     valid = np.isfinite(z) & (z >= min_depth) & (z <= max_depth) & (confidence[yy, xx] >= min_confidence) & (confidence[yy, xx] <= 2)
@@ -44,7 +45,17 @@ def backproject(depth, confidence, rgb, K, T, stride=2, min_confidence=2,
     rays = np.linalg.solve(K, np.vstack((u, v, np.ones_like(u))))
     rays *= z / rays[2]
     local = rays.T * [1, -1, -1]  # OpenCV camera axes -> ARKit camera axes
-    world = local @ T[:3, :3].T + T[:3, 3]
+    return local @ T[:3, :3].T + T[:3, 3], u, v
+
+
+def backproject(depth, confidence, rgb, K, T, stride=2, min_confidence=2,
+                min_depth=0.15, max_depth=5.0):
+    rgb = np.asarray(rgb)
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError("Invalid raster shapes")
+    rh, rw = rgb.shape[:2]
+    world, u, v = depth_points(depth, confidence, (rh, rw), K, T, stride,
+                               min_confidence, min_depth, max_depth)
     colors = rgb[np.clip(np.rint(v).astype(int), 0, rh-1),
                  np.clip(np.rint(u).astype(int), 0, rw-1)]
     vertices = np.empty(len(world), dtype=VERTEX)

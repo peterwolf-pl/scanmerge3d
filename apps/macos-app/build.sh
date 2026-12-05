@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-mkdir -p .build/ScanMergeStudioMac.app/Contents/MacOS
-swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
-  Sources/ScanMergeStudioMac/ScanMergeMacApp.swift \
-  -o .build/ScanMergeStudioMac.app/Contents/MacOS/ScanMergeStudioMac
-cat > .build/ScanMergeStudioMac.app/Contents/Info.plist <<'EOF'
+bundle="${BUILD_DIR:-.build}/ScanMergeStudioMac.app"
+mkdir -p "$bundle/Contents/MacOS"
+xcrun --sdk macosx swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
+  Sources/ScanMergeStudioMac/*.swift \
+  -o "$bundle/Contents/MacOS/ScanMergeStudioMac"
+cat > "$bundle/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -20,4 +21,4 @@ cat > .build/ScanMergeStudioMac.app/Contents/Info.plist <<'EOF'
 </dict>
 </plist>
 EOF
-echo "Built .build/ScanMergeStudioMac.app"
+echo "Built $bundle"

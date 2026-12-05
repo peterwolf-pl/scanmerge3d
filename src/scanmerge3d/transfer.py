@@ -1,17 +1,24 @@
 """Authenticated TLS-only LAN ingestion with file-level resume and verified publication."""
 import argparse
+import atexit
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import shutil
+import socket
+import subprocess
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Depends
 from pydantic import BaseModel, Field
+from .floorplan import COORDINATE_STATUS, parse_roomplan
 from .layout import frame_directories
 
 MAX_FILE = 32 * 1024 * 1024
@@ -28,6 +35,19 @@ class FileSpec(BaseModel):
 class Offer(BaseModel):
     session_id: str
     files: list[FileSpec] = Field(min_length=1,max_length=MAX_FILES)
+
+class RoomPlanUpload(BaseModel):
+    session_id: str
+    label: str = ""
+    roomplan: dict
+
+
+class RoomAnnotationInput(BaseModel):
+    position_m: list[float] = Field(min_length=3, max_length=3)
+    target_kind: str = Field(default="spot", pattern=r"^(wall|object|spot)$")
+    target_id: str | None = Field(default=None, max_length=128)
+    note: str = Field(default="", max_length=500)
+    session_id: str | None = None
 
 def canonical_id(value):
     try:
@@ -68,6 +88,7 @@ def create_app(workspace,token):
         raise ValueError("Use a random token of at least 32 characters")
     root=Path(workspace).resolve()
     captures=root/"captures"; captures.mkdir(parents=True,exist_ok=True)
+    plans_dir=root/"plans"; plans_dir.mkdir(parents=True,exist_ok=True)
     staging=captures/".incoming"; staging.mkdir(exist_ok=True)
     lock=RLock()
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
@@ -92,14 +113,26 @@ def create_app(workspace,token):
         except FileNotFoundError:
             raise HTTPException(404,"Offer not found")
 
+    @app.get("/v1/health")
+    def health():
+        return {"ok": True, "service": "scanmerge3d-transfer"}
+
+    @app.get("/v1/sessions", dependencies=[Depends(auth)])
+    def list_sessions():
+        names = sorted(
+            p.stem for p in captures.glob("*.scanmerge") if p.is_dir() and not p.is_symlink()
+        )
+        return {"sessions": names}
+
     @app.post("/v1/offer",dependencies=[Depends(auth)])
     def begin(offer: Offer):
         ident,entries=validate_offer(offer)
         with lock:
             stage,final=dirs(ident)
             if final.exists():
-                # Idempotent success only if the existing capture matches this offer.
-                actual={p.relative_to(final).as_posix() for p in final.rglob("*") if p.is_file()}
+                # Finder can add .DS_Store after publication. Ignore those files, not links.
+                actual={p.relative_to(final).as_posix() for p in final.rglob("*")
+                        if p.is_symlink() or (p.name!=".DS_Store" and p.is_file())}
                 if actual==set(entries) and all(verified(final/n,s) for n,s in entries.items()):
                     return {"session_id":ident,"published":True,"missing":[]}
                 raise HTTPException(409,"Session UUID already published with different contents")
@@ -185,7 +218,378 @@ def create_app(workspace,token):
             except OSError: pass
             return {"published":True,"session_id":ident}
 
+    @app.get("/v1/roomplans", dependencies=[Depends(auth)])
+    def list_roomplans():
+        if not plans_dir.is_dir() or plans_dir.is_symlink():
+            return {"roomplans": []}
+        return {"roomplans": sorted(p.name for p in plans_dir.glob("*.roomplan.json") if p.is_file() and not p.is_symlink())}
+
+    @app.post("/v1/roomplan", dependencies=[Depends(auth)])
+    def upload_roomplan(body: RoomPlanUpload):
+        ident = canonical_id(body.session_id)
+        try:
+            parsed = parse_roomplan(body.roomplan)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(422, f"Invalid RoomPlan payload: {exc}")
+        if not parsed["walls"]:
+            raise HTTPException(422, "RoomPlan payload contains no walls")
+        raw_bytes = json.dumps(body.roomplan, indent=2).encode("utf-8")
+        if len(raw_bytes) > 16 * 1024 * 1024:
+            raise HTTPException(413, "RoomPlan payload exceeds 16 MB limit")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", (body.label or "roomplan").strip()).strip("-.") or "roomplan"
+        dest = plans_dir / f"{slug[:40]}-{ident[:8]}.roomplan.json"
+        with lock:
+            if plans_dir.is_symlink():
+                raise HTTPException(409, "Invalid plans directory")
+            plans_dir.mkdir(parents=True, exist_ok=True)
+            if dest.is_symlink():
+                raise HTTPException(409, "Invalid destination path")
+            if dest.exists():
+                if dest.read_bytes() == raw_bytes:
+                    return {"published": True, "session_id": ident, "file": dest.name}
+                raise HTTPException(409, "RoomPlan UUID already published with different contents")
+            tmp = plans_dir / f".roomplan-{uuid4().hex}.tmp"
+            try:
+                tmp.write_bytes(raw_bytes)
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return {"published": True, "session_id": ident, "file": dest.name}
+
+    def _resolve_geometry(name: str):
+        if Path(name).name != name:
+            raise HTTPException(400, "Invalid geometry filename")
+        p = plans_dir / name
+        if p.is_symlink() or not p.is_file():
+            raise HTTPException(404, "Room geometry not found")
+        if name.endswith(".plan.json"):
+            return name[:-len(".plan.json")], "plan", p
+        if name.endswith(".roomplan.json"):
+            return name[:-len(".roomplan.json")], "roomplan", p
+        raise HTTPException(400, "Unsupported geometry extension")
+
+    def _annotations_file(stem: str) -> Path:
+        return plans_dir / f"{stem}.annotations.json"
+
+    def _load_annotations(stem: str) -> list[dict]:
+        ap = _annotations_file(stem)
+        if ap.is_symlink() or not ap.is_file():
+            return []
+        try:
+            data = json.loads(ap.read_text("utf-8"))
+            items = data.get("items") if isinstance(data, dict) else []
+            return items if isinstance(items, list) else []
+        except (ValueError, OSError):
+            return []
+
+    @app.get("/v1/room-geometries", dependencies=[Depends(auth)])
+    def list_room_geometries():
+        if not plans_dir.is_dir() or plans_dir.is_symlink():
+            return {"geometries": []}
+        items = []
+        for pattern, kind, suffix in (("*.plan.json", "plan", ".plan.json"), ("*.roomplan.json", "roomplan", ".roomplan.json")):
+            for p in sorted(plans_dir.glob(pattern)):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                stem = p.name[:-len(suffix)]
+                try:
+                    raw = json.loads(p.read_text("utf-8"))
+                    data = raw if kind == "plan" else parse_roomplan(raw)
+                    walls = data.get("walls") or []
+                    objs = data.get("objects") or []
+                except (ValueError, KeyError, TypeError, OSError):
+                    continue
+                if not walls:
+                    continue
+                items.append({
+                    "name": p.name,
+                    "stem": stem,
+                    "kind": kind,
+                    "wall_count": len(walls),
+                    "object_count": len(objs),
+                    "annotation_count": len(_load_annotations(stem)),
+                })
+        return {"geometries": items}
+
+    def _load_plan_apriltags(data: dict) -> list[dict]:
+        tags_out = []
+        seen_ids = set()
+        db_path = root / "markers.sqlite3"
+        if db_path.is_file() and not db_path.is_symlink():
+            try:
+                from .registry import Registry
+                for row in Registry(db_path).list():
+                    if row.get("x_m") is not None and row.get("y_m") is not None and row.get("z_m") is not None:
+                        tid = int(row["tag_id"])
+                        seen_ids.add(tid)
+                        tags_out.append({
+                            "tag_id": tid,
+                            "center_m": [float(row["x_m"]), float(row["y_m"]), float(row["z_m"])],
+                            "measured_size_m": float(row["measured_size_m"]),
+                        })
+            except (ValueError, OSError):
+                pass
+        meta = data.get("metadata") or {}
+        cap_name = meta.get("capture")
+        cache_dir = root / "results" / ".extract-cache"
+        if isinstance(cap_name, str) and cap_name and cache_dir.is_dir():
+            import numpy as np
+            T_raw = meta.get("T_scene_reference")
+            T = np.asarray(T_raw, dtype=float) if isinstance(T_raw, list) and len(T_raw) == 4 else np.eye(4)
+            for cf in sorted(cache_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                try:
+                    cached = json.loads(cf.read_text("utf-8"))
+                except (ValueError, OSError):
+                    continue
+                if cached.get("capture") != cap_name:
+                    continue
+                for tid_str, corners in (cached.get("corners") or {}).items():
+                    try:
+                        tid = int(tid_str)
+                        if tid in seen_ids or len(corners) != 4:
+                            continue
+                        c = np.mean(np.asarray(corners, dtype=float), axis=0)
+                        c_plan = (T[:3, :3] @ c + T[:3, 3]).tolist()
+                        seen_ids.add(tid)
+                        tags_out.append({"tag_id": tid, "center_m": [float(v) for v in c_plan], "measured_size_m": None})
+                    except (ValueError, TypeError):
+                        continue
+                break
+        return sorted(tags_out, key=lambda x: x["tag_id"])
+
+    @app.get("/v1/room-geometry/{name}", dependencies=[Depends(auth)])
+    def get_room_geometry(name: str):
+        stem, kind, p = _resolve_geometry(name)
+        try:
+            raw = json.loads(p.read_text("utf-8"))
+            data = raw if kind == "plan" else parse_roomplan(raw)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(422, f"Unreadable room geometry: {exc}")
+        return {
+            **data,
+            "name": p.name,
+            "stem": stem,
+            "kind": kind,
+            "units": "m",
+            "coordinate_status": COORDINATE_STATUS,
+            "apriltags": _load_plan_apriltags(data),
+            "annotations": _load_annotations(stem),
+        }
+
+    @app.post("/v1/room-geometry/{name}/annotations", dependencies=[Depends(auth)])
+    def add_room_annotation(name: str, body: RoomAnnotationInput):
+        stem, _, _ = _resolve_geometry(name)
+        if not all(isinstance(v, (int, float)) and abs(v) <= 10000 and v == v for v in body.position_m):
+            raise HTTPException(422, "Annotation position must contain finite meter coordinates")
+        sess = canonical_id(body.session_id) if body.session_id else None
+        record = {
+            "id": uuid4().hex[:12],
+            "position_m": [float(v) for v in body.position_m],
+            "target_kind": body.target_kind,
+            "target_id": body.target_id,
+            "note": body.note.strip(),
+            "session_id": sess,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with lock:
+            if plans_dir.is_symlink():
+                raise HTTPException(409, "Invalid plans directory")
+            plans_dir.mkdir(parents=True, exist_ok=True)
+            ap = _annotations_file(stem)
+            if ap.is_symlink():
+                raise HTTPException(409, "Invalid annotations path")
+            items = _load_annotations(stem)
+            items.append(record)
+            payload = {"schema_version": 1, "plan": name, "units": "m", "items": items}
+            tmp = plans_dir / f".ann-{uuid4().hex}.tmp"
+            try:
+                tmp.write_text(json.dumps(payload, indent=2), "utf-8")
+                os.replace(tmp, ap)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return {"saved": True, "annotation": record, "count": len(items)}
+
     return app
+
+def default_state_dir():
+    return Path.home() / ".scanmerge3d"
+
+def local_network_endpoints():
+    hostname = None
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["scutil", "--get", "LocalHostName"],
+            capture_output=True, text=True, check=False
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            hostname = f"{res.stdout.strip()}.local"
+    if not hostname:
+        raw = socket.gethostname()
+        hostname = raw if raw.endswith(".local") else f"{raw}.local"
+    ips = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        res = subprocess.run(["ifconfig"], capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            for match in re.finditer(r"^\s*inet\s+(\d+\.\d+\.\d+\.\d+)\s", res.stdout, re.M):
+                ip = match.group(1)
+                if not ip.startswith("127.") and not ip.startswith("169.254."):
+                    ips.add(ip)
+    return hostname, sorted(ips)
+
+def load_or_create_token(state_dir: Path):
+    env_token = os.environ.get("SCANMERGE_TRANSFER_TOKEN")
+    if env_token and len(env_token) >= 32:
+        return env_token, False
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    token_path = state_dir / "transfer.token"
+    if token_path.is_file():
+        existing = token_path.read_text().strip()
+        if len(existing) >= 32:
+            os.chmod(token_path, 0o600)
+            return existing, False
+    token = secrets.token_urlsafe(32)
+    token_path.write_text(token + "\n")
+    os.chmod(token_path, 0o600)
+    return token, True
+
+def _cert_covers(cert_path: Path, dns_names: list[str], ip_addrs: list[str]) -> bool:
+    if not cert_path.is_file():
+        return False
+    res = subprocess.run(
+        ["openssl", "x509", "-in", str(cert_path), "-noout", "-text"],
+        capture_output=True, text=True, check=False
+    )
+    if res.returncode != 0:
+        return False
+    text = res.stdout
+    for d in dns_names:
+        if f"DNS:{d}" not in text:
+            return False
+    for ip in ip_addrs:
+        if f"IP Address:{ip}" not in text:
+            return False
+    return True
+
+def ensure_auto_tls(state_dir: Path, dns_names: list[str], ip_addrs: list[str]):
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("openssl is required for --auto-tls")
+    tls_dir = state_dir / "tls"
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    os.chmod(tls_dir, 0o700)
+    ca_key = tls_dir / "ca-key.pem"
+    ca_cert = tls_dir / "ca-cert.pem"
+    ca_cer = state_dir / "ScanMerge3D-Local-CA.cer"
+    if not (ca_key.is_file() and ca_cert.is_file()):
+        subprocess.run(
+            [openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(ca_key)],
+            check=True, capture_output=True
+        )
+        os.chmod(ca_key, 0o600)
+        ca_cnf = tls_dir / "ca.cnf"
+        ca_cnf.write_text(
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "x509_extensions = v3_ca\n"
+            "prompt = no\n"
+            "[dn]\n"
+            f"CN = ScanMerge3D Local CA ({dns_names[0]})\n"
+            "O = ScanMerge3D Local\n"
+            "[v3_ca]\n"
+            "basicConstraints = critical, CA:TRUE, pathlen:0\n"
+            "keyUsage = critical, keyCertSign, cRLSign\n"
+            "subjectKeyIdentifier = hash\n"
+        )
+        subprocess.run(
+            [openssl, "req", "-x509", "-new", "-key", str(ca_key), "-sha256", "-days", "825",
+             "-config", str(ca_cnf), "-out", str(ca_cert)],
+            check=True, capture_output=True
+        )
+    if not ca_cer.is_file():
+        subprocess.run(
+            [openssl, "x509", "-in", str(ca_cert), "-outform", "DER", "-out", str(ca_cer)],
+            check=True, capture_output=True
+        )
+    srv_key = tls_dir / "server-key.pem"
+    srv_cert = tls_dir / "server-cert.pem"
+    if not (srv_key.is_file() and _cert_covers(srv_cert, dns_names, ip_addrs)):
+        if not srv_key.is_file():
+            subprocess.run(
+                [openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(srv_key)],
+                check=True, capture_output=True
+            )
+            os.chmod(srv_key, 0o600)
+        srv_cnf = tls_dir / "server.cnf"
+        san_lines = [f"DNS.{i+1} = {name}" for i, name in enumerate(dns_names)]
+        san_lines.extend(f"IP.{i+1} = {ip}" for i, ip in enumerate(ip_addrs))
+        srv_cnf.write_text(
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "req_extensions = v3_req\n"
+            "prompt = no\n"
+            "[dn]\n"
+            f"CN = {dns_names[0]}\n"
+            "[v3_req]\n"
+            "basicConstraints = CA:FALSE\n"
+            "keyUsage = critical, digitalSignature\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = @alt_names\n"
+            "[alt_names]\n"
+            + "\n".join(san_lines) + "\n"
+        )
+        srv_csr = tls_dir / "server.csr"
+        subprocess.run(
+            [openssl, "req", "-new", "-key", str(srv_key), "-config", str(srv_cnf), "-out", str(srv_csr)],
+            check=True, capture_output=True
+        )
+        subprocess.run(
+            [openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(srv_cert), "-days", "365", "-sha256",
+             "-extfile", str(srv_cnf), "-extensions", "v3_req"],
+            check=True, capture_output=True
+        )
+        srv_csr.unlink(missing_ok=True)
+    return srv_cert, srv_key, ca_cer
+
+def start_bonjour_advertisement(service_name: str, port: int, hostname: str, ips: list[str]):
+    if sys.platform != "darwin":
+        return None
+    dns_sd = shutil.which("dns-sd") or ("/usr/bin/dns-sd" if Path("/usr/bin/dns-sd").is_file() else None)
+    if not dns_sd:
+        return None
+    cmd = [
+        dns_sd, "-R", service_name, "_scanmerge._tcp", "local", str(port),
+        f"host={hostname}", f"port={port}", "path=/"
+    ]
+    if ips:
+        cmd.append(f"ip={ips[0]}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def _cleanup():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    atexit.register(_cleanup)
+    return proc
 
 def main():
     import uvicorn
@@ -193,15 +597,54 @@ def main():
     parser.add_argument("workspace",type=Path)
     parser.add_argument("--host",default="0.0.0.0")
     parser.add_argument("--port",type=int,default=8766)
-    parser.add_argument("--cert",type=Path,required=True)
-    parser.add_argument("--key",type=Path,required=True)
+    parser.add_argument("--cert",type=Path)
+    parser.add_argument("--key",type=Path)
+    parser.add_argument("--auto-tls",action="store_true",
+                        help="Generate/reuse local CA & SAN cert in --state-dir")
+    parser.add_argument("--state-dir",type=Path,default=default_state_dir())
+    parser.add_argument("--no-bonjour",action="store_true",
+                        help="Disable mDNS/Bonjour _scanmerge._tcp advertisement")
     args=parser.parse_args()
-    token=os.environ.get("SCANMERGE_TRANSFER_TOKEN")
-    if not token:
-        token=secrets.token_urlsafe(32)
-        print("Pairing token (valid until receiver restarts): "+token,flush=True)
+
+    if bool(args.cert) != bool(args.key):
+        parser.error("Provide both --cert and --key, or use --auto-tls")
+    use_auto_tls = args.auto_tls or (args.cert is None and args.key is None)
+
+    hostname, ips = local_network_endpoints()
+    state_dir = args.state_dir.expanduser().resolve()
+    ca_cer = None
+    if use_auto_tls:
+        dns_names = list(dict.fromkeys([hostname, hostname.lower(), "localhost"]))
+        ip_addrs = list(dict.fromkeys([*ips, "127.0.0.1"]))
+        cert_path, key_path, ca_cer = ensure_auto_tls(state_dir, dns_names, ip_addrs)
+    else:
+        cert_path, key_path = args.cert, args.key
+
+    token, created = load_or_create_token(state_dir)
+    if created:
+        print("Generated pairing token in " + str(state_dir / "transfer.token"), flush=True)
+
+    meta = {
+        "pid": os.getpid(),
+        "port": args.port,
+        "hostname": hostname,
+        "ips": ips,
+        "endpoint": f"https://{hostname}:{args.port}",
+        "fallback_endpoint": f"https://{ips[0]}:{args.port}" if ips else None,
+        "ca_cer": str(ca_cer) if ca_cer else None,
+        "cert": str(cert_path),
+    }
+    state_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = state_dir / "transfer.json"
+    meta_path.write_text(json.dumps(meta, indent=2))
+
+    if not args.no_bonjour:
+        start_bonjour_advertisement(hostname.removesuffix(".local"), args.port, hostname, ips)
+
+    print(f"ScanMerge3D LAN receiver ready at {meta['endpoint']}" +
+          (f" (or {meta['fallback_endpoint']})" if meta["fallback_endpoint"] else ""), flush=True)
     uvicorn.run(create_app(args.workspace,token),host=args.host,port=args.port,
-                ssl_certfile=str(args.cert),ssl_keyfile=str(args.key),access_log=False)
+                ssl_certfile=str(cert_path),ssl_keyfile=str(key_path),access_log=False)
 
 if __name__=="__main__":
     main()

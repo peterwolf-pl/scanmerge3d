@@ -31,9 +31,10 @@ def mount_scenes(app,root):
             if not NAME.fullmatch(p.name) or not p.is_dir() or p.is_symlink(): continue
             try:
                 _,m=load(p.name)
+                extendable = bool((p / "studio-tiles.json").is_file() or m.get("source_tileset_sha256"))
                 out.append({"name":p.name,"scene":m.get("scene",{}),"tiles":len(m["tiles"]),
                             "objects":len(m.get("objects",[])),"composed_from":m.get("composed_from"),
-                            "reference":m.get("reference")})
+                            "reference":m.get("reference"),"extendable":extendable})
             except (HTTPException,KeyError,TypeError):
                 continue
         return out

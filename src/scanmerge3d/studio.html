@@ -40,7 +40,10 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 <section>
   <h2>Capture sessions</h2>
   <p>Copy complete <code>.scanmerge</code> folders into the workspace captures directory, or transfer via iPhone. Click <strong>Preview 3D</strong> to view any LiDAR scan immediately.</p>
-  <div class="row"><button id="refresh">Refresh sessions</button></div>
+  <div class="row">
+    <button id="refresh">Refresh sessions</button>
+    <small id="lanTransferBadge">LAN auto-transfer: checking…</small>
+  </div>
   <table>
     <thead><tr><th>Session</th><th>Frames</th><th>Native tags</th><th>State</th><th>Actions</th></tr></thead>
     <tbody id="rows"></tbody>
@@ -107,6 +110,10 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <small>Align two sessions into one combined coordinate frame. Uses ≥3 shared tags by default, or optional 1–2 tag + ICP fallback when overlap exists.</small>
   <label>Reference session <select id="target"></select></label>
   <label>Moving session <select id="source"></select></label>
+  <label>Mode <select id="pairMode">
+    <option value="apriltag" selected>AprilTag (metric)</option>
+    <option value="geometry">Geometry-only (no tags)</option>
+  </select></label>
   <label class="inline"><input type="checkbox" id="pairAssisted" checked> Allow 1–2 shared tags + ICP fallback</label>
   <label class="inline"><input type="checkbox" id="pairIcp"> Refine ≥3 tags with ICP</label>
   <div class="row"><button id="run">Register &amp; show combined view</button></div>
@@ -188,6 +195,44 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 </section>
 
 <section>
+  <h2>Auto Floor Plan &amp; 3D Wall Model (Extract, Straighten &amp; Door Stitch)</h2>
+  <p>Extract walls from a raw LiDAR capture or synced RoomPlan scan, optionally straighten them, keep both 2D plans (DXF/SVG/PDF/OpenPlan3D) and 3D wall models (GLB/PLY/OBJ + streaming scene for final composition).</p>
+  <div class="row">
+    <select id="fpSourceKind">
+      <option value="capture">LiDAR Capture (.scanmerge)</option>
+      <option value="roomplan">RoomPlan JSON (.roomplan.json)</option>
+    </select>
+    <select id="fpSourceName"></select>
+    <input id="fpOutName" placeholder="Output stem (optional)">
+    <label class="inline"><input id="fpStraighten" type="checkbox" checked> Straighten 2D/3D walls</label>
+    <label class="inline">Ortho snap (deg) <input id="fpOrthoDeg" type="number" step="1" min="0" max="25" value="8" style="width:70px"></label>
+    <label class="inline"><input id="fpSaveScene" type="checkbox" checked> Save 3D walls scene</label>
+    <label class="inline"><input id="fpTexturePhotos" type="checkbox"> Texture walls &amp; furniture from photos</label>
+    <select id="fpRefScan"><option value="">Ref scan (auto / optional)</option></select>
+    <button id="fpGenerate">Generate 2D + 3D walls</button>
+    <button id="fpRefresh">Refresh</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label class="inline"><input id="fpDetectObj" type="checkbox" checked> Detect furniture</label>
+    <label class="inline"><input id="fpStraightenObj" type="checkbox" checked> Straighten furniture</label>
+    <label class="inline">Furniture snap (deg) <input id="fpObjDeg" type="number" step="1" min="0" max="45" value="15" style="width:65px"></label>
+    <label class="inline">Wall flush (m) <input id="fpObjWallSnap" type="number" step="0.02" min="0" max="0.35" value="0.10" style="width:65px"></label>
+    <label class="inline"><input id="fpIncludeObj3d" type="checkbox" checked> 3D furniture</label>
+    <select id="fpSavedSelect"></select>
+    <button id="fpStraightenObjBtn">Straighten furniture on saved plan</button>
+    <button id="fpTextureSavedBtn">Texture 3D walls &amp; furniture from photos</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <select id="fpTargetPlan"></select>
+    <select id="fpMovingPlan"></select>
+    <input id="fpStitchName" placeholder="Stitched name (optional)">
+    <button id="fpStitch">Stitch 2 rooms by door</button>
+  </div>
+  <p id="fpInfo"><small>No generated floor plans yet.</small></p>
+  <div id="fpDownloads" class="row"></div>
+</section>
+
+<section>
   <h2>CAD floor plan</h2>
   <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID.</p>
   <div class="row">
@@ -265,16 +310,23 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 <script>
 const el=id=>document.getElementById(id);
 let detectedTagIDs=[], savedResults=[];
-async function request(path,opts){const r=await fetch(path,opts);const data=await r.json();if(!r.ok)throw Error(data.detail||r.status);return data}
+async function request(path,opts){
+  const r=await fetch(path,opts);
+  const raw=await r.text();
+  let data=null;
+  if(raw){try{data=JSON.parse(raw)}catch(_){data=null}}
+  if(!r.ok)throw Error((data&&data.detail)||raw||('HTTP '+r.status));
+  return data??{};
+}
 
 async function refreshResults(){
   try{
     savedResults=await request('/api/results');
     const rs=el('resultSelect');
     rs.replaceChildren(new Option(savedResults.length?'Select saved job result...':'No saved job results yet',''));
-    const rn=el('recNetworkJob');
+    const rn=el('recNetworkJob'), curRn=rn.value;
     rn.replaceChildren(new Option('Auto-detect / align from markers',''));
-    const nb=el('netBaseJob');
+    const nb=el('netBaseJob'), curNb=nb.value;
     nb.replaceChildren(new Option('From scratch (recompute all selected)',''));
     for(const item of savedResults){
       if(item.clouds.length)rs.append(new Option(item.kind+' / '+item.id.slice(0,8)+' ('+item.clouds.length+' clouds)',item.id));
@@ -284,7 +336,8 @@ async function refreshResults(){
         nb.append(new Option(lbl,item.id));
       }
     }
-    if(rn.options.length>1&&!rn.value)rn.selectedIndex=1;
+    if(curRn&&rn.querySelector(`option[value="${curRn}"]`))rn.value=curRn;
+    if(curNb&&nb.querySelector(`option[value="${curNb}"]`))nb.value=curNb;
     const oj=el('pubJob');
     if(oj){
       const curO=oj.value;
@@ -297,7 +350,7 @@ async function refreshResults(){
     rbs.replaceChildren(new Option('New scene from scratch',''));
     if(cbs)cbs.replaceChildren();
     for(const sc of scenes){
-      rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+      if(sc.extendable)rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
       if(cbs)cbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
     }
   }catch(e){el('status').textContent=e.message}
@@ -308,11 +361,22 @@ el('resultLoad').onclick=()=>{
   if(item&&item.clouds.length)window.setCloudJob?.(item.id,item.clouds);
 };
 
-async function refresh(){
+let lastScansSig='', lastScanNames=new Set();
+async function refresh(auto=false){
   try{
     const scans=await request('/api/scans');
+    const sig=JSON.stringify(scans);
+    if(auto && sig===lastScansSig)return;
+    const prevSelected={};
+    for(const id of ['source','target','network','recSessions','pubRefScan']){
+      const node=el(id);if(!node)continue;
+      prevSelected[id]=Array.from(node.selectedOptions||[]).map(o=>o.value);
+    }
+    const arrived=lastScanNames.size?scans.filter(s=>!lastScanNames.has(s.name)):[];
+    lastScansSig=sig;
+    lastScanNames=new Set(scans.map(s=>s.name));
     el('rows').replaceChildren();
-    for(const id of ['source','target','network','recSessions'])el(id).replaceChildren();
+    for(const id of ['source','target','network','recSessions','pubRefScan']){if(el(id))el(id).replaceChildren();}
     const tagSet=new Set();
     let firstDepth=null;
     for(const s of scans){
@@ -341,16 +405,33 @@ async function refresh(){
       tr.append(act);
       el('rows').append(tr);
     }
+    for(const [id,vals] of Object.entries(prevSelected)){
+      const node=el(id);if(!node||!vals.length)continue;
+      const set=new Set(vals);
+      for(const o of node.options){if(set.has(o.value))o.selected=true;}
+    }
     detectedTagIDs=Array.from(tagSet).sort((a,b)=>a-b);
     el('detectedTagsSummary').textContent=detectedTagIDs.length?'Detected native tags in captures: '+detectedTagIDs.join(', '):'No native AprilTags detected in captures yet.';
-    if(el('source').options.length>1)el('source').selectedIndex=1;
+    if((!prevSelected.source||!prevSelected.source.length)&&el('source').options.length>1)el('source').selectedIndex=1;
     el('run').disabled=el('source').options.length<2;
     if(firstDepth&&el('cloudInfo').textContent.startsWith('No preview loaded')){
       window.previewScan?.(firstDepth);
     }
+    if(auto && arrived.length){
+      el('status').textContent='New scan received via LAN: '+arrived.map(s=>s.label||s.name).join(', ');
+    }
   }catch(e){el('status').textContent=e.message}
 }
-el('refresh').onclick=refresh;
+async function refreshTransferStatus(){
+  try{
+    const t=await request('/api/transfer/status');
+    const b=el('lanTransferBadge');if(!b)return;
+    b.textContent=t.running
+      ? 'LAN auto-transfer: Active ('+(t.endpoint||('port '+t.port))+(t.fallback_endpoint?' / '+t.fallback_endpoint:'')+')'
+      : 'LAN auto-transfer: Offline (start ScanMerge3D Mac Studio or scanmerge3d.transfer)';
+  }catch(_){}
+}
+el('refresh').onclick=()=>{refresh(false);refreshTransferStatus();};
 
 let currentFrameScan=null, currentFrames=[];
 async function openFrames(name){
@@ -406,15 +487,22 @@ async function pollJob(id,onComplete,onTick){
   }
 }
 
+const syncPairMode=()=>{
+  const geom=el('pairMode').value==='geometry';
+  el('pairAssisted').disabled=geom;
+  el('pairIcp').disabled=geom;
+};
+el('pairMode').onchange=syncPairMode;
+syncPairMode();
 el('run').onclick=async()=>{
   el('run').disabled=true;el('refresh').disabled=true;el('files').replaceChildren();
-  const src=el('source').value, tgt=el('target').value;
+  const src=el('source').value, tgt=el('target').value, mode=el('pairMode').value;
   try{
-    const j=await request('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:src,target:tgt,allow_assisted:el('pairAssisted').checked,use_icp:el('pairIcp').checked})});
-    await pollJob(j.id,async()=>{
+    const j=await request('/api/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:src,target:tgt,mode,allow_assisted:el('pairAssisted').checked,use_icp:el('pairIcp').checked})});
+    await pollJob(j.id,async s=>{
       window.setCloudJob?.(j.id,['target.ply','source-aligned.ply']);
       for(const o of Array.from(el('recSessions').options))o.selected=(o.value===src||o.value===tgt);
-      for(const name of ['target.ply','source-aligned.ply','alignment.json','source.json','target.json']){
+      for(const name of s.files||['target.ply','source-aligned.ply','alignment.json','source.json','target.json']){
         const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a);
       }
       el('cloudBox').scrollIntoView({behavior:'smooth',block:'nearest'});
@@ -452,6 +540,7 @@ el('runNetwork').onclick=async()=>{
   finally{el('runNetwork').disabled=false;el('run').disabled=false}
 };
 
+el('recSessions').onchange=()=>{if(el('recNetworkJob'))el('recNetworkJob').value='';};
 el('recRun').onclick=async()=>{
   el('recRun').disabled=true;
   const sessions=Array.from(el('recSessions').selectedOptions,o=>o.value);
@@ -515,6 +604,206 @@ if(el('compRun'))el('compRun').onclick=async()=>{
 };
 el('qualityRun').onclick=async()=>{try{const n=el('target').value;if(!n)throw Error('Select a reference session first');el('qualityResult').textContent=JSON.stringify(await request('/api/scans/'+encodeURIComponent(n)+'/quality'),null,2)}catch(e){el('qualityResult').textContent=e.message}};
 
+let cachedScansForFp=[];
+async function fpRefresh(){
+  try{
+    const [scans, fp]=await Promise.all([request('/api/scans'), request('/api/floorplans')]);
+    cachedScansForFp=scans.filter(s=>!s.error);
+    const kind=el('fpSourceKind').value;
+    const srcSel=el('fpSourceName');
+    const prev=srcSel.value;
+    if(kind==='capture'){
+      srcSel.replaceChildren(...cachedScansForFp.filter(s=>s.has_depth).map(s=>new Option((s.label||s.name)+' ('+s.frames+'f)', s.name)));
+    }else{
+      srcSel.replaceChildren(...(fp.roomplans||[]).map(n=>new Option(n, n)));
+    }
+    if(prev)srcSel.value=prev;
+    const stitchOpts=[
+      ...(fp.roomplans||[]).map(n=>new Option('RoomPlan: '+n, n)),
+      ...(fp.generated||[]).map(g=>new Option('Plan: '+g.stem+'.plan.json', g.stem+'.plan.json')),
+    ];
+    const refSel=el('fpRefScan'), curRef=refSel.value;
+    refSel.replaceChildren(
+      new Option('Ref scan (auto / optional)', ''),
+      ...cachedScansForFp.map(s=>new Option((s.label||s.name)+' ('+s.frames+'f)', s.name))
+    );
+    if(curRef)refSel.value=curRef;
+    for(const id of ['fpTargetPlan','fpMovingPlan']){
+      const sel=el(id), cur=sel.value;
+      sel.replaceChildren(...stitchOpts.map(o=>new Option(o.text,o.value)));
+      if(cur)sel.value=cur;
+    }
+    const savedSel=el('fpSavedSelect'), curSaved=savedSel.value;
+    savedSel.replaceChildren(...(fp.generated||[]).map(g=>new Option(g.stem+' ('+(g.metrics?.object_count??0)+' obj'+(g.annotation_count?', '+g.annotation_count+' flagged':'')+')', g.stem)));
+    if(curSaved)savedSel.value=curSaved;
+    if(fp.generated&&fp.generated.length){
+      const active=fp.generated.find(g=>g.stem===savedSel.value)||fp.generated[fp.generated.length-1];
+      renderFpDownloads(active.stem, active.metrics, active.scene_name, active.annotation_count||0);
+    }
+  }catch(e){el('fpInfo').textContent=e.message;}
+}
+async function renderFpDownloads(stem, metrics, sceneName, annotationCount){
+  const m=metrics||{};
+  el('fpInfo').textContent='Plan: '+stem+' | Walls: '+(m.wall_count??0)+' ('+(m.total_wall_length_m??0)+' m) | Objects: '+(m.object_count??0)+' | Area: '+(m.floor_area_m2??0)+' m² | Angle: '+(m.dominant_angle_deg??0)+'°'+(sceneName?' | 3D Scene: '+sceneName:'')+(annotationCount?' | Flagged issues: '+annotationCount:'');
+  const box=el('fpDownloads');
+  box.replaceChildren();
+  for(const [kind, label] of [['dxf','DXF'],['svg','SVG'],['pdf','PDF'],['glb','3D GLB'],['ply','3D PLY'],['obj','3D OBJ'],['openplan3d','OpenPlan3D JSON'],['json','Raw JSON']]){
+    const a=document.createElement('a');
+    a.href='/api/floorplans/'+encodeURIComponent(stem)+'/file/'+kind;
+    a.download='';
+    a.textContent=label;
+    a.style.cssText='margin-right:10px;color:#8bbce8';
+    box.append(a);
+  }
+  if(sceneName){
+    const btn=document.createElement('button');
+    btn.className='small';
+    btn.textContent='Open 3D Walls in Scene Viewer';
+    btn.onclick=async()=>{
+      await refreshResults();
+      if(el('compBaseScene'))el('compBaseScene').value=sceneName;
+      await window.loadSceneByName?.(sceneName);
+    };
+    box.append(btn);
+  }
+  try{
+    const full=await request('/api/floorplans/'+encodeURIComponent(stem)+'/plan');
+    const anns=full.annotations||[];
+    if(anns.length){
+      const wrap=document.createElement('div');
+      wrap.style.cssText='width:100%;margin-top:8px;padding:8px;border:1px solid #8a5620;border-radius:6px;background:#261a10';
+      const title=document.createElement('div');
+      title.innerHTML='<strong>Flagged room geometry mismatches ('+anns.length+'):</strong>';
+      wrap.append(title);
+      for(const ann of anns){
+        const row=document.createElement('div');
+        row.style.cssText='display:flex;gap:8px;align-items:center;margin-top:4px;font-size:12px';
+        const pos=(ann.position_m||[]).map(v=>Number(v).toFixed(2)).join(', ');
+        const txt=document.createElement('span');
+        txt.textContent=`[${ann.target_kind}] (${pos} m) — ${ann.note||'Needs correction'}`;
+        const del=document.createElement('button');
+        del.className='small';del.textContent='Resolve';
+        del.onclick=async()=>{await request('/api/floorplans/'+encodeURIComponent(stem)+'/annotations/'+encodeURIComponent(ann.id),{method:'DELETE'});await fpRefresh();};
+        row.append(txt,del);wrap.append(row);
+      }
+      box.append(wrap);
+    }
+  }catch(_){}
+}
+el('fpSourceKind').onchange=fpRefresh;
+el('fpRefresh').onclick=fpRefresh;
+el('fpGenerate').onclick=async()=>{
+  try{
+    const kind=el('fpSourceKind').value, name=el('fpSourceName').value;
+    if(!name)throw Error('Select a source capture or RoomPlan first');
+    el('fpInfo').textContent='Extracting and straightening 2D/3D walls...';
+    const r=await request('/api/floorplans/generate',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        source_kind:kind,
+        source_name:name,
+        output_name:el('fpOutName').value.trim(),
+        straighten:el('fpStraighten').checked,
+        ortho_snap_deg:Number(el('fpOrthoDeg').value||8),
+        detect_objects:el('fpDetectObj').checked,
+        straighten_objects:el('fpStraightenObj').checked,
+        object_snap_deg:Number(el('fpObjDeg').value||15),
+        object_wall_snap_m:Number(el('fpObjWallSnap').value||0.10),
+        include_objects_3d:el('fpIncludeObj3d').checked,
+        save_scene:el('fpSaveScene').checked,
+        texture_photos:el('fpTexturePhotos').checked,
+        atlas_size:Number(el('recAtlasSize')?.value||1024),
+        network_job:el('fpRefScan').value?null:(el('recNetworkJob')?.value||null),
+        reference_session:el('fpRefScan').value,
+      }),
+    });
+    renderFpDownloads(r.stem, r.plan.metrics, r.scene_name);
+    await fpRefresh();
+    if(el('fpSavedSelect'))el('fpSavedSelect').value=r.stem;
+    await refreshResults();
+    if(r.scene_name){
+      if(el('compBaseScene'))el('compBaseScene').value=r.scene_name;
+      if(r.texture_stats)await window.loadSceneByName?.(r.scene_name);
+    }
+    el('planRefresh')?.click();
+  }catch(e){el('fpInfo').textContent=e.message;}
+};
+el('fpTextureSavedBtn').onclick=async()=>{
+  try{
+    const stem=el('fpSavedSelect').value;
+    if(!stem)throw Error('Generate or pick a saved floor plan first');
+    el('fpInfo').textContent='Projecting RGB photos onto 3D walls & furniture ('+stem+')...';
+    const r=await request('/api/floorplans/'+encodeURIComponent(stem)+'/texture',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        reference_session:el('fpRefScan').value,
+        network_job:el('fpRefScan').value?null:(el('recNetworkJob')?.value||null),
+        atlas_size:Number(el('recAtlasSize')?.value||1024),
+        include_objects_3d:el('fpIncludeObj3d').checked,
+      }),
+    });
+    await fpRefresh();
+    await refreshResults();
+    el('fpInfo').textContent=`Textured ${r.scene_name}: ${r.stats.observed_texels.toLocaleString()} observed texels across ${r.stats.harmonized_frames} frame(s) [${r.alignment.mode}].`;
+    if(r.scene_name&&el('compBaseScene'))el('compBaseScene').value=r.scene_name;
+    await window.loadSceneByName?.(r.scene_name);
+  }catch(e){el('fpInfo').textContent=e.message;}
+};
+el('fpStraightenObjBtn').onclick=async()=>{
+  try{
+    const stem=el('fpSavedSelect').value;
+    if(!stem)throw Error('Generate or pick a saved floor plan first');
+    el('fpInfo').textContent='Straightening detected furniture on '+stem+'...';
+    const r=await request('/api/floorplans/'+encodeURIComponent(stem)+'/straighten-objects',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        object_snap_deg:Number(el('fpObjDeg').value||15),
+        object_wall_snap_m:Number(el('fpObjWallSnap').value||0.10),
+        include_objects_3d:el('fpIncludeObj3d').checked,
+        save_scene:el('fpSaveScene').checked,
+        reference_session:el('fpRefScan').value,
+      }),
+    });
+    renderFpDownloads(r.stem, r.plan.metrics, r.scene_name);
+    await fpRefresh();
+    await refreshResults();
+    if(r.scene_name&&el('compBaseScene'))el('compBaseScene').value=r.scene_name;
+    el('planRefresh')?.click();
+  }catch(e){el('fpInfo').textContent=e.message;}
+};
+el('fpStitch').onclick=async()=>{
+  try{
+    const t=el('fpTargetPlan').value, m=el('fpMovingPlan').value;
+    if(!t||!m||t===m)throw Error('Select two different plans to stitch by door');
+    el('fpInfo').textContent='Aligning rooms by matching door...';
+    const r=await request('/api/floorplans/stitch',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        target_plan:t,
+        moving_plan:m,
+        output_name:el('fpStitchName').value.trim(),
+        straighten:el('fpStraighten').checked,
+        ortho_snap_deg:Number(el('fpOrthoDeg').value||8),
+        straighten_objects:el('fpStraightenObj').checked,
+        object_snap_deg:Number(el('fpObjDeg').value||15),
+        object_wall_snap_m:Number(el('fpObjWallSnap').value||0.10),
+        include_objects_3d:el('fpIncludeObj3d').checked,
+        save_scene:el('fpSaveScene').checked,
+        reference_session:el('fpRefScan').value,
+      }),
+    });
+    renderFpDownloads(r.stem, r.plan.metrics, r.scene_name);
+    await fpRefresh();
+    await refreshResults();
+    if(r.scene_name&&el('compBaseScene'))el('compBaseScene').value=r.scene_name;
+    el('planRefresh')?.click();
+  }catch(e){el('fpInfo').textContent=e.message;}
+};
+
 function updateFsButtons(){
   for(const btn of document.querySelectorAll('.fs-btn')){
     const box=el(btn.dataset.fs);
@@ -547,5 +836,6 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();refreshTransferStatus();
+setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();}},4000);
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

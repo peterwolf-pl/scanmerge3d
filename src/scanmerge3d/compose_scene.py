@@ -88,7 +88,28 @@ def compose_streaming_scene(
         seen_ids.add(record["object_id"])
         loaded_objects.append((asset_path, record))
 
-    masks = [(rec["object_id"], rec["mask"]) for _, rec in loaded_objects if rec.get("mask") is not None]
+    t_scene_ref = scene_data.get("T_scene_reference")
+    if t_scene_ref is not None:
+        m_scene = np.asarray(t_scene_ref, dtype=float)
+        if m_scene.shape != (4, 4) or not np.isfinite(m_scene).all():
+            raise ValueError("Invalid T_scene_reference transform in base scene")
+        r_scene = m_scene[:3, :3]
+        if not np.allclose(r_scene.T @ r_scene, np.eye(3), atol=1e-6) or not np.isclose(np.linalg.det(r_scene), 1.0, atol=1e-6):
+            raise ValueError("T_scene_reference must be a proper rigid SE(3) transform")
+    else:
+        m_scene = np.eye(4, dtype=float)
+
+    def _xform_mask(mask: dict | None) -> dict | None:
+        if mask is None or t_scene_ref is None:
+            return mask
+        c, h, R = box_parameters(mask)
+        return {
+            "center_m": (m_scene[:3, :3] @ c + m_scene[:3, 3]).tolist(),
+            "half_extents_m": h.tolist(),
+            "rotation": (m_scene[:3, :3] @ R).tolist(),
+        }
+
+    masks = [(rec["object_id"], _xform_mask(rec["mask"])) for _, rec in loaded_objects if rec.get("mask") is not None]
     removed_totals = {key: 0 for key, _ in masks}
 
     output_scene.parent.mkdir(parents=True, exist_ok=True)
@@ -103,7 +124,8 @@ def compose_streaming_scene(
                 shutil.copyfile(asset_path, dest_glb)
             else:
                 usdz_to_glb(asset_path, dest_glb)
-            bounds_m = glb_world_bounds(dest_glb, rec["T_reference_model"])
+            t_placed = (m_scene @ np.asarray(rec["T_reference_model"], dtype=float)).tolist()
+            bounds_m = glb_world_bounds(dest_glb, t_placed)
             out_objects.append({
                 "object_id": rec["object_id"],
                 "version": rec["version"],
@@ -111,11 +133,11 @@ def compose_streaming_scene(
                 "bytes": dest_glb.stat().st_size,
                 "sha256": sha(dest_glb),
                 "source_asset_sha256": rec["asset_sha256"],
-                "T_reference_model": rec["T_reference_model"],
+                "T_reference_model": t_placed,
                 "bounds_m": bounds_m,
                 "checkpoint_rmse_m": rec["checkpoint_rmse_m"],
                 "asset_review": rec["asset_review"],
-                "mask": rec.get("mask"),
+                "mask": _xform_mask(rec.get("mask")),
                 "mask_review": rec.get("mask_review"),
             })
 

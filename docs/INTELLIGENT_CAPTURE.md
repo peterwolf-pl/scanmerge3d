@@ -2,9 +2,19 @@
 
 Adaptive mode gates keyframes using measured ARKit motion: minimum interval 0.25 s; 40 mm or 5 degrees of displacement from last committed pose; stationary refresh after 1.5 s; maximum camera speed 0.65 m/s and angular speed 60 deg/s. Velocity is estimated over at least 0.1 s. The actual cadence may be lower due to writer throughput and tracking. A sparse luminance Laplacian variance score rejects low-detail images below 12. This is not a calibrated blur classifier; plain walls, dark surfaces and noise can produce false results. Timed mode samples at 0.5 s and bypasses motion/low-detail gates, while preserving quality measurements. Select mode before capture. Tracking and thermal guards remain.
 
-The same serial worker retains one frame, measures sharpness, then persists accepted frames. Rejected frames do not consume frame IDs. Metadata quality fields are additive in v2. Surface sample guidance projects sparse confidence-2 depth points into 25 cm metric session cells and renders their XZ projection. Memory is bounded at 50,000 unique cells; display is not a surface completeness percentage or reconstruction. RGB-only devices have no LiDAR coverage preview. Tag counts are committed observation counts, not guaranteed cross-session overlap, triangulation or pose quality. Native detector and camera calibration still require hardware testing.
+The same serial worker retains one frame, measures sharpness, then persists accepted frames. Rejected frames do not consume frame IDs. Metadata quality fields are additive in v2. Tag counts are committed observation counts, not guaranteed cross-session overlap, triangulation or pose quality.
 
-Run bash apps/ios/test-policy.sh with Swift installed. The pure Swift policy and synthetic luma fixtures passed 12 checks in Linux Swift. No ARKit/SwiftUI build or device run was performed. No graphical tag corner overlay or automatic high-resolution still API is included in this change.
+## Live 3D coverage guide
+
+The large live camera view replaces the top-down coverage tiles. Start/Finish stays visible, with capture settings and detailed diagnostics in Scan options. The controls sit beside the preview in short, wide layouts.
+
+- **Amber — try another angle.** A confidence-2 depth sample from a committed frame marks its measured location in a 10 cm ARKit session cell.
+- **Green — well observed by this guide.** A different committed frame must sample the same cell within 6 cm of the first point. The stored camera centers must be at least 12 cm apart, and their rays to the first point must differ by at least 12°. A frame contributes at most one sample per cell. Dwell, in-place turns, and head-on movement along the same ray do not qualify. These thresholds are heuristics, not calibrated acceptance criteria.
+- **No mark — unobserved by the guide.** Sparse sampling, low confidence, cell boundaries, and a reached guide limit can all cause blank areas. Blank areas do not prove a surface is missing or even that one exists. Real foreground objects do not occlude the overlay. Green does not establish surface identity, object completeness, or measurement accuracy.
+
+Only measured points are drawn; no gaps are filled. There are at most 50,000 markers in two batches, and cells already recorded can still turn green after new cells stop being admitted. The guide resets for a new tracking session, not at a storage segment boundary. RGB-only capture has no LiDAR overlay. The guide is not exported and does not change saved frames.
+
+Run `bash apps/ios/test-policy.sh` with Swift installed to check capture policy, synthetic luma fixtures, and coverage transitions. Verify alignment, readability, constrained layouts, and long-scan performance on a LiDAR-capable iPhone before field use.
 
 ## Mac preflight
 

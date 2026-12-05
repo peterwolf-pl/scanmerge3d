@@ -10,10 +10,9 @@ from .pointcloud import VERTEX, _raster, backproject
 PROPERTIES = [b"property float x", b"property float y", b"property float z",
               b"property uchar red",b"property uchar green",b"property uchar blue"]
 
-def sample_ply(path, limit=100000):
-    if not 1<=limit<=100000:
-        raise ValueError("Preview limit must be 1..100000")
-    path=Path(path)
+def ply_layout(path):
+    """Return the payload offset and vertex count of our exact binary layout."""
+    path = Path(path)
     with path.open("rb") as f:
         lines=[]
         for _ in range(32):
@@ -32,6 +31,13 @@ def sample_ply(path, limit=100000):
     count=int(elements[0].split()[-1])
     if count<0 or path.stat().st_size!=offset+count*VERTEX.itemsize:
         raise ValueError("Invalid PLY vertex count")
+    return offset, count
+
+
+def sample_ply(path, limit=100000):
+    if not 1<=limit<=100000:
+        raise ValueError("Preview limit must be 1..100000")
+    offset, count = ply_layout(path)
     if count==0: return b""
     mapped=np.memmap(path,mode="r",dtype=VERTEX,offset=offset,shape=(count,))
     try:
