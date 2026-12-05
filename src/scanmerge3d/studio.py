@@ -7,26 +7,47 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Annotated, Literal
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
+from .aggregate import aggregate_aligned_clouds, sample_aligned_clouds
+from . import object_take
 from .appearance import export as export_colored_scene
 from .assets import list_assets, publish as publish_asset
 from .calibration import load_calibration, save_calibration
 from .capture import extract
 from .compose_scene import compose_streaming_scene
 from .fusion_metal import find_objectcapture_worker, metal_capability
+from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
 from .layout import frame_directories
 from .lod import export_lod
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
 from .registry import Registry
-from .pointcloud import export_capture
+from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
+from .floorplan import (
+    align_rooms_by_door,
+    export_dxf,
+    export_glb,
+    export_obj,
+    export_openplan3d_json,
+    export_pdf,
+    export_ply,
+    export_svg,
+    export_wall_scene,
+    extract_plan_from_capture,
+    parse_roomplan,
+    straighten_furniture,
+    straighten_plan,
+    suggest_door_pair,
+    texture_wall_scene,
+)
 from .preview import estimate_bounds, sample_capture, sample_capture_vertices, sample_ply
 from .refine import check_tags, refine
 from .quality import inspect_capture
@@ -42,6 +63,31 @@ class NetworkRequest(BaseModel):
     allow_assisted: bool = False
     bundle_adjust: bool = True
     base_job: str | None = None
+
+PreviewIndex = Annotated[int, Field(strict=True, ge=0, lt=100_000)]
+
+
+class ManualPreviewSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture: str
+    preview_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+    indices: list[PreviewIndex] = Field(min_length=MIN_MANUAL_PAIRS, max_length=MAX_MANUAL_PAIRS)
+
+
+class ManualMergeStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    moving: ManualPreviewSelection
+    reference: ManualPreviewSelection
+
+
+class MergeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workspace: str
+    reference: str
+    sessions: list[str]
+    refine: bool = True
+    mode: Literal["apriltag", "geometry"] = "apriltag"
+    manual_start: ManualMergeStart | None = None
 
 class ReconstructRequest(BaseModel):
     sessions: list[str] = []
@@ -101,9 +147,13 @@ class Pair(BaseModel):
     target: str
     allow_assisted: bool = False
     use_icp: bool = False
+    mode: Literal["apriltag", "geometry"] = "apriltag"
+    manual_start: ManualMergeStart | None = None
 
 class PhotoRequest(BaseModel):
     folder: str
+    kind: Literal['legacy', 'take'] = 'legacy'
+    workspace: str | None = None
     detail: str = "full"
 
 class CalibrationInput(BaseModel):
@@ -111,6 +161,69 @@ class CalibrationInput(BaseModel):
     T_rgb_depth: list[list[float]] | None = None
     device_model: str = ""
     source: str = "manual"
+
+class FloorPlanGenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_kind: Literal["capture", "roomplan"]
+    source_name: str
+    output_name: str = ""
+    straighten: bool = True
+    align_dominant: bool = True
+    ortho_snap_deg: float = Field(default=8.0, ge=0.0, le=25.0)
+    endpoint_snap_m: float = Field(default=0.08, ge=0.0, le=0.30)
+    merge_collinear: bool = True
+    voxel_size: float = Field(default=0.025, ge=0.01, le=0.10)
+    outlier_k: int = Field(default=8, ge=0, le=24)
+    detect_objects: bool = True
+    straighten_objects: bool = True
+    object_snap_deg: float = Field(default=15.0, ge=0.0, le=45.0)
+    object_wall_snap_m: float = Field(default=0.10, ge=0.0, le=0.35)
+    include_objects_3d: bool = True
+    save_scene: bool = True
+    scene_name: str = ""
+    reference_session: str = ""
+    texture_photos: bool = False
+    atlas_size: int = Field(default=1024, ge=256, le=4096)
+    network_job: str | None = None
+
+class FloorPlanStitchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_plan: str
+    moving_plan: str
+    target_door_id: str | None = None
+    moving_door_id: str | None = None
+    output_name: str = ""
+    straighten: bool = True
+    ortho_snap_deg: float = Field(default=8.0, ge=0.0, le=25.0)
+    straighten_objects: bool = True
+    object_snap_deg: float = Field(default=15.0, ge=0.0, le=45.0)
+    object_wall_snap_m: float = Field(default=0.10, ge=0.0, le=0.35)
+    include_objects_3d: bool = True
+    save_scene: bool = True
+    scene_name: str = ""
+    reference_session: str = ""
+
+class StraightenObjectsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    object_snap_deg: float = Field(default=15.0, ge=0.0, le=45.0)
+    object_wall_snap_m: float = Field(default=0.10, ge=0.0, le=0.35)
+    include_objects_3d: bool = True
+    save_scene: bool = True
+    scene_name: str = ""
+    reference_session: str = ""
+
+
+class TextureFloorPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reference_session: str = ""
+    network_job: str | None = None
+    atlas_size: int = Field(default=1024, ge=256, le=4096)
+    depth_tolerance_mm: float = Field(default=80.0, ge=20.0, le=250.0)
+    frame_step: int = Field(default=2, ge=1, le=8)
+    include_objects_3d: bool = True
+    mask_tags: bool = True
+    harmonize: bool = True
+    scene_name: str = ""
 
 def create_app(workspace, objectcapture_worker=None):
     root = Path(workspace).resolve()
@@ -186,10 +299,28 @@ def create_app(workspace, objectcapture_worker=None):
         except (ValueError, KeyError, TypeError, OSError) as exc:
             raise HTTPException(400,str(exc))
 
+    def manual_preview(p):
+        # Do not bind point indices to the ordinary display cache. Resolve
+        # against a fresh sample and bind its exact packed ordering to the
+        # active workspace, capture and original manifest.
+        manifest = (p / "manifest.json").read_bytes()
+        if json.loads(manifest).get("state") != "complete":
+            raise ValueError("Manual start requires complete captures")
+        data = sample_capture(p)
+        digest = hashlib.sha256()
+        for part in (str(root).encode(), p.name.encode(), manifest, data):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+        return data, digest.hexdigest()
+
     @app.get("/api/scans/{name}/preview")
-    def capture_preview(name: str):
+    def capture_preview(name: str, manual: bool = False):
         try:
             p = scan(name)
+            if manual:
+                data, token = manual_preview(p)
+                return Response(data, media_type="application/octet-stream",
+                                headers={"X-ScanMerge-Preview-Token": token, "Cache-Control": "no-store"})
             m = json.loads((p / "manifest.json").read_text())
             frames = frame_directories(p, m)
             key = (p.name, m.get("state"), len(frames))
@@ -355,6 +486,396 @@ def create_app(workspace, objectcapture_worker=None):
         except Exception as exc:
             raise HTTPException(400,"DXF import failed: "+str(exc))
 
+    def _safe_plan_stem(raw_name: str, fallback: str) -> str:
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", (raw_name or fallback).strip()).strip("-.") or fallback
+        if Path(stem).name != stem or stem.startswith("."):
+            raise HTTPException(400, "Invalid floor plan name")
+        return stem[:64]
+
+    def _load_plan_source(name: str) -> dict:
+        p = plans / name
+        if Path(name).name != name or p.is_symlink() or not p.is_file():
+            raise HTTPException(404, "Unknown floor plan source")
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if name.endswith(".roomplan.json"):
+            return parse_roomplan(raw)
+        if name.endswith(".plan.json"):
+            return raw
+        raise HTTPException(400, "Unsupported plan JSON format")
+
+    def _write_plan_bundle(stem: str, plan_data: dict, *, include_objects_3d: bool = True) -> dict:
+        if plans.is_symlink():
+            raise HTTPException(409, "Invalid plans directory symlink")
+        plans.mkdir(parents=True, exist_ok=True)
+        out_files = {
+            "json": f"{stem}.plan.json",
+            "openplan3d": f"{stem}.openplan3d.json",
+            "dxf": f"{stem}.dxf",
+            "svg": f"{stem}.svg",
+            "pdf": f"{stem}.pdf",
+            "glb": f"{stem}.glb",
+            "ply": f"{stem}.ply",
+            "obj": f"{stem}.obj",
+        }
+        for fname in out_files.values():
+            target = plans / fname
+            if target.is_symlink():
+                raise HTTPException(409, "Invalid target symlink in plans directory")
+        (plans / out_files["json"]).write_text(json.dumps(plan_data, indent=2), encoding="utf-8")
+        (plans / out_files["openplan3d"]).write_text(
+            json.dumps(export_openplan3d_json(plan_data), indent=2), encoding="utf-8"
+        )
+        export_dxf(plan_data, plans / out_files["dxf"])
+        export_svg(plan_data, plans / out_files["svg"])
+        export_pdf(plan_data, plans / out_files["pdf"])
+        export_glb(plan_data, plans / out_files["glb"], include_objects=include_objects_3d)
+        export_ply(plan_data, plans / out_files["ply"], include_objects=include_objects_3d)
+        export_obj(plan_data, plans / out_files["obj"], include_objects=include_objects_3d)
+        return out_files
+
+    def _resolve_texture_sources(plan_data: dict, reference_session: str, network_job: str | None):
+        if network_job:
+            if not JOB_ID.fullmatch(network_job):
+                raise HTTPException(400, "Invalid alignment job ID")
+            net = _load_alignment_as_network(network_job)
+            caps = [scan(name) for name in net.get("T_reference_session", {})]
+            if not caps:
+                raise HTTPException(400, "Alignment job has no sessions")
+            return caps, net
+        sess_name = reference_session.strip() or str((plan_data.get("metadata") or {}).get("capture") or "").strip()
+        if not sess_name:
+            raise HTTPException(400, "Select a Ref scan (or Alignment job) with RGB+depth photos to texture 3D walls & furniture")
+        return [scan(sess_name)], None
+
+    def _run_wall_texturing(
+        stem: str,
+        plan_data: dict,
+        *,
+        scene_name: str,
+        reference_session: str,
+        network_job: str | None = None,
+        include_objects_3d: bool = True,
+        atlas_size: int = 1024,
+        depth_tolerance_mm: float = 80.0,
+        frame_step: int = 2,
+        mask_tags: bool = True,
+        harmonize: bool = True,
+    ):
+        raw_scene = (scene_name or f"{stem}-walls").strip()
+        clean_scene = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_scene).strip(".-") or f"{stem}-walls"
+        clean_scene = clean_scene[:96]
+        if not SCENE_NAME.fullmatch(clean_scene):
+            raise HTTPException(400, "Invalid 3D wall scene name")
+        captures, network = _resolve_texture_sources(plan_data, reference_session, network_job)
+        res = texture_wall_scene(
+            plan_data,
+            captures,
+            output_glb=plans / f"{stem}.glb",
+            scene_dir=root / "scenes" / clean_scene,
+            network=network,
+            include_objects=include_objects_3d,
+            atlas_size=atlas_size,
+            depth_tolerance=depth_tolerance_mm / 1000.0,
+            frame_step=frame_step,
+            mask_tags=mask_tags,
+            harmonize=harmonize,
+            room=clean_scene,
+        )
+        return clean_scene, res
+
+    def _publish_wall_scene(
+        stem: str,
+        plan_data: dict,
+        scene_name: str,
+        reference_session: str,
+        *,
+        include_objects_3d: bool = True,
+    ) -> str | None:
+        raw_scene = (scene_name or f"{stem}-walls").strip()
+        clean_scene = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_scene).strip(".-") or f"{stem}-walls"
+        clean_scene = clean_scene[:96]
+        if not SCENE_NAME.fullmatch(clean_scene):
+            raise HTTPException(400, "Invalid 3D wall scene name")
+        ref = reference_session.strip() or None
+        if ref is not None:
+            scan(ref)
+        export_wall_scene(
+            plan_data,
+            root / "scenes" / clean_scene,
+            reference_session=ref,
+            room=clean_scene,
+            include_objects=include_objects_3d,
+        )
+        return clean_scene
+
+    def _load_plan_annotations(stem: str) -> list[dict]:
+        ap = plans / f"{stem}.annotations.json"
+        if ap.is_symlink() or not ap.is_file():
+            return []
+        try:
+            data = json.loads(ap.read_text(encoding="utf-8"))
+            items = data.get("items") if isinstance(data, dict) else []
+            return items if isinstance(items, list) else []
+        except (ValueError, OSError):
+            return []
+
+    @app.get("/api/floorplans")
+    def list_floorplans():
+        roomplans = sorted(
+            p.name for p in plans.glob("*.roomplan.json") if p.is_file() and not p.is_symlink()
+        )
+        generated = []
+        for p in sorted(plans.glob("*.plan.json")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            stem = p.name[:-len(".plan.json")]
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                metrics = data.get("metrics", {})
+            except (ValueError, OSError):
+                metrics = {}
+            available = [
+                kind for kind, ext in [
+                    ("json", ".plan.json"),
+                    ("openplan3d", ".openplan3d.json"),
+                    ("dxf", ".dxf"),
+                    ("svg", ".svg"),
+                    ("pdf", ".pdf"),
+                    ("glb", ".glb"),
+                    ("ply", ".ply"),
+                    ("obj", ".obj"),
+                ]
+                if (plans / f"{stem}{ext}").is_file() and not (plans / f"{stem}{ext}").is_symlink()
+            ]
+            scene_cand = f"{stem}-walls"
+            scene_exists = (root / "scenes" / scene_cand / "scene.json").is_file()
+            generated.append({
+                "stem": stem,
+                "files": available,
+                "metrics": metrics,
+                "scene_name": scene_cand if scene_exists else None,
+                "annotation_count": len(_load_plan_annotations(stem)),
+            })
+        return {"roomplans": roomplans, "generated": generated}
+
+    @app.post("/api/floorplans/generate")
+    def generate_floorplan(req: FloorPlanGenerateRequest):
+        try:
+            if req.source_kind == "capture":
+                cap = scan(req.source_name)
+                raw_plan = extract_plan_from_capture(
+                    cap,
+                    voxel_size=req.voxel_size,
+                    outlier_k=req.outlier_k,
+                    detect_objects=req.detect_objects,
+                )
+                default_stem = cap.stem
+                ref_sess = req.reference_session or req.source_name
+            else:
+                p = plans / req.source_name
+                if Path(req.source_name).name != req.source_name or not req.source_name.endswith(".roomplan.json") or p.is_symlink() or not p.is_file():
+                    raise HTTPException(404, "Unknown RoomPlan file")
+                raw_plan = parse_roomplan(json.loads(p.read_text(encoding="utf-8")))
+                default_stem = req.source_name[:-len(".roomplan.json")]
+                ref_sess = req.reference_session
+
+            if req.straighten:
+                plan_data = straighten_plan(
+                    raw_plan,
+                    align_dominant=req.align_dominant,
+                    ortho_snap_deg=req.ortho_snap_deg,
+                    endpoint_snap_m=req.endpoint_snap_m,
+                    merge_collinear=req.merge_collinear,
+                    straighten_objects=req.straighten_objects,
+                    object_snap_deg=req.object_snap_deg,
+                    object_wall_snap_m=req.object_wall_snap_m,
+                )
+            elif req.straighten_objects:
+                plan_data = straighten_furniture(
+                    raw_plan,
+                    object_snap_deg=req.object_snap_deg,
+                    wall_snap_m=req.object_wall_snap_m,
+                )
+            else:
+                plan_data = raw_plan
+            stem = _safe_plan_stem(req.output_name, f"{default_stem}-plan")
+            files_map = _write_plan_bundle(stem, plan_data, include_objects_3d=req.include_objects_3d)
+            texture_stats = None
+            if req.texture_photos:
+                saved_scene, tex_res = _run_wall_texturing(
+                    stem,
+                    plan_data,
+                    scene_name=req.scene_name,
+                    reference_session=ref_sess,
+                    network_job=req.network_job,
+                    include_objects_3d=req.include_objects_3d,
+                    atlas_size=req.atlas_size,
+                )
+                texture_stats = tex_res["stats"]
+            else:
+                saved_scene = (
+                    _publish_wall_scene(stem, plan_data, req.scene_name, ref_sess, include_objects_3d=req.include_objects_3d)
+                    if req.save_scene
+                    else None
+                )
+            return {"stem": stem, "plan": plan_data, "files": files_map, "scene_name": saved_scene, "texture_stats": texture_stats}
+        except HTTPException:
+            raise
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/floorplans/stitch")
+    def stitch_floorplans(req: FloorPlanStitchRequest):
+        try:
+            target_data = _load_plan_source(req.target_plan)
+            moving_data = _load_plan_source(req.moving_plan)
+            tdoor, mdoor = req.target_door_id, req.moving_door_id
+            if not tdoor or not mdoor:
+                pair = suggest_door_pair(target_data, moving_data)
+                if pair is None:
+                    raise ValueError("Both plans must contain at least one door for automatic stitching")
+                tdoor = tdoor or pair[0]
+                mdoor = mdoor or pair[1]
+            stitched = align_rooms_by_door(target_data, moving_data, tdoor, mdoor)
+            if req.straighten:
+                stitched = straighten_plan(
+                    stitched,
+                    ortho_snap_deg=req.ortho_snap_deg,
+                    straighten_objects=req.straighten_objects,
+                    object_snap_deg=req.object_snap_deg,
+                    object_wall_snap_m=req.object_wall_snap_m,
+                )
+            elif req.straighten_objects:
+                stitched = straighten_furniture(
+                    stitched,
+                    object_snap_deg=req.object_snap_deg,
+                    wall_snap_m=req.object_wall_snap_m,
+                )
+            stem = _safe_plan_stem(req.output_name, "stitched-floorplan")
+            files_map = _write_plan_bundle(stem, stitched, include_objects_3d=req.include_objects_3d)
+            saved_scene = (
+                _publish_wall_scene(
+                    stem,
+                    stitched,
+                    req.scene_name,
+                    req.reference_session,
+                    include_objects_3d=req.include_objects_3d,
+                )
+                if req.save_scene
+                else None
+            )
+            return {"stem": stem, "plan": stitched, "files": files_map, "scene_name": saved_scene}
+        except HTTPException:
+            raise
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/floorplans/{stem}/straighten-objects")
+    def straighten_plan_objects(stem: str, req: StraightenObjectsRequest):
+        try:
+            safe = _safe_plan_stem(stem, "plan")
+            p = plans / f"{safe}.plan.json"
+            if p.is_symlink() or not p.is_file():
+                raise HTTPException(404, "Unknown generated floor plan")
+            current = json.loads(p.read_text(encoding="utf-8"))
+            updated = straighten_furniture(
+                current,
+                object_snap_deg=req.object_snap_deg,
+                wall_snap_m=req.object_wall_snap_m,
+            )
+            files_map = _write_plan_bundle(safe, updated, include_objects_3d=req.include_objects_3d)
+            ref_sess = req.reference_session or (current.get("metadata") or {}).get("capture", "")
+            saved_scene = (
+                _publish_wall_scene(
+                    safe,
+                    updated,
+                    req.scene_name,
+                    ref_sess,
+                    include_objects_3d=req.include_objects_3d,
+                )
+                if req.save_scene
+                else None
+            )
+            return {"stem": safe, "plan": updated, "files": files_map, "scene_name": saved_scene}
+        except HTTPException:
+            raise
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/floorplans/{stem}/texture")
+    def texture_plan_walls(stem: str, req: TextureFloorPlanRequest):
+        try:
+            safe = _safe_plan_stem(stem, "plan")
+            p = plans / f"{safe}.plan.json"
+            if p.is_symlink() or not p.is_file():
+                raise HTTPException(404, "Unknown generated floor plan")
+            plan_data = json.loads(p.read_text(encoding="utf-8"))
+            clean_scene, res = _run_wall_texturing(
+                safe,
+                plan_data,
+                scene_name=req.scene_name,
+                reference_session=req.reference_session,
+                network_job=req.network_job,
+                include_objects_3d=req.include_objects_3d,
+                atlas_size=req.atlas_size,
+                depth_tolerance_mm=req.depth_tolerance_mm,
+                frame_step=req.frame_step,
+                mask_tags=req.mask_tags,
+                harmonize=req.harmonize,
+            )
+            return {"stem": safe, "scene_name": clean_scene, **res}
+        except HTTPException:
+            raise
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/floorplans/{stem}/plan")
+    def get_floorplan(stem: str):
+        safe = _safe_plan_stem(stem, "plan")
+        p = plans / f"{safe}.plan.json"
+        if p.is_symlink() or not p.is_file():
+            raise HTTPException(404, "Unknown generated floor plan")
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["annotations"] = _load_plan_annotations(safe)
+        return data
+
+    @app.delete("/api/floorplans/{stem}/annotations/{ann_id}")
+    def delete_floorplan_annotation(stem: str, ann_id: str):
+        safe = _safe_plan_stem(stem, "plan")
+        ap = plans / f"{safe}.annotations.json"
+        if ap.is_symlink() or not ap.is_file():
+            raise HTTPException(404, "Annotations file not found")
+        items = _load_plan_annotations(safe)
+        kept = [a for a in items if str(a.get("id")) != ann_id]
+        if len(kept) == len(items):
+            raise HTTPException(404, "Annotation not found")
+        tmp = plans / f".ann-{uuid4().hex}.tmp"
+        try:
+            tmp.write_text(json.dumps({"schema_version": 1, "plan": f"{safe}.plan.json", "units": "m", "items": kept}, indent=2), encoding="utf-8")
+            tmp.replace(ap)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return {"deleted": ann_id, "remaining": len(kept)}
+
+    @app.get("/api/floorplans/{stem}/file/{kind}")
+    def download_floorplan_file(stem: str, kind: Literal["dxf", "svg", "pdf", "json", "openplan3d", "glb", "ply", "obj"]):
+        safe = _safe_plan_stem(stem, "plan")
+        ext_map = {
+            "dxf": ".dxf",
+            "svg": ".svg",
+            "pdf": ".pdf",
+            "json": ".plan.json",
+            "openplan3d": ".openplan3d.json",
+            "glb": ".glb",
+            "ply": ".ply",
+            "obj": ".obj",
+        }
+        fname = f"{safe}{ext_map[kind]}"
+        p = plans / fname
+        if p.is_symlink() or not p.is_file():
+            raise HTTPException(404, "Requested export file not found")
+        return FileResponse(p, filename=fname)
+
     @app.get("/api/jobs/{job}/preview/{name}")
     def preview(job: str, name: str):
         if name not in {"target.ply","source-aligned.ply"} and not re.fullmatch(r"cloud-\d{3}\.ply",name):
@@ -379,6 +900,32 @@ def create_app(workspace, objectcapture_worker=None):
             "metal_tsdf": mc["available"],
             "metal_device": mc.get("device"),
             "object_capture": bool(worker and worker.is_file()),
+        }
+
+    @app.get("/api/transfer/status")
+    def transfer_status():
+        import socket
+        meta_path = Path.home() / ".scanmerge3d" / "transfer.json"
+        info = {}
+        if meta_path.is_file():
+            try:
+                info = json.loads(meta_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                info = {}
+        port = int(info.get("port") or 8766)
+        running = False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                running = True
+        except OSError:
+            running = False
+        return {
+            "running": running,
+            "port": port,
+            "endpoint": info.get("endpoint"),
+            "fallback_endpoint": info.get("fallback_endpoint"),
+            "hostname": info.get("hostname"),
+            "ips": info.get("ips") or [],
         }
 
     @app.post("/api/assets/publish")
@@ -446,13 +993,38 @@ def create_app(workspace, objectcapture_worker=None):
                 "folders": sorted(p.name for p in photos.iterdir()
                                   if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))}
 
+    @app.get('/api/object-inputs')
+    def object_inputs():
+        try:
+            inputs, warnings = object_take.catalog(root)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return dict(workspace=str(root), inputs=inputs, warnings=warnings, minimum=object_take.MIN_IMAGES,
+                    worker_configured=bool(worker and find_objectcapture_worker(worker)))
+
+    def photo_input(spec, verify=False):
+        object_take.directory(output)
+        if spec.workspace is not None and spec.workspace != str(root):
+            raise ValueError('Active Studio workspace changed. Refresh object inputs.')
+        if spec.kind == 'take':
+            image_dir, count = object_take.take_input(root, spec.folder, verify=verify)
+        else:
+            if not spec.folder or Path(spec.folder).name != spec.folder or spec.folder.startswith('.'):
+                raise ValueError('Invalid photo folder')
+            image_dir = object_take.directory(photos) / spec.folder
+            count = object_take.legacy_images(image_dir)
+        if count < object_take.MIN_IMAGES:
+            raise ValueError(f'At least {object_take.MIN_IMAGES} images required ({count} available)')
+        return image_dir
+
     def run_photo(job, spec):
         folder = output / job
         try:
             update(job,state="running",stage="Apple Object Capture",progress=0)
-            image_dir = photos / spec.folder
-            if image_dir.is_symlink() or not image_dir.is_dir():
-                raise ValueError("Photo directory no longer available")
+            object_take.directory(folder)
+            update(job, stage="Verifying photo input")
+            image_dir = photo_input(spec, verify=True)
+            update(job, stage="Apple Object Capture")
             log_path = folder / "objectcapture.jsonl"
             finished = False
             with log_path.open("x") as log, subprocess.Popen(
@@ -478,10 +1050,10 @@ def create_app(workspace, objectcapture_worker=None):
                         update(job,worker_error=event.get("message"))
                 code = process.wait()
             model = folder / "model.usdz"
-            if code != 0 or not finished or not model.is_file() or model.stat().st_size == 0:
+            if code != 0 or not finished or model.is_symlink() or not model.is_file() or model.stat().st_size == 0:
                 raise RuntimeError(f"Object Capture did not complete (exit {code}); inspect local log")
             update(job,state="complete",stage="Model generated; placement not validated",
-                   progress=1,files=["model.usdz","objectcapture.jsonl"])
+                   progress=1,model_path=str(model),files=["model.usdz","objectcapture.jsonl"])
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e),files=["objectcapture.jsonl"])
 
@@ -491,20 +1063,23 @@ def create_app(workspace, objectcapture_worker=None):
             raise HTTPException(503,"Build and configure the native Object Capture worker first")
         if spec.detail not in ("preview","medium","full","raw"):
             raise HTTPException(400,"Unsupported detail")
-        p = photos / spec.folder
-        if not spec.folder or Path(spec.folder).name != spec.folder or spec.folder in (".","..") or p.is_symlink() or not p.is_dir():
-            raise HTTPException(400,"Invalid photo folder")
+        try:
+            photo_input(spec)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not find_objectcapture_worker(worker):
+            raise HTTPException(503, 'Object Capture worker is not executable')
         with lock:
             if any(j["state"] in ("queued","running") for j in jobs.values()):
                 raise HTTPException(409,"A reconstruction is already active")
             job=uuid4().hex
             (output/job).mkdir()
-            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[]}
+            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[],
+                       "folder":spec.folder,"kind":spec.kind,"detail":spec.detail}
         executor.submit(run_photo,job,spec)
         return {"id":job}
 
-    @app.get("/api/scans")
-    def list_scans():
+    def _scan_catalog(include_tags):
         result = []
         for p in sorted(scans.glob("*.scanmerge")):
             try:
@@ -514,10 +1089,13 @@ def create_app(workspace, objectcapture_worker=None):
                 tags = set()
                 has_depth = False
                 for f in frames:
-                    ap = f / "apriltags.json"
-                    if ap.is_file() and not ap.is_symlink():
-                        for d in json.loads(ap.read_text()).get("detections", []):
-                            tags.add(int(d["id"]))
+                    if include_tags:
+                        ap = f / "apriltags.json"
+                        if ap.is_file() and not ap.is_symlink():
+                            for d in json.loads(ap.read_text()).get("detections", []):
+                                tags.add(int(d["id"]))
+                    elif has_depth:
+                        break
                     if not has_depth:
                         meta = json.loads((f / "frame.json").read_text())
                         has_depth = bool(meta.get("depth") and meta.get("confidence"))
@@ -527,6 +1105,15 @@ def create_app(workspace, objectcapture_worker=None):
             except (ValueError, OSError, TypeError) as e:
                 result.append({"name":p.name,"error":str(e)})
         return result
+
+    @app.get("/api/scans")
+    def list_scans():
+        return _scan_catalog(include_tags=True)
+
+    @app.get("/api/merge")
+    def merge_catalog():
+        return {"workspace": str(root), "captures": [item for item in _scan_catalog(include_tags=False)
+                if item.get("state") == "complete" and item.get("has_depth")]}
 
     def update(job, **values):
         with lock:
@@ -630,7 +1217,8 @@ def create_app(workspace, objectcapture_worker=None):
             temp.unlink(missing_ok=True)
         return data
 
-    def _compute_pairwise(folder, job, source_name, target_name, allow_assisted=False, use_icp=False):
+    def _compute_pairwise(folder, job, source_name, target_name, allow_assisted=False, use_icp=False,
+                          strict_merge=False):
         a, b = scan(source_name), scan(target_name)
         registry = load_registry()
         update(job, stage=f"Extracting AprilTags: {source_name}")
@@ -646,6 +1234,8 @@ def create_app(workspace, objectcapture_worker=None):
             try:
                 alignment = align_tags(source["corners"], target["corners"])
                 alignment["mode"] = "apriltag_se3"
+                if strict_merge and alignment["rejected_ids"]:
+                    raise ValueError(f"Conflicting shared AprilTags: {alignment['rejected_ids']}")
                 if use_icp:
                     update(job, stage="Refining with conservative ICP")
                     vs = sample_capture_vertices(a, limit=35000)
@@ -655,8 +1245,17 @@ def create_app(workspace, objectcapture_worker=None):
                     pt = np.column_stack([vt["x"], vt["y"], vt["z"]]).astype(float)
                     cs = np.column_stack([vs["red"], vs["green"], vs["blue"]])
                     ct = np.column_stack([vt["red"], vt["green"], vt["blue"]])
-                    icp = check_tags(refine(ps, pt, max_iterations=80, src_colors=cs, tgt_colors=ct),
-                                     source["corners"], target["corners"], alignment["T_target_source"])
+                    try:
+                        candidate = refine(ps, pt, max_iterations=80, src_colors=cs, tgt_colors=ct)
+                    except ValueError as exc:
+                        if not strict_merge or str(exc) not in {
+                            "Need at least 30 finite points per cloud", "Insufficient overlap",
+                        }:
+                            raise
+                        icp = {"candidate_ok": False, "reason": str(exc)}
+                    else:
+                        icp = check_tags(candidate, source["corners"], target["corners"],
+                                         alignment["T_target_source"])
                     alignment["icp"] = icp
                     if icp["candidate_ok"]:
                         alignment["T_target_source"] = icp["T_proposed_target_source"]
@@ -678,15 +1277,32 @@ def create_app(workspace, objectcapture_worker=None):
     def run(job, pair):
         folder = output / job
         try:
-            update(job, state="running", stage="Extracting AprilTags")
-            a, b, alignment = _compute_pairwise(
-                folder, job, pair.source, pair.target,
-                allow_assisted=pair.allow_assisted, use_icp=pair.use_icp)
+            if pair.mode == "geometry":
+                a, b = scan(pair.source), scan(pair.target)
+                update(job, state="running", stage="Sampling LiDAR geometry")
+                alignment, provenance = _compute_geometry_pair(
+                    job, pair.source, pair.target, manual_start=pair.manual_start)
+                alignment = {
+                    **alignment,
+                    **provenance,
+                    "source": pair.source,
+                    "target": pair.target,
+                    "mode": "geometry",
+                    "warning": "Aligned using marker-free geometry; no AprilTag survey control.",
+                }
+                (folder / "alignment.json").write_text(json.dumps(alignment, indent=2, allow_nan=False))
+                files = ["target.ply", "source-aligned.ply", "alignment.json"]
+            else:
+                update(job, state="running", stage="Extracting AprilTags")
+                a, b, alignment = _compute_pairwise(
+                    folder, job, pair.source, pair.target,
+                    allow_assisted=pair.allow_assisted, use_icp=pair.use_icp)
+                files = ["target.ply", "source-aligned.ply", "alignment.json", "source.json", "target.json"]
             update(job, stage="Exporting point clouds")
             reports = {}
             for name,p,T in [("target",b,None),("source-aligned",a,alignment["T_target_source"])]:
                 reports[name] = export_capture(p,folder/(name+".ply"),stride=4,alignment=T)
-            update(job,state="complete",stage="Finished",alignment=alignment,reports=reports)
+            update(job,state="complete",stage="Finished",alignment=alignment,reports=reports,files=files)
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e))
 
@@ -696,8 +1312,14 @@ def create_app(workspace, objectcapture_worker=None):
             scan(pair.source); scan(pair.target)
             if pair.source == pair.target:
                 raise ValueError("Select distinct sessions")
-            if not registry_db.as_capture_registry()["markers"] and not (root/"measured-markers.json").is_file():
-                raise ValueError("Missing measured-markers.json in workspace")
+            if pair.mode == "apriltag":
+                if pair.manual_start is not None:
+                    raise ValueError("Manual preview start applies only to geometry-only mode")
+                if not registry_db.as_capture_registry()["markers"] and not (root/"measured-markers.json").is_file():
+                    raise ValueError("Missing measured-markers.json in workspace")
+            elif pair.manual_start is not None:
+                if pair.manual_start.moving.capture != pair.source or pair.manual_start.reference.capture != pair.target:
+                    raise ValueError("Manual preview captures must match the selected source and target sessions")
         except ValueError as e:
             raise HTTPException(400,str(e))
         with lock:
@@ -769,7 +1391,8 @@ def create_app(workspace, objectcapture_worker=None):
             remaining.remove(source_s)
         return assisted_edges
 
-    def _compute_network(folder, job, sessions, reference, allow_assisted=False, bundle_adjust=True):
+    def _compute_network(folder, job, sessions, reference, allow_assisted=False, bundle_adjust=True,
+                         strict_merge=False):
         registry = load_registry()
         observations, extracted = {}, {}
         for i, name in enumerate(sessions):
@@ -780,6 +1403,17 @@ def create_app(workspace, objectcapture_worker=None):
             (folder / f"session-{i:03d}.json").write_text(json.dumps(data, indent=2, allow_nan=False))
         update(job, stage="Optimizing session network")
         network = register_network(observations, reference)
+        if strict_merge:
+            # Do not silently drop a conflicting direct tag link (or a competing
+            # consensus) even if an alternate path can connect the same captures.
+            conflicts = [[e["a"], e["b"]] for e in network["rejected_pairs"]]
+            for e in network["edges"]:
+                shared = set(observations[e["a"]]) & set(observations[e["b"]])
+                if shared != set(e["inlier_tags"]):
+                    conflicts.append([e["a"], e["b"]])
+            network["merge_conflicting_links"] = conflicts
+            if conflicts:
+                network["ready_for_export"] = False
         if not network["ready_for_export"] and allow_assisted:
             poses = {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()}
             remaining = [s for s in sessions if s not in poses]
@@ -792,16 +1426,23 @@ def create_app(workspace, objectcapture_worker=None):
                 network["warning"] = "Network includes 1-2 tag + ICP links; not a surveyed multi-tag network."
                 network["ready_for_export"] = True
         if network["ready_for_export"] and bundle_adjust:
-            update(job, stage="Running submap pose-graph & bundle adjustment (removing ARKit drift)")
+            update(job, stage="Checking submap refinement" if strict_merge else
+                   "Running submap pose-graph & bundle adjustment (removing ARKit drift)")
             ba = optimize_submaps(
                 {s: scan(s) for s in network["T_reference_session"]},
                 {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()},
                 registry,
                 reference,
             )
-            network["submap_corrections"] = ba["submap_corrections"]
-            network["submap_metrics"] = ba["metrics"]
-            network["landmarks"] = ba["landmarks"]
+            metrics = ba["metrics"]
+            network["submap_metrics"] = metrics
+            if strict_merge and not (metrics["converged"] and metrics.get("active_tags", 0) >= 3
+                                     and metrics["final_reproj_rmse_px"] <= metrics["initial_reproj_rmse_px"]):
+                network["merge_refinement_warning"] = (
+                    "Submap refinement was not supported or did not pass its checks; kept the rigid tag network.")
+            else:
+                network["submap_corrections"] = ba["submap_corrections"]
+                network["landmarks"] = ba["landmarks"]
         (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         if not network["ready_for_export"]:
             summary = "; ".join(
@@ -811,6 +1452,185 @@ def create_app(workspace, objectcapture_worker=None):
             )
             network["diagnostic_summary"] = summary
         return network
+
+    def resolve_manual_marks(selection):
+        data, token = manual_preview(scan(selection.capture))
+        if token != selection.preview_token:
+            raise ValueError(f"Manual preview changed for {selection.capture}; reopen the picker and reselect pairs")
+        points = np.frombuffer(data, dtype=VERTEX)
+        if max(selection.indices) >= len(points):
+            raise ValueError(f"Manual point index is outside the preview for {selection.capture}")
+        records = points[selection.indices]
+        xyz = np.column_stack([records[axis] for axis in "xyz"]).astype(np.float64)
+        if not np.isfinite(xyz).all():
+            raise ValueError(f"Manual preview contains non-finite points in {selection.capture}")
+        return xyz
+
+    def _compute_geometry_pair(job, moving, reference, manual_start=None, report_path=None):
+        provenance = {"source": moving, "reference": reference}
+        try:
+            manual_marks = None
+            if manual_start is not None:
+                provenance["manual_preview_selection"] = manual_start.model_dump()
+                update(job, stage="Checking manual preview pairs")
+                manual_marks = (resolve_manual_marks(manual_start.moving),
+                                resolve_manual_marks(manual_start.reference))
+                provenance["manual_points_m"] = {"moving": manual_marks[0].tolist(),
+                                                 "reference": manual_marks[1].tolist()}
+            samples, sampling, errors = [], {}, []
+            provenance["sampling"] = sampling
+            for role, name in (("moving", moving), ("reference", reference)):
+                stats = sampling[role] = {"capture": name}
+                try:
+                    samples.append(sample_session(scan(name), stats=stats))
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    stats["reason"] = str(exc)
+                    errors.append(f"{role} ({name}): {exc}")
+            if errors:
+                raise ValueError("; ".join(errors))
+            update(job, stage="Registering and checking overlapping surfaces")
+            alignment = register_geometry(*samples, manual_marks=manual_marks, sampling=sampling)
+            return alignment, provenance
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            if report_path is not None:
+                report = exc.report if isinstance(exc, GeometryRejected) else {"accepted": False, "reason": str(exc)}
+                report_path.write_text(json.dumps({**report, **provenance}, indent=2, allow_nan=False))
+            raise
+
+    def run_merge(job, spec):
+        # Isolate these results from legacy saved-network discovery and extension.
+        folder = output / job / "merge"
+        notices = []
+        try:
+            update(job, state="running", stage="Sampling LiDAR geometry" if spec.mode == "geometry" else
+                   "Extracting AprilTags")
+            if spec.mode == "geometry":
+                moving = next(name for name in spec.sessions if name != spec.reference)
+                diagnostic = "geometry.json"
+                alignment, provenance = _compute_geometry_pair(
+                    job, moving, spec.reference, manual_start=spec.manual_start,
+                    report_path=folder / diagnostic)
+                (folder / diagnostic).write_text(json.dumps({**alignment, **provenance}, indent=2, allow_nan=False))
+                transforms = {spec.reference: np.eye(4).tolist(), moving: alignment["T_target_source"]}
+                corrections = {}
+                check = alignment["validation"]
+                forward, reverse = check["source_to_target"]["overlap"], check["target_to_source"]["overlap"]
+                if spec.manual_start is not None:
+                    notices.append("Manual start · locally checked against withheld surfaces; global ambiguity was not tested.")
+                notices.append(f"Geometry only · withheld surface overlap: {forward:.0%} moving → reference, "
+                               f"{reverse:.0%} reference → moving. No survey control.")
+            elif len(spec.sessions) == 2:
+                moving = next(name for name in spec.sessions if name != spec.reference)
+                _, _, alignment = _compute_pairwise(
+                    folder, job, moving, spec.reference, use_icp=spec.refine, strict_merge=True)
+                transforms = {spec.reference: np.eye(4).tolist(), moving: alignment["T_target_source"]}
+                corrections = {}
+                diagnostic = "alignment.json"
+                if spec.refine:
+                    icp = alignment["icp"]
+                    if icp["candidate_ok"]:
+                        notices.append("Marker-gated ICP applied to the export. Review the overlap before use.")
+                    else:
+                        reason = icp.get("reason") or "no passing improvement"
+                        notices.append(f"ICP not applied ({reason}); kept AprilTag alignment.")
+            else:
+                network = _compute_network(folder, job, spec.sessions, spec.reference,
+                                           bundle_adjust=spec.refine, strict_merge=True)
+                if not network["ready_for_export"]:
+                    if network["merge_conflicting_links"]:
+                        a, b = network["merge_conflicting_links"][0]
+                        raise ValueError(f"Conflicting shared AprilTags between {a} and {b}")
+                    if network["disconnected"]:
+                        raise ValueError("Disconnected captures: " + ", ".join(network["disconnected"]))
+                    raise ValueError("AprilTag network did not converge or contains inconsistent loops")
+                transforms = network["T_reference_session"]
+                corrections = network.get("submap_corrections", {})
+                diagnostic = "network.json"
+                if spec.refine:
+                    notices.append(network.get("merge_refinement_warning") or
+                                   "Submap refinement applied. Review the overlap before use.")
+
+            clouds = []
+            for i, name in enumerate(spec.sessions):
+                update(job, stage=f"Exporting {i+1}/{len(spec.sessions)}: {name}")
+                filename = f"cloud-{i:03d}.ply"
+                report = export_capture(scan(name), folder / filename, stride=4,
+                                        alignment=transforms[name], submap_corrections=corrections.get(name))
+                clouds.append({"capture": name, "file": filename, "vertices": report["vertices"]})
+            update(job, stage="Combining aligned point clouds")
+            (folder / "merge.json").write_text(json.dumps({
+                "schema_version": 1, "units": "m", "frame": "reference session (ARKit Y-up)",
+                "reference": spec.reference, "method": "aligned aggregation (no deduplication)",
+                "mode": spec.mode, "diagnostic": diagnostic, "clouds": clouds, "notices": notices,
+            }, indent=2, allow_nan=False))
+            vertices = aggregate_aligned_clouds([folder / c["file"] for c in clouds], folder / "merged.ply")
+            update(job, state="complete", stage="Finished", vertices=vertices, notices=notices)
+        except Exception as exc:
+            update(job, state="failed", stage="Stopped", error=str(exc))
+
+    @app.post("/api/merge")
+    def submit_merge(spec: MergeRequest):
+        try:
+            if spec.workspace != str(root):
+                raise ValueError("The active Studio workspace changed. Refresh captures before submitting.")
+            if spec.mode == "geometry":
+                if len(spec.sessions) != 2 or spec.sessions[0] == spec.sessions[1]:
+                    raise ValueError("Geometry-only mode requires exactly two distinct captures")
+            elif not 2 <= len(spec.sessions) <= 100 or len(set(spec.sessions)) != len(spec.sessions):
+                raise ValueError("Select 2–100 distinct captures")
+            if spec.reference not in spec.sessions:
+                raise ValueError("Choose a reference among selected captures")
+            if spec.manual_start is not None:
+                manual = spec.manual_start
+                if spec.mode != "geometry":
+                    raise ValueError("Manual start is only available for geometry-only alignment")
+                if (manual.reference.capture != spec.reference or manual.moving.capture == spec.reference
+                        or manual.moving.capture not in spec.sessions):
+                    raise ValueError("Manual previews must match the selected reference and moving captures")
+                if len(manual.reference.indices) != len(manual.moving.indices):
+                    raise ValueError("Manual start requires the same number of ordered points in each preview")
+                if any(len(set(s.indices)) != len(s.indices) for s in (manual.reference, manual.moving)):
+                    raise ValueError("Choose a different preview point for each manual pair")
+            for name in spec.sessions:
+                manifest = json.loads((scan(name) / "manifest.json").read_text())
+                if manifest.get("state") != "complete":
+                    raise ValueError(f"Only complete captures can be merged ({name})")
+            if spec.mode == "apriltag" and not (registry_db.as_capture_registry()["markers"]
+                                                or (root / "measured-markers.json").is_file()):
+                raise ValueError("Enter measured AprilTag widths in Studio before merging captures")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        with lock:
+            if any(j["state"] in ("queued", "running") for j in jobs.values()):
+                raise HTTPException(409, "A reconstruction is already active")
+            job = uuid4().hex
+            (output / job / "merge").mkdir(parents=True)
+            jobs[job] = {"id": job, "state": "queued", "stage": "Queued"}
+        executor.submit(run_merge, job, spec)
+        return {"id": job}
+
+    def completed_merge(job):
+        folder = _completed_job_dir(job) / "merge"
+        merged = folder / "merged.ply"
+        if folder.is_symlink() or merged.is_symlink() or not merged.is_file():
+            raise HTTPException(404)
+        return folder
+
+    @app.get("/api/merge/{job}/preview")
+    def merge_preview(job: str):
+        folder = completed_merge(job)
+        try:
+            count = len(json.loads((folder / "merge.json").read_text())["clouds"])
+            if not 2 <= count <= 100:
+                raise ValueError("Invalid merge result")
+            clouds = [folder / f"cloud-{i:03d}.ply" for i in range(count)]
+            return Response(sample_aligned_clouds(clouds), media_type="application/octet-stream")
+        except (ValueError, OSError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/merge/{job}/download")
+    def merge_download(job: str):
+        return FileResponse(completed_merge(job) / "merged.ply", filename=f"merged-{job}.ply")
 
     def _run_extend_network(folder, job, base_job, requested_sessions, allow_assisted, bundle_adjust=True):
         base_dir = output / base_job
@@ -1020,6 +1840,11 @@ def create_app(workspace, objectcapture_worker=None):
             if (tdir / "tileset.json").is_file():
                 return base_scene_dir, tdir
         target_sha = json.loads((base_scene_dir / "scene.json").read_text()).get("source_tileset_sha256")
+        if not target_sha:
+            raise ValueError(
+                f"Scene '{base_scene_name}' is a 3D wall/floorplan scene without TSDF voxel tiles. "
+                "Select 'New scene from scratch' for Surface reconstruction (or use Compose final scene for walls + objects)."
+            )
         tiles_root = root / "tiles"
         if tiles_root.is_dir():
             for p in tiles_root.iterdir():
@@ -1166,7 +1991,10 @@ def create_app(workspace, objectcapture_worker=None):
                 if network is not None:
                     missing = [s for s in req.sessions if s not in network.get("T_reference_session", {})]
                     if missing:
-                        raise ValueError("Alignment does not cover all selected sessions")
+                        raise ValueError(
+                            f"Alignment does not cover all selected sessions (missing: {', '.join(missing)}). "
+                            "Leave 'Alignment job' on 'Auto-detect / align from markers' or run Multi-session network on all selected scans."
+                        )
             if req.bounds is not None:
                 if len(req.bounds) != 6 or any(not isinstance(x, (int, float)) for x in req.bounds):
                     raise ValueError("Bounds must be 6 numbers")
@@ -1198,6 +2026,11 @@ def create_app(workspace, objectcapture_worker=None):
             if job in jobs and jobs[job]["state"] not in ("complete","failed"):
                 raise HTTPException(404)
         p = output/job/name
+        if name in {"model.usdz", "objectcapture.jsonl"}:
+            if output.is_symlink() or p.parent.is_symlink():
+                raise HTTPException(404)
+            if job in jobs and name not in jobs[job].get('files', []):
+                raise HTTPException(404)
         if not p.is_file() or p.is_symlink():
             raise HTTPException(404)
         return FileResponse(p,filename=name)

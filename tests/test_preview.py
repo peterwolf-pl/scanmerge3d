@@ -14,11 +14,13 @@ def test_bounded_preview(tmp_path):
     with pytest.raises(ValueError,match="count"):sample_ply(p)
 
 
-def test_capture_preview_and_bounds(tmp_path):
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_capture_preview_and_bounds(tmp_path, schema_version):
     cap=tmp_path/"demo.scanmerge"
-    frame=cap/"segment_000000"/"frame_00000000"
+    frame_parent=cap if schema_version==1 else cap/"segment_000000"
+    frame=frame_parent/"frame_00000000"
     frame.mkdir(parents=True)
-    (cap/"manifest.json").write_text(json.dumps({"schema_version":2,"session_id":"demo","state":"complete","frame_count":1}))
+    (cap/"manifest.json").write_text(json.dumps({"schema_version":schema_version,"session_id":"demo","state":"complete","frame_count":1}))
     cv2.imwrite(str(frame/"rgb.jpg"),np.full((32,32,3),200,dtype=np.uint8))
     np.full((16,16),1.5,dtype="<f4").tofile(frame/"depth.f32le")
     np.full((16,16),2,dtype=np.uint8).tofile(frame/"confidence.u8")

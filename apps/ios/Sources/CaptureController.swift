@@ -7,7 +7,14 @@ import ImageIO
 import UIKit
 import simd
 
-/// State and ARSession delegate callbacks are confined to the main queue.
+struct LiveAprilTagOverlay: Identifiable, Equatable {
+    let id: Int
+    let imageCenterNorm: CGPoint
+    let imageCornersNorm: [CGPoint]
+    let sessionPoint: SIMD3<Double>?
+}
+
+/// Capture state and ARSession delegate callbacks are on main; coverage evidence stays on the writer.
 /// At most one frame is retained by the serial disk writer.
 final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     let session = ARSession()
@@ -38,11 +45,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published var mode: CapturePolicy.Mode = .adaptive
     @Published private(set) var guidance = "Ready"
     @Published private(set) var blurredFrames = 0
-    @Published private(set) var coveredCells = 0
-    @Published private(set) var coverageCapped = false
-    @Published private(set) var observedFloorCells: Set<FloorCell> = []
+    @Published private(set) var coveragePreview = CoverageProgress.Preview()
     @Published private(set) var tagCounts: [Int: Int] = [:]
     @Published private(set) var baselineReadyTags = 0
+    var onSessionCompleted: ((URL) -> Void)?
     private var tagPositions: [Int: [SIMD3<Float>]] = [:]
     private var normalTrackingFrames = 0
     private var policy = CapturePolicy()
@@ -50,10 +56,16 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var motionPose: simd_float4x4?
     private var motionTimestamp: Double?
     private var lastAttempt = -Double.infinity
-    private var surfaceCells: Set<SurfaceCell> = []
-    private var floorCells: Set<FloorCell> = []
-    private let cellLimit = 50000
+    private var coverage = CoverageProgress()
     private let minimumFreeBytes: Int64 = 512 * 1024 * 1024
+    @Published private(set) var sessionIDString: String?
+    @Published private(set) var liveTagOverlays: [LiveAprilTagOverlay] = []
+    private var previewRunning = false
+    private var previewFrameCounter = 0
+    private var lastGuidanceSampleTime = -Double.infinity
+    private var lastTagDetectTime = -Double.infinity
+    private var tagPreviewBusy = false
+    var onGuidanceFrame: (([SIMD3<Float>], simd_float4x4, Int) -> Void)?
 
     override init() {
         super.init()
@@ -61,12 +73,80 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         session.delegateQueue = .main
     }
 
-    func start(label: String) {
+    func preparePreviewIfNeeded() {
+        guard supported, !active, !finishing, !previewRunning else { return }
+        previewRunning = true
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = []
+        if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
+        tracking = "Initializing"
+        session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    func resetTrackingForRecalibration() {
+        guard supported, !active, !finishing else { return }
+        previewRunning = true
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = []
+        if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
+        session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    func sampleCalibrationPoint(normalizedScreenPoint: CGPoint = CGPoint(x: 0.5, y: 0.5),
+                                viewportSize: CGSize = .zero,
+                                orientation: UIInterfaceOrientation = .portrait,
+                                raycastFallback: SIMD3<Double>? = nil) -> SIMD3<Double>? {
+        guard let frame = session.currentFrame else { return raycastFallback }
+        let imagePoint: CGPoint
+        if viewportSize.width > 0 && viewportSize.height > 0 {
+            let inv = frame.displayTransform(for: orientation, viewportSize: viewportSize).inverted()
+            imagePoint = normalizedScreenPoint.applying(inv)
+        } else {
+            imagePoint = normalizedScreenPoint
+        }
+        if imagePoint.x >= 0, imagePoint.x <= 1, imagePoint.y >= 0, imagePoint.y <= 1,
+           let depthPt = sampleLiDARPoint(in: frame, normalizedPoint: imagePoint) {
+            return depthPt
+        }
+        return raycastFallback
+    }
+
+    func projectImagePointToViewport(_ imgNorm: CGPoint, viewportSize: CGSize, orientation: UIInterfaceOrientation) -> CGPoint? {
+        guard viewportSize.width > 0, viewportSize.height > 0, let frame = session.currentFrame else { return nil }
+        let t = frame.displayTransform(for: orientation, viewportSize: viewportSize)
+        let vp = imgNorm.applying(t)
+        return CGPoint(x: vp.x * viewportSize.width, y: vp.y * viewportSize.height)
+    }
+
+    private func buildTagOverlays(from tagFrame: NativeTagFrame, frame: ARFrame) -> [LiveAprilTagOverlay] {
+        let w = Double(max(1, tagFrame.image_width))
+        let h = Double(max(1, tagFrame.image_height))
+        return tagFrame.detections.map { det in
+            let cn = CGPoint(x: det.center_px[0] / w, y: det.center_px[1] / h)
+            let cornersN = det.corners_px.map { CGPoint(x: $0[0] / w, y: $0[1] / h) }
+            let pt3 = sampleLiDARPoint(in: frame, normalizedPoint: cn)
+            return LiveAprilTagOverlay(id: det.id, imageCenterNorm: cn, imageCornersNorm: cornersN, sessionPoint: pt3)
+        }
+    }
+
+    func currentCameraRay() -> (origin: SIMD3<Double>, direction: SIMD3<Double>)? {
+        guard let frame = session.currentFrame else { return nil }
+        let T = frame.camera.transform
+        let origin = SIMD3<Double>(Double(T.columns.3.x), Double(T.columns.3.y), Double(T.columns.3.z))
+        // ARKit camera looks along -Z in camera local coordinates.
+        let dir = SIMD3<Double>(Double(-T.columns.2.x), Double(-T.columns.2.y), Double(-T.columns.2.z))
+        return (origin, simd_normalize(dir))
+    }
+
+    func start(label: String, preserveWorldTracking: Bool = false) {
         guard supported, !active, !finishing else { return }
         do {
             let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
             let id = UUID().uuidString
+            sessionIDString = id
             let url = docs.appendingPathComponent(id + ".scanmerge", isDirectory: true)
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
             let info = Manifest(schema_version: 2, session_id: id, label: label,
@@ -85,11 +165,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             motionTimestamp = nil
             lastAttempt = -.infinity
             blurredFrames = 0
-            coveredCells = 0
-            coverageCapped = false
-            surfaceCells = []
-            floorCells = []
-            observedFloorCells = []
+            coveragePreview = CoverageProgress.Preview()
+            // Enqueue before running ARKit so the first frame uses a fresh evidence map.
+            writer.async { [weak self] in self?.coverage.reset() }
             tagCounts = [:]
             baselineReadyTags = 0
             tagPositions = [:]
@@ -111,7 +189,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             config.planeDetection = []
             if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
             // No AR mesh reconstruction: avoid retaining an entire room mesh.
-            session.run(config, options: [.resetTracking, .removeExistingAnchors])
+            let runOptions: ARSession.RunOptions = (preserveWorldTracking && previewRunning)
+                ? [] : [.resetTracking, .removeExistingAnchors]
+            previewRunning = true
+            session.run(config, options: runOptions)
         } catch { status = "Start failed: " + error.localizedDescription }
     }
 
@@ -120,8 +201,15 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         active = false
         finishing = true
         stopReason = reason
-        session.pause()
+        if !previewRunning { session.pause() }
         if !busy { finalizeSession() }
+    }
+
+    func pausePreview() {
+        previewRunning = false
+        if !active && !finishing {
+            session.pause()
+        }
     }
 
     private func finalizeSession() {
@@ -135,6 +223,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         do {
             try Self.writeJSON(info, to: root.appendingPathComponent("manifest.json"))
             status = "Saved \(frames) frames: \(root.lastPathComponent) (\(stopReason))"
+            if info.state == "complete" {
+                let completedRoot = root
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSessionCompleted?(completedRoot)
+                }
+            }
         } catch { status = "Manifest finalization failed; committed frames remain recoverable." }
         manifest = nil
         self.root = nil
@@ -143,29 +237,85 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        if !active && previewRunning {
+            if case .normal = frame.camera.trackingState {
+                updateTracking("Preview Ready")
+                let now = frame.timestamp
+                if let onGuidanceFrame, now - lastGuidanceSampleTime >= 0.22 {
+                    lastGuidanceSampleTime = now
+                    previewFrameCounter += 1
+                    let samples = Array(observedSurfaceSamples(frame).values)
+                    onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
+                }
+                if !tagPreviewBusy && now - lastTagDetectTime >= 0.28 {
+                    tagPreviewBusy = true
+                    lastTagDetectTime = now
+                    writer.async { [weak self] in
+                        guard let self else { return }
+                        let overlays: [LiveAprilTagOverlay]
+                        if let tf = try? self.detector.detect(frame.capturedImage) {
+                            overlays = self.buildTagOverlays(from: tf, frame: frame)
+                        } else {
+                            overlays = []
+                        }
+                        DispatchQueue.main.async {
+                            self.tagPreviewBusy = false
+                            self.liveTagOverlays = overlays
+                            self.visibleTags = Array(Set(overlays.map(\.id))).sorted()
+                        }
+                    }
+                }
+            } else if case .limited(let reason) = frame.camera.trackingState {
+                updateTracking("Limited: \(reason)")
+            }
+            return
+        }
         guard active, let root else { return }
+        if let onGuidanceFrame, frame.timestamp - lastGuidanceSampleTime >= 0.22 {
+            lastGuidanceSampleTime = frame.timestamp
+            previewFrameCounter += 1
+            let samples = Array(observedSurfaceSamples(frame).values)
+            onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
+        }
+        if !tagPreviewBusy && !busy && frame.timestamp - lastTagDetectTime >= 0.35 {
+            tagPreviewBusy = true
+            lastTagDetectTime = frame.timestamp
+            writer.async { [weak self] in
+                guard let self else { return }
+                let overlays: [LiveAprilTagOverlay]
+                if let tf = try? self.detector.detect(frame.capturedImage) {
+                    overlays = self.buildTagOverlays(from: tf, frame: frame)
+                } else {
+                    overlays = []
+                }
+                DispatchQueue.main.async {
+                    self.tagPreviewBusy = false
+                    self.liveTagOverlays = overlays
+                }
+            }
+        }
         switch frame.camera.trackingState {
         case .normal:
-            tracking = "Normal"
+            updateTracking("Normal")
             normalTrackingFrames += 1
         case .limited(let reason):
-            tracking = "Limited: \(reason)"
+            updateTracking("Limited: \(reason)")
             normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         case .notAvailable:
-            tracking = "Unavailable"
+            updateTracking("Unavailable")
             normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         @unknown default:
-            tracking = "Unknown"
+            updateTracking("Unknown")
             normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         }
         guard normalTrackingFrames >= 3 else {
-            guidance = "Stabilizing ARKit tracking..."
+            updateGuidance("Stabilizing ARKit tracking...")
             motionPose = frame.camera.transform; motionTimestamp = frame.timestamp
             return
         }
@@ -179,14 +329,14 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         guard dt >= 0.10 else { return }
         motionPose = pose; motionTimestamp = now
         // Discontinuous timestamps invalidate the velocity estimate.
-        guard dt <= 1 else { guidance = "Waiting for stable motion"; return }
+        guard dt <= 1 else { updateGuidance("Waiting for stable motion"); return }
         let speed = Double(poseDistance(previous, pose)) / dt
         let angularSpeed = poseAngle(previous, pose) / dt
         let decision = policy.decide(elapsed: now-lastTimestamp,
             translation: lastPose.map { Double(poseDistance($0, pose)) } ?? 0,
             rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
             speed: speed, angularSpeed: angularSpeed, first: lastPose == nil)
-        guidance = decision.reason
+        updateGuidance(decision.reason)
         guard !busy, now-lastAttempt >= 0.25, decision.capture else { return }
         if ProcessInfo.processInfo.thermalState == .critical {
             stop(reason: "thermal limit")
@@ -245,16 +395,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             }
                             return maxD >= 0.12
                         }.count
-                        for cell in saved.cells {
-                            if self.surfaceCells.count >= self.cellLimit {
-                                self.coverageCapped = true; break
-                            }
-                            if self.surfaceCells.insert(cell).inserted {
-                                self.floorCells.insert(FloorCell(x: cell.x, z: cell.z))
-                            }
-                        }
-                        self.coveredCells = self.surfaceCells.count
-                        self.observedFloorCells = self.floorCells
+                        if let preview = saved.coveragePreview { self.coveragePreview = preview }
                     } else {
                         self.blurredFrames += 1
                         self.guidance = "Low image detail / possible blur"
@@ -266,6 +407,14 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 if self.finishing { self.finalizeSession() }
             }
         }
+    }
+
+    private func updateTracking(_ value: String) {
+        if tracking != value { tracking = value }
+    }
+
+    private func updateGuidance(_ value: String) {
+        if guidance != value { guidance = value }
     }
 
     func sessionWasInterrupted(_ session: ARSession) { stop(reason: "AR interruption") }
@@ -312,11 +461,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         try Self.writeJSON(meta, to: staging.appendingPathComponent("frame.json"))
         // Same-volume directory rename is the frame commit boundary.
         try fm.moveItem(at: staging, to: target)
-        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(),
-                             cells: observedSurfaceCells(frame))
+        let camera = SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let preview = coverage.record(observedSurfaceSamples(frame), camera: camera, frameIndex: index)
+        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(), coveragePreview: preview)
     }
 
-    private static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,
+    static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,
                                     bytesPerPixel: Int, name: String, folder: URL) throws -> Raster {
         guard CVPixelBufferGetPixelFormatType(pixel) == expected,
               !CVPixelBufferIsPlanar(pixel) else { throw CaptureError.pixelFormat }
@@ -337,7 +487,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         return Raster(file: name, width: width, height: height, bytes_per_pixel: bytesPerPixel)
     }
 
-    private static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+    static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(value).write(to: url, options: .atomic)
@@ -353,7 +503,7 @@ private struct Manifest: Codable {
     var frame_count: Int
     var stop_reason: String?
 }
-private struct Raster: Codable {
+struct Raster: Codable {
     let file: String
     let width, height, bytes_per_pixel: Int
 }
@@ -372,5 +522,5 @@ private struct FrameQuality: Codable {
 }
 private struct CaptureResult {
     let ids: [Int]
-    let cells: Set<SurfaceCell>
+    let coveragePreview: CoverageProgress.Preview?
 }

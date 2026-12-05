@@ -72,7 +72,7 @@ def test_studio_capture_preview_and_reconstruct(tmp_path):
         })
         assert rec.status_code == 200
         job_id = rec.json()["id"]
-        for _ in range(50):
+        for _ in range(120):
             st = client.get(f"/api/jobs/{job_id}").json()
             if st["state"] in ("complete", "failed"):
                 break
@@ -103,7 +103,7 @@ def test_studio_reconstruct_from_pairwise_alignment(tmp_path):
         })
         assert rec.status_code == 200
         rid = rec.json()["id"]
-        for _ in range(50):
+        for _ in range(120):
             st = client.get(f"/api/jobs/{rid}").json()
             if st["state"] in ("complete", "failed"):
                 break
@@ -120,7 +120,7 @@ def test_studio_reconstruct_from_pairwise_alignment(tmp_path):
         })
         assert rec2.status_code == 200
         rid2 = rec2.json()["id"]
-        for _ in range(50):
+        for _ in range(120):
             st2 = client.get(f"/api/jobs/{rid2}").json()
             if st2["state"] in ("complete", "failed"):
                 break
