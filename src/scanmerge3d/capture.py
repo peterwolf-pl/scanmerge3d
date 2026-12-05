@@ -3,11 +3,14 @@
 No sensor data is fabricated; this is calibrated multi-view triangulation
 using the unoptimized ARKit camera poses, not global bundle adjustment.
 """
+from itertools import combinations
 import argparse
 import json
 from pathlib import Path
 import cv2
 import numpy as np
+from scipy.optimize import least_squares
+from .calibration import load_calibration, has_distortion, undistort_pixels
 from .markers import dictionary
 from .layout import frame_directories
 
@@ -27,53 +30,183 @@ def projection(K, T_arkit_camera):
     return K @ (ARKIT_FROM_CV @ np.linalg.inv(T))[:3]
 
 
+def _dlt(observations):
+    A = []
+    for P, (x, y), _ in observations:
+        for row in (x * P[2] - P[0], y * P[2] - P[1]):
+            norm = np.linalg.norm(row)
+            if norm > 0:
+                A.append(row / norm)
+    if len(A) < 4:
+        return None
+    _, _, vt = np.linalg.svd(A, full_matrices=False)
+    h = vt[-1]
+    if abs(h[3]) < 1e-10:
+        return None
+    return h[:3] / h[3]
+
+
+def _reprojection_errors(point, observations):
+    errors = np.empty(len(observations), dtype=float)
+    hom = np.r_[point, 1.0]
+    for i, (P, xy, _) in enumerate(observations):
+        q = P @ hom
+        if q[2] <= 0 or not np.isfinite(q).all():
+            errors[i] = np.inf
+        else:
+            errors[i] = float(np.linalg.norm(q[:2] / q[2] - xy))
+    return errors
+
+
+def _refine_point(point0, observations):
+    def residuals(p):
+        hom = np.r_[p, 1.0]
+        out = np.empty(2 * len(observations), dtype=float)
+        for i, (P, xy, _) in enumerate(observations):
+            q = P @ hom
+            if abs(q[2]) < 1e-12:
+                out[2*i:2*i+2] = 1e6
+            else:
+                out[2*i:2*i+2] = q[:2] / q[2] - xy
+        return out
+    return least_squares(residuals, point0, method="lm", max_nfev=30).x
+
+
+def _check_geometry(point, inliers, max_error_px, min_baseline_m):
+    if len(inliers) < 3:
+        raise ValueError("Need at least three views")
+    centers = np.array([c for _, _, c in inliers])
+    if np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
+        raise ValueError("Insufficient camera baseline")
+    errors = _reprojection_errors(point, inliers)
+    if not np.all(np.isfinite(errors)):
+        raise ValueError("Point behind camera")
+    if float(np.max(errors)) > max_error_px:
+        raise ValueError("Excessive reprojection error")
+    rays = point - centers
+    norms = np.linalg.norm(rays, axis=1)
+    if np.any(norms < 1e-9):
+        raise ValueError("Degenerate ray geometry")
+    rays /= norms[:, None]
+    parallax = np.degrees(np.arccos(np.clip(np.min(rays @ rays.T), -1, 1)))
+    if parallax < 2:
+        raise ValueError("Insufficient angular parallax")
+    return float(np.max(errors))
+
+
+def _baseline_pairs(centers, min_baseline_m, max_pairs=256):
+    pairs = [(i, j) for i, j in combinations(range(len(centers)), 2)
+             if np.linalg.norm(centers[i] - centers[j]) >= min_baseline_m]
+    if len(pairs) > max_pairs:
+        idx = np.linspace(0, len(pairs) - 1, max_pairs, dtype=int)
+        pairs = [pairs[k] for k in idx]
+    return pairs
+
+
 def triangulate(observations, max_error_px=3.0, min_baseline_m=0.08):
     """Each observation is (3x4 projection, pixel xy, camera center xyz).
 
-    Require positive depth, spatial baseline and bounded reprojection error.
-    Strict rejection rather than optimistic recovery from bad observations.
+    Uses pair-seeded consensus to reject isolated motion/VIO outliers while
+    strictly requiring >=3 consistent views, baseline, positive depth, and parallax.
     """
     if len(observations) < 3:
         raise ValueError("Need at least three views")
     centers = np.array([c for _, _, c in observations])
     if np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
         raise ValueError("Insufficient camera baseline")
-    A = []
-    for P, (x, y), _ in observations:
-        for row in (x * P[2] - P[0], y * P[2] - P[1]):
-            A.append(row / np.linalg.norm(row))
-    _, _, vt = np.linalg.svd(A, full_matrices=False)
-    h = vt[-1]
-    if abs(h[3]) < 1e-10:
-        raise ValueError("Point at infinity")
-    point = h[:3] / h[3]
-    errors = []
-    for P, xy, _ in observations:
-        q = P @ np.r_[point, 1.]
-        if q[2] <= 0:
-            raise ValueError("Point behind camera")
-        errors.append(float(np.linalg.norm(q[:2] / q[2] - xy)))
-    if max(errors) > max_error_px:
+    if len(observations) == 3:
+        pt = _dlt(observations)
+        if pt is None:
+            raise ValueError("Point at infinity")
+        pt = _refine_point(pt, observations)
+        return pt, _check_geometry(pt, observations, max_error_px, min_baseline_m)
+    pairs = _baseline_pairs(centers, min_baseline_m)
+    best_mask, best_score = None, None
+    for i, j in pairs:
+        pt = _dlt([observations[i], observations[j]])
+        if pt is None:
+            continue
+        errors = _reprojection_errors(pt, observations)
+        mask = errors <= max_error_px
+        score = (int(mask.sum()), -float(np.sum(np.minimum(errors, max_error_px) ** 2)))
+        if best_score is None or score > best_score:
+            best_score, best_mask = score, mask
+    if best_mask is None or int(best_mask.sum()) < 3:
         raise ValueError("Excessive reprojection error")
-    rays = point - centers
-    rays /= np.linalg.norm(rays, axis=1)[:, None]
-    parallax = np.degrees(np.arccos(np.clip(np.min(rays @ rays.T), -1, 1)))
-    if parallax < 2:
-        raise ValueError("Insufficient angular parallax")
-    return point, max(errors)
+    inliers = [observations[k] for k in np.flatnonzero(best_mask)]
+    for _ in range(5):
+        pt = _dlt(inliers)
+        if pt is None:
+            raise ValueError("Point at infinity")
+        pt = _refine_point(pt, inliers)
+        errors = _reprojection_errors(pt, inliers)
+        keep = errors <= max_error_px
+        if int(keep.sum()) < 3:
+            raise ValueError("Excessive reprojection error")
+        if keep.all():
+            break
+        inliers = [inliers[k] for k in np.flatnonzero(keep)]
+    max_err = _check_geometry(pt, inliers, max_error_px, min_baseline_m)
+    return pt, max_err
 
 
-def estimate_tag(views, size_m, max_views=60):
+def estimate_tag(views, size_m, max_views=60, max_error_px=3.0, min_baseline_m=0.08):
     if not np.isfinite(size_m) or size_m <= 0:
         raise ValueError("Invalid measured tag size")
+    total_views = len(views)
+    if total_views < 3:
+        raise ValueError("Need at least three views")
     # Cap quadratic baseline checks and retain samples across the trajectory.
-    if len(views) > max_views:
-        views = [views[i] for i in np.linspace(0, len(views)-1, max_views, dtype=int)]
-    corners, errors = [], []
-    for i in range(4):
-        p, e = triangulate([(P, xy[i], center) for P, xy, center in views])
-        corners.append(p)
-        errors.append(e)
+    if total_views > max_views:
+        views = [views[i] for i in np.linspace(0, total_views - 1, max_views, dtype=int)]
+    centers = np.array([c for _, _, c in views])
+    if np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
+        raise ValueError("Insufficient camera baseline")
+    if len(views) == 3:
+        inliers = views
+    else:
+        pairs = _baseline_pairs(centers, min_baseline_m)
+        best_mask, best_score = None, None
+        for i, j in pairs:
+            pts = [_dlt([(views[i][0], views[i][1][k], views[i][2]),
+                         (views[j][0], views[j][1][k], views[j][2])]) for k in range(4)]
+            if any(p is None for p in pts):
+                continue
+            pts_arr = np.array(pts)
+            pair_edges = np.linalg.norm(pts_arr - np.roll(pts_arr, 1, axis=0), axis=1)
+            size_ok = int(np.max(np.abs(pair_edges - size_m)) <= max(0.01, size_m * 0.20))
+            corner_errs = np.stack([
+                _reprojection_errors(pts[k], [(P, xy[k], c) for P, xy, c in views])
+                for k in range(4)
+            ])
+            worst_per_view = np.max(corner_errs, axis=0)
+            mask = worst_per_view <= max_error_px
+            score = (size_ok, int(mask.sum()), -float(np.sum(np.minimum(worst_per_view, max_error_px) ** 2)))
+            if best_score is None or score > best_score:
+                best_score, best_mask = score, mask
+        if best_mask is None or int(best_mask.sum()) < 3:
+            raise ValueError("Excessive reprojection error")
+        inliers = [views[k] for k in np.flatnonzero(best_mask)]
+    for _ in range(5):
+        corners, corner_errs = [], []
+        for k in range(4):
+            obs_k = [(P, xy[k], c) for P, xy, c in inliers]
+            pt = _dlt(obs_k)
+            if pt is None:
+                raise ValueError("Point at infinity")
+            pt = _refine_point(pt, obs_k)
+            corners.append(pt)
+            corner_errs.append(_reprojection_errors(pt, obs_k))
+        if len(views) == 3:
+            break
+        keep = np.max(np.stack(corner_errs), axis=0) <= max_error_px
+        if int(keep.sum()) < 3:
+            raise ValueError("Excessive reprojection error")
+        if keep.all():
+            break
+        inliers = [inliers[k] for k in np.flatnonzero(keep)]
+    errors = [_check_geometry(corners[k], [(P, xy[k], c) for P, xy, c in inliers],
+                              max_error_px, min_baseline_m) for k in range(4)]
     corners = np.array(corners)
     edges = np.linalg.norm(corners - np.roll(corners, 1, axis=0), axis=1)
     if np.max(np.abs(edges - size_m)) > max(0.005, size_m * 0.10):
@@ -82,7 +215,8 @@ def estimate_tag(views, size_m, max_views=60):
     diagonals = np.linalg.norm(corners[:2] - corners[2:], axis=1)
     if np.max(np.abs(diagonals - size_m * np.sqrt(2))) > max(0.007, size_m * 0.14):
         raise ValueError("Invalid marker diagonal")
-    return corners.tolist(), {"views": len(views), "max_reprojection_px": max(errors),
+    return corners.tolist(), {"views": len(inliers), "total_views": total_views,
+                               "max_reprojection_px": max(errors),
                                "edge_lengths_m": edges.tolist()}
 
 
@@ -100,7 +234,11 @@ def extract(root, registry):
             raise ValueError("Duplicate or invalid registry ID")
         # No nominal-size substitution: operator must measure printed labels.
         sizes[tag] = entry.get("measured_size_m")
-    detector = cv2.aruco.ArucoDetector(dictionary())
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
+    detector = cv2.aruco.ArucoDetector(dictionary(), params)
+    cal = load_calibration(root)
+    use_dist = has_distortion(cal)
     observations = {}
     rejected_frames = []
     frame_count = 0
@@ -113,6 +251,13 @@ def extract(root, registry):
                 raise ValueError("Non-monotonic timestamp")
             P = projection(meta["intrinsics"], meta["T_arkit_camera"])
             center = np.asarray(meta["T_arkit_camera"], float)[:3, 3]
+            tags_path = folder / "apriltags.json"
+            if tags_path.is_file() and not tags_path.is_symlink():
+                native_ids = {int(d["id"]) for d in json.loads(tags_path.read_text()).get("detections", [])}
+                if not any(tag in sizes for tag in native_ids):
+                    previous_timestamp = timestamp
+                    frame_count += 1
+                    continue
             image = cv2.imread(str(folder / "rgb.jpg"), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
             if image is None or image.shape != (meta["rgb_height"], meta["rgb_width"]):
                 raise ValueError("Image/calibration dimension mismatch")
@@ -124,7 +269,10 @@ def extract(root, registry):
             ids = ids.ravel().tolist()
             for xy, tag in zip(corners, ids):
                 if tag in sizes and ids.count(tag) == 1:
-                    observations.setdefault(tag, []).append((P, xy.reshape(4, 2), center))
+                    pts = xy.reshape(4, 2)
+                    if use_dist:
+                        pts = undistort_pixels(pts, meta["intrinsics"], cal["distortion"])
+                    observations.setdefault(tag, []).append((P, pts, center))
         except (ValueError, KeyError, OSError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
             rejected_frames.append({"frame": folder.name, "reason": str(exc)})
     result = {"units": "m", "family": "tag36h11", "session_id": manifest["session_id"],

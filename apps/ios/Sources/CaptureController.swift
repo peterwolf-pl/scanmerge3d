@@ -3,6 +3,7 @@ import Combine
 import CoreImage
 import CoreVideo
 import Foundation
+import ImageIO
 import UIKit
 import simd
 
@@ -41,6 +42,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var coverageCapped = false
     @Published private(set) var observedFloorCells: Set<FloorCell> = []
     @Published private(set) var tagCounts: [Int: Int] = [:]
+    @Published private(set) var baselineReadyTags = 0
+    private var tagPositions: [Int: [SIMD3<Float>]] = [:]
+    private var normalTrackingFrames = 0
     private var policy = CapturePolicy()
     private var lastPose: simd_float4x4?
     private var motionPose: simd_float4x4?
@@ -87,6 +91,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             floorCells = []
             observedFloorCells = []
             tagCounts = [:]
+            baselineReadyTags = 0
+            tagPositions = [:]
+            normalTrackingFrames = 0
             guidance = "Move slowly and capture shared tags"
             visibleTags = []
             seenTags = []
@@ -114,10 +121,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         finishing = true
         stopReason = reason
         session.pause()
-        if !busy { finalize() }
+        if !busy { finalizeSession() }
     }
 
-    private func finalize() {
+    private func finalizeSession() {
         guard let root, var info = manifest else {
             finishing = false
             return
@@ -138,18 +145,28 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard active, let root else { return }
         switch frame.camera.trackingState {
-        case .normal: tracking = "Normal"
+        case .normal:
+            tracking = "Normal"
+            normalTrackingFrames += 1
         case .limited(let reason):
             tracking = "Limited: \(reason)"
+            normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         case .notAvailable:
             tracking = "Unavailable"
+            normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         @unknown default:
             tracking = "Unknown"
+            normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
+            return
+        }
+        guard normalTrackingFrames >= 3 else {
+            guidance = "Stabilizing ARKit tracking..."
+            motionPose = frame.camera.transform; motionTimestamp = frame.timestamp
             return
         }
         let pose = frame.camera.transform
@@ -196,9 +213,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             guard let self else { return }
             let result: Result<CaptureResult?, Error> = Result {
                 let sharpness = try imageSharpness(frame.capturedImage)
-                guard capturedPolicy.accepts(sharpness: sharpness) else { return nil }
+                let tags = try self.detector.detect(frame.capturedImage)
+                guard capturedPolicy.accepts(sharpness: sharpness, tagsDetected: tags.detections.count) else { return nil }
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
-                return try self.persist(frame: frame, root: segment, index: index,
+                return try self.persist(frame: frame, tags: tags, root: segment, index: index,
                                         sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
                                         mode: capturedPolicy.mode.rawValue)
             }
@@ -212,7 +230,21 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                         self.lastPose = pose
                         self.visibleTags = saved.ids
                         self.seenTags.formUnion(saved.ids)
-                        for id in saved.ids { self.tagCounts[id, default: 0] += 1 }
+                        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+                        for id in saved.ids {
+                            self.tagCounts[id, default: 0] += 1
+                            self.tagPositions[id, default: []].append(camPos)
+                        }
+                        self.baselineReadyTags = self.tagPositions.values.filter { pts in
+                            guard pts.count >= 3 else { return false }
+                            var maxD: Float = 0
+                            for i in 0..<pts.count {
+                                for j in (i+1)..<pts.count {
+                                    maxD = max(maxD, simd_distance(pts[i], pts[j]))
+                                }
+                            }
+                            return maxD >= 0.12
+                        }.count
                         for cell in saved.cells {
                             if self.surfaceCells.count >= self.cellLimit {
                                 self.coverageCapped = true; break
@@ -231,7 +263,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                     self.stopReason = "error: " + error.localizedDescription
                     if self.active { self.stop(reason: self.stopReason) }
                 }
-                if self.finishing { self.finalize() }
+                if self.finishing { self.finalizeSession() }
             }
         }
     }
@@ -241,7 +273,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         stop(reason: "error: " + error.localizedDescription)
     }
 
-    private func persist(frame: ARFrame, root: URL, index: Int, sharpness: Double,
+    private func persist(frame: ARFrame, tags: NativeTagFrame, root: URL, index: Int, sharpness: Double,
                          speed: Double, angularSpeed: Double, mode: String) throws -> CaptureResult {
         let name = String(format: "frame_%08d", index)
         let staging = root.appendingPathComponent("." + name + ".tmp", isDirectory: true)
@@ -250,12 +282,11 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
         let rgb = frame.capturedImage
-        let tags = try detector.detect(rgb)
         try Self.writeJSON(tags, to: staging.appendingPathComponent("apriltags.json"))
         let image = CIImage(cvPixelBuffer: rgb)
         guard let color = CGColorSpace(name: CGColorSpace.sRGB),
               let jpeg = context.jpegRepresentation(of: image, colorSpace: color,
-                  options: [CIImageRepresentationOption.lossyCompressionQuality: 0.98]) else {
+                  options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.98]) else {
             throw CaptureError.encoding
         }
         try jpeg.write(to: staging.appendingPathComponent("rgb.jpg"), options: .atomic)

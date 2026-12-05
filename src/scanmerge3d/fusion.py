@@ -60,34 +60,72 @@ class Volume:
         h,w=depth.shape
         if min(w,h,w_rgb,h_rgb)<=0:
             raise ValueError("Invalid dimensions")
-        val=self.values.ravel()
-        weight=self.weights.ravel()
-        n=val.size
-        for start in range(0,n,chunk):
-            ids=np.arange(start,min(start+chunk,n))
-            xyz=(np.stack(np.unravel_index(ids,self.shape),axis=1)+self.grid_start)*self.voxel+self.grid_origin
-            q=xyz@P[:,:3].T+P[:,3]
-            z=q[:,2]
-            front=np.isfinite(q).all(axis=1)&(z>.15)&(z<=5+self.trunc)
-            if not np.any(front): continue
-            ids,q,z=ids[front],q[front],z[front]
-            u=(q[:,0]/z+.5)*w/w_rgb-.5
-            v=(q[:,1]/z+.5)*h/h_rgb-.5
+        nx,ny,nz=self.shape
+        # Quick conservative frustum check on the 8 volume corners.
+        lo=self.lower
+        hi=self.grid_origin+(self.grid_start+np.asarray(self.shape)-1)*self.voxel
+        c0=np.array([[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[lo[0],hi[1],lo[2]],[hi[0],hi[1],lo[2]],
+                     [lo[0],lo[1],hi[2]],[hi[0],lo[1],hi[2]],[lo[0],hi[1],hi[2]],[hi[0],hi[1],hi[2]]])
+        qc=c0@P[:,:3].T+P[:,3]
+        cx,cy,cz=qc.T
+        if np.max(cz)<=.15 or np.min(cz)>5+self.trunc:
+            self.frames+=1
+            return
+        if (np.max(cx+.5*cz)<-1e-7 or np.max((w_rgb-.5)*cz-cx)<-1e-7
+                or np.max(cy+.5*cz)<-1e-7 or np.max((h_rgb-.5)*cz-cy)<-1e-7):
+            self.frames+=1
+            return
+        xs=(np.arange(nx)+self.grid_start[0])*self.voxel+self.grid_origin[0]
+        ys=(np.arange(ny)+self.grid_start[1])*self.voxel+self.grid_origin[1]
+        zs=(np.arange(nz)+self.grid_start[2])*self.voxel+self.grid_origin[2]
+        # Precompute separable axis projections: O(nx+ny+nz) instead of unravel_index.
+        px=xs[:,None]*P[:,0]; py=ys[:,None]*P[:,1]; pz=zs[:,None]*P[:,2]+P[:,3]
+        pyz_x=(py[:,None,0]+pz[None,:,0])
+        pyz_y=(py[:,None,1]+pz[None,:,1])
+        pyz_z=(py[:,None,2]+pz[None,:,2])
+        pad_d=np.pad(depth,1,mode="edge")
+        jump=np.maximum.reduce([
+            np.abs(pad_d[1:-1,1:-1]-pad_d[:-2,1:-1]),
+            np.abs(pad_d[1:-1,1:-1]-pad_d[2:,1:-1]),
+            np.abs(pad_d[1:-1,1:-1]-pad_d[1:-1,:-2]),
+            np.abs(pad_d[1:-1,1:-1]-pad_d[1:-1,2:]),
+        ])
+        valid_px=np.isfinite(depth)&(depth>=.15)&(depth<=5)&(confidence>=min_confidence)&(confidence<=2)&(jump<=np.maximum(.06,.04*depth))
+        sx=w/w_rgb; sy=h/h_rgb
+        z_max=5.+self.trunc
+        slab=max(1,chunk//max(1,ny*nz))
+        for x0 in range(0,nx,slab):
+            x1=min(x0+slab,nx)
+            qz=px[x0:x1,None,None,2]+pyz_z[None,:,:]
+            front=np.isfinite(qz)&(qz>.15)&(qz<=z_max)
+            if not np.any(front):
+                continue
+            ii,jj,kk=np.nonzero(front)
+            z=qz[ii,jj,kk]
+            xi=x0+ii
+            qx=px[xi,0]+pyz_x[jj,kk]
+            qy=px[xi,1]+pyz_y[jj,kk]
+            u=(qx/z+.5)*sx-.5
+            v=(qy/z+.5)*sy-.5
             inside=(u>=-.5)&(u<w-.5)&(v>=-.5)&(v<h-.5)
-            if not np.any(inside): continue
-            ids,z=ids[inside],z[inside]
-            u=np.floor(u[inside]+.5).astype(int);v=np.floor(v[inside]+.5).astype(int)
-            d=depth[v,u];c=confidence[v,u]
+            if not np.any(inside):
+                continue
+            xi,jj,kk,z=xi[inside],jj[inside],kk[inside],z[inside]
+            ui=np.floor(u[inside]+.5).astype(int)
+            vi=np.floor(v[inside]+.5).astype(int)
+            d=depth[vi,ui]; c=confidence[vi,ui]
             sdf=d-z
-            good=np.isfinite(d)&(d>=.15)&(d<=5)&(c>=min_confidence)&(c<=2)&(sdf>=-self.trunc)
-            ids,sdf,c=ids[good],sdf[good],c[good]
-            if not len(ids): continue
+            good=valid_px[vi,ui]&(sdf>=-self.trunc)
+            if not np.any(good):
+                continue
+            xi,jj,kk,sdf,c,d_good=xi[good],jj[good],kk[good],sdf[good],c[good],d[good]
             obs=np.clip(sdf/self.trunc,-1,1)
-            # Confidence weighting only; no fabricated depth or upsampled detail.
-            add=np.choose(c.astype(int),[.25,.5,1.]).astype(np.float32)
-            old=weight[ids]
-            val[ids]=(val[ids]*old+obs*add)/(old+add)
-            weight[ids]=old+add
+            # Confidence + range weighting; close high-confidence scans dominate far LiDAR passes.
+            range_w=np.clip(1.5/np.maximum(d_good,1.),.35,1.)
+            add=(np.choose(c.astype(int),[.25,.5,1.])*range_w).astype(np.float32)
+            old=self.weights[xi,jj,kk]
+            self.values[xi,jj,kk]=(self.values[xi,jj,kk]*old+obs*add)/(old+add)
+            self.weights[xi,jj,kk]=old+add
         self.frames+=1
 
     def mesh(self, min_weight=2., grid_coordinates=False):

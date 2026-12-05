@@ -38,7 +38,7 @@ def read_mesh(path):
         return v,faces['indices']
 
 
-def write_glb(path,vertices,faces,origin,colors=None):
+def write_glb(path,vertices,faces,origin,colors=None,uvs=None,texture_png=None):
     vertices,faces,origin=np.asarray(vertices),np.asarray(faces),np.asarray(origin,float)
     if vertices.ndim!=2 or vertices.shape[1]!=3 or not len(vertices) or not np.isfinite(vertices).all():
         raise ValueError('Invalid vertices')
@@ -59,27 +59,65 @@ def write_glb(path,vertices,faces,origin,colors=None):
          'accessors':[{'bufferView':0,'componentType':5126,'count':len(local),'type':'VEC3',
                        'min':local.min(0).tolist(),'max':local.max(0).tolist()},
                       {'bufferView':1,'componentType':5125,'count':len(idx),'type':'SCALAR'}]}
-    color_bytes=b''
+    extra_chunks=[]
+    offset=vbytes+ibytes
     if colors is not None:
         # glTF COLOR_0 is linear RGB; normalized RGBA8 keeps buffer alignment.
         colors=np.asarray(colors)
         if colors.shape!=(len(local),4) or colors.dtype!=np.uint8:
             raise ValueError('Expected linear RGBA8 per vertex')
         color_bytes=colors.tobytes()
-        doc['bufferViews'].append({'buffer':0,'byteOffset':vbytes+ibytes,'byteLength':len(color_bytes),'target':34962})
-        doc['accessors'].append({'bufferView':2,'componentType':5121,'normalized':True,'count':len(local),'type':'VEC4'})
-        doc['meshes'][0]['primitives'][0]['attributes']['COLOR_0']=2
+        bv_idx=len(doc['bufferViews'])
+        acc_idx=len(doc['accessors'])
+        doc['bufferViews'].append({'buffer':0,'byteOffset':offset,'byteLength':len(color_bytes),'target':34962})
+        doc['accessors'].append({'bufferView':bv_idx,'componentType':5121,'normalized':True,'count':len(local),'type':'VEC4'})
+        doc['meshes'][0]['primitives'][0]['attributes']['COLOR_0']=acc_idx
         doc['materials'][0]['pbrMetallicRoughness']['baseColorFactor']=[1.,1.,1.,1.]
-        doc['buffers'][0]['byteLength']+=len(color_bytes)
+        extra_chunks.append(color_bytes)
+        offset+=len(color_bytes)
+    if uvs is not None or texture_png is not None:
+        if uvs is None or texture_png is None:
+            raise ValueError('Provide both uvs and texture_png for textured GLB')
+        uv_arr=np.asarray(uvs,dtype='<f4')
+        if uv_arr.shape!=(len(local),2) or not np.isfinite(uv_arr).all():
+            raise ValueError('Expected finite Nx2 UV coordinates')
+        png_bytes=bytes(texture_png)
+        if not png_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ValueError('Expected PNG texture payload')
+        uv_bytes=uv_arr.tobytes()
+        uv_bv=len(doc['bufferViews'])
+        uv_acc=len(doc['accessors'])
+        doc['bufferViews'].append({'buffer':0,'byteOffset':offset,'byteLength':len(uv_bytes),'target':34962})
+        doc['accessors'].append({'bufferView':uv_bv,'componentType':5126,'count':len(local),'type':'VEC2',
+                                 'min':uv_arr.min(0).tolist(),'max':uv_arr.max(0).tolist()})
+        doc['meshes'][0]['primitives'][0]['attributes']['TEXCOORD_0']=uv_acc
+        extra_chunks.append(uv_bytes)
+        offset+=len(uv_bytes)
+        img_bv=len(doc['bufferViews'])
+        doc['bufferViews'].append({'buffer':0,'byteOffset':offset,'byteLength':len(png_bytes)})
+        doc['images']=[{'bufferView':img_bv,'mimeType':'image/png'}]
+        doc['samplers']=[{'magFilter':9729,'minFilter':9987,'wrapS':33071,'wrapT':33071}]
+        doc['textures']=[{'sampler':0,'source':0}]
+        doc['materials'][0]['pbrMetallicRoughness']['baseColorTexture']={'index':0}
+        doc['materials'][0]['pbrMetallicRoughness']['baseColorFactor']=[1.,1.,1.,1.]
+        extra_chunks.append(png_bytes)
+        offset+=len(png_bytes)
+    bin_pad=b'\x00'*((-offset)%4)
+    if bin_pad:
+        extra_chunks.append(bin_pad)
+        offset+=len(bin_pad)
+    doc['buffers'][0]['byteLength']=offset
     data=json.dumps(doc,separators=(',',':'),allow_nan=False).encode('utf-8')
     data+=b' '*((-len(data))%4)
-    total=12+8+len(data)+8+vbytes+ibytes+len(color_bytes)
+    total=12+8+len(data)+8+offset
     if total>=2**32: raise ValueError('GLB exceeds 32-bit container size')
     with Path(path).open('xb') as f:
         f.write(struct.pack('<4sII',b'glTF',2,total))
         f.write(struct.pack('<I4s',len(data),b'JSON'));f.write(data)
-        f.write(struct.pack('<I4s',vbytes+ibytes+len(color_bytes),b'BIN\0'))
-        f.write(local.tobytes());f.write(idx.tobytes());f.write(color_bytes)
+        f.write(struct.pack('<I4s',offset,b'BIN\0'))
+        f.write(local.tobytes());f.write(idx.tobytes())
+        for chunk in extra_chunks:
+            f.write(chunk)
 
 
 def export(source,output,building='',floor='',room=''):

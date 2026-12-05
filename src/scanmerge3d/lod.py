@@ -51,7 +51,25 @@ def simplify(vertices, faces, bounds, spacing):
     return merged[used],remap.reshape(-1,3),displacement
 
 
-def export_lod(source,output,building="",floor="",room=""):
+def _base_tile_lookup(base_scene, base_tiles):
+    if not base_scene or not base_tiles:
+        return {}
+    bs, bt = Path(base_scene).resolve(), Path(base_tiles).resolve()
+    s_json, t_json = bs / "scene.json", bt / "tileset.json"
+    if not s_json.is_file() or not t_json.is_file():
+        return {}
+    sdata = json.loads(s_json.read_text())
+    tdata = json.loads(t_json.read_text())
+    scene_tiles = {t["id"]: t for t in sdata.get("tiles", [])}
+    out = {}
+    for t in tdata.get("tiles", []):
+        if t.get("state") == "mesh" and t["id"] in scene_tiles:
+            key = (tuple(np.rint(np.asarray(t["bounds_m"], float).ravel() * 10000).astype(int)), t["sha256"])
+            out[key] = (bs, scene_tiles[t["id"]])
+    return out
+
+
+def export_lod(source,output,building="",floor="",room="",base_scene=None,base_tiles=None):
     source,output=Path(source).resolve(),Path(output).resolve()
     if output.exists() or source==output or source in output.parents:
         raise ValueError("Use a new scene directory outside source tiles")
@@ -60,6 +78,7 @@ def export_lod(source,output,building="",floor="",room=""):
         raise ValueError("Expected complete ScanMerge tileset")
     voxel=float(data["voxel_m"])
     if not .003<=voxel<=.2: raise ValueError("Invalid source voxel size")
+    reusable = _base_tile_lookup(base_scene, base_tiles)
     output.parent.mkdir(parents=True,exist_ok=True)
     stage=output.parent/("."+output.name+"-"+uuid4().hex); stage.mkdir()
     records=[];seen=set()
@@ -72,6 +91,22 @@ def export_lod(source,output,building="",floor="",room=""):
             if t["state"]!="mesh": raise ValueError("Invalid tile state")
             p=source/ident/"mesh.ply"
             if t["uri"]!=ident+"/mesh.ply" or sha(p)!=t["sha256"]: raise ValueError("Tile checksum mismatch")
+            bkey = (tuple(np.rint(np.asarray(t["bounds_m"], float).ravel() * 10000).astype(int)), t["sha256"])
+            if bkey in reusable:
+                bs, bt_rec = reusable[bkey]
+                levels = []
+                copied_ok = True
+                for lv in bt_rec["levels"]:
+                    src_glb = bs / lv["uri"]
+                    if not src_glb.is_file() or sha(src_glb) != lv["sha256"]:
+                        copied_ok = False
+                        break
+                    dest = stage / f"{ident}-lod{lv['level']}.glb"
+                    shutil.copyfile(src_glb, dest)
+                    levels.append({**lv, "uri": dest.name})
+                if copied_ok and levels:
+                    records.append({"id": ident, "bounds_m": bt_rec["bounds_m"], "levels": levels})
+                    continue
             v,f=read_mesh(p)
             if len(v)!=t["vertices"] or len(f)!=t["triangles"]: raise ValueError("Tile counts mismatch")
             bounds=np.asarray(t["bounds_m"],float)

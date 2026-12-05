@@ -57,7 +57,7 @@ struct CaptureView: View {
                 Text("Observed 25 cm cells: " + String(capture.coveredCells) + (capture.coverageCapped ? " (cap)" : ""))
                     .font(.caption2)
             }
-            Text("Tags in ≥3 saved frames: " + String(capture.tagCounts.values.filter { $0 >= 3 }.count) + " (not verified shared tags)")
+            Text("Baseline-ready tags (≥3 views & ≥12 cm): \(capture.baselineReadyTags) | ≥3 frames: \(capture.tagCounts.values.filter { $0 >= 3 }.count)")
                 .font(.caption2)
             Text(capture.status).font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -10,10 +10,10 @@ struct NativeTag: Codable {
 }
 
 struct NativeTagFrame: Codable {
-    let schema_version = 1
-    let family = "tag36h11"
-    let detector = "AprilTag 3.4.5"
-    let corner_order = "apriltag_native_p0_p1_p2_p3"
+    var schema_version = 1
+    var family = "tag36h11"
+    var detector = "AprilTag 3.4.5"
+    var corner_order = "apriltag_native_p0_p1_p2_p3"
     let image_width: Int
     let image_height: Int
     let detections: [NativeTag]

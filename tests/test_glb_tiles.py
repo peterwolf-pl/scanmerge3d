@@ -27,3 +27,27 @@ def test_export_catalogue(tmp_path):
     assert sum(t.get('triangles',0) for t in result['tiles'])==r['triangles']
     assert len(list(out.glob('*.glb')))==4
     with pytest.raises(ValueError,match='new output'):export(tiles,out)
+
+def test_textured_glb_payload(tmp_path):
+    import cv2
+    p=tmp_path/'tex.glb'
+    v=np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]])
+    f=np.array([[0,1,2]])
+    uv=np.array([[0.,0.],[1.,0.],[0.,1.]],dtype=np.float32)
+    img=np.full((8,8,3),200,dtype=np.uint8)
+    ok,png=cv2.imencode('.png',img)
+    assert ok
+    write_glb(p,v,f,[0.,0.,0.],uvs=uv,texture_png=png.tobytes())
+    b=p.read_bytes()
+    magic,version,size=struct.unpack_from('<4sII',b)
+    assert (magic,version,size)==(b'glTF',2,len(b))
+    assert len(b)%4==0
+    n,_=struct.unpack_from('<I4s',b,12)
+    doc=json.loads(b[20:20+n])
+    prim=doc['meshes'][0]['primitives'][0]
+    assert 'TEXCOORD_0' in prim['attributes']
+    assert doc['images'][0]['mimeType']=='image/png'
+    assert doc['materials'][0]['pbrMetallicRoughness']['baseColorTexture']=={'index':0}
+    bv=doc['bufferViews'][doc['images'][0]['bufferView']]
+    bin_off=20+n+8
+    assert b[bin_off+bv['byteOffset']:bin_off+bv['byteOffset']+bv['byteLength']]==png.tobytes()
