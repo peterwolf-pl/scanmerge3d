@@ -248,5 +248,83 @@ let detCount2 = detBuf.withUnsafeMutableBufferPointer { sm_tag_detect(bridge, $0
 precondition(detCount2 == detCount1)
 let badStride = luma.withUnsafeBufferPointer { sm_tag_copy_luma(bridge, $0.baseAddress!, 64, 48, 32) }
 precondition(badStride == -1)
+precondition(sm_tag_configure(bridge, 1.5, 0) == 0)
+precondition(sm_tag_configure(bridge, 0.5, 0) == -1) // invalid decimate
+precondition(sm_tag_configure(bridge, 2.0, 5) == -1) // invalid hamming
 #endif
 print(String(format: "Phase 1.3 checks passed: readiness, gate, throttle, AprilTag C reuse (5k frames in %.2f ms)", elapsedMs))
+
+// Phase 2: CaptureSettings presets, validation, profile store, export/import, reset & policy wiring
+let builtIns = CaptureProfile.builtInProfiles()
+precondition(builtIns.count == 5)
+let byPreset = Dictionary(uniqueKeysWithValues: builtIns.map { ($0.preset, $0.settings) })
+precondition(byPreset[.building]!.camera.minimumFrameIntervalMs == 500)
+precondition(byPreset[.building]!.camera.translationThresholdMm == 100)
+precondition(byPreset[.building]!.camera.rotationThresholdDeg == 10)
+precondition(byPreset[.building]!.camera.maximumSpeedMps == 0.60)
+precondition(byPreset[.building]!.camera.maximumAngularSpeedDegPerSec == 45)
+precondition(byPreset[.building]!.camera.stationaryFrameIntervalSec == 2.0)
+precondition(byPreset[.building]!.reconstruction.voxelSizeMm == 40)
+precondition(byPreset[.building]!.reconstruction.textureAtlasSize == 1024)
+precondition(byPreset[.building]!.reconstruction.frameStep == 3)
+
+precondition(byPreset[.room]!.camera.minimumFrameIntervalMs == 250)
+precondition(byPreset[.room]!.camera.translationThresholdMm == 40)
+precondition(byPreset[.room]!.camera.maximumSpeedMps == 0.35)
+precondition(byPreset[.room]!.reconstruction.voxelSizeMm == 20)
+precondition(byPreset[.room]!.reconstruction.textureAtlasSize == 2048)
+
+precondition(byPreset[.machine]!.camera.translationThresholdMm == 25)
+precondition(byPreset[.machine]!.camera.maximumSpeedMps == 0.15)
+precondition(byPreset[.machine]!.reconstruction.voxelSizeMm == 10)
+precondition(byPreset[.detail]!.camera.translationThresholdMm == 15)
+precondition(byPreset[.detail]!.camera.maximumSpeedMps == 0.10)
+precondition(byPreset[.detail]!.reconstruction.voxelSizeMm == 5)
+precondition(byPreset[.detail]!.reconstruction.textureAtlasSize == 4096)
+precondition(byPreset[.detail]!.reconstruction.detailAccuracyNotice?.contains("sub-sensor") == true)
+
+for profile in builtIns { try profile.settings.validate() }
+
+var invalidDepth = CaptureSettings.default
+invalidDepth.lidar.minimumDepthM = 4.0
+invalidDepth.lidar.maximumDepthM = 2.0
+var failedValidation = false
+do { try invalidDepth.validate() } catch { failedValidation = true }
+precondition(failedValidation)
+
+var noDepthVariant = CaptureSettings.default
+noDepthVariant.lidar.recordRawDepth = false
+noDepthVariant.lidar.recordSmoothedDepth = false
+failedValidation = false
+do { try noDepthVariant.validate() } catch { failedValidation = true }
+precondition(failedValidation)
+
+let storeTmp = FileManager.default.temporaryDirectory.appendingPathComponent("sm_profiles_\(UUID().uuidString).json")
+let suiteName = "scanmerge.test.\(UUID().uuidString)"
+let suiteDefaults = UserDefaults(suiteName: suiteName)!
+defer {
+    try? FileManager.default.removeItem(at: storeTmp)
+    suiteDefaults.removePersistentDomain(forName: suiteName)
+}
+let store = CaptureProfileStore(userDefaults: suiteDefaults, storageKey: "k", fileURL: storeTmp)
+let dup = try store.duplicateProfile(id: store.activeProfile.id, named: "Workshop Machine")
+try store.renameProfile(id: dup.id, to: "Workshop Press")
+var edited = store.activeSettings
+edited.camera.translationThresholdMm = 30
+try store.updateActiveSettings(edited)
+let exported = try store.exportProfileData(id: dup.id)
+let reloadedStore = CaptureProfileStore(userDefaults: suiteDefaults, storageKey: "k", fileURL: storeTmp)
+precondition(reloadedStore.activeProfile.name == "Workshop Press")
+precondition(reloadedStore.activeSettings.camera.translationThresholdMm == 30)
+let imported = try reloadedStore.importProfile(from: exported)
+precondition(imported.name == "Workshop Press" && !imported.isBuiltIn)
+reloadedStore.resetProfileToDefault(id: imported.id)
+precondition(reloadedStore.activeSettings.camera.translationThresholdMm == 40) // Custom default = Room
+
+let machinePolicy = CapturePolicy(settings: byPreset[.machine]!, thermalSlowdownFactor: 2.0)
+precondition(machinePolicy.minimumInterval == 0.5)
+precondition(machinePolicy.minimumTranslation == 0.025)
+precondition(!machinePolicy.decide(elapsed: 0.4, translation: 0.03, rotation: 0, speed: 0.10, angularSpeed: 5, first: false).capture)
+precondition(machinePolicy.decide(elapsed: 0.5, translation: 0.03, rotation: 0, speed: 0.10, angularSpeed: 5, first: false).capture)
+precondition(CaptureSettings.parameterCatalog.count >= 20)
+print("Phase 2 checks passed: presets, validation, profile store, export/import, reset & policy wiring")

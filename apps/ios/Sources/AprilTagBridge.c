@@ -13,6 +13,7 @@ typedef struct {
     uint8_t *scratch;
     size_t scratch_capacity;
     int32_t width, height;
+    int32_t max_hamming;
 } sm_context;
 
 void *sm_tag_create(void) {
@@ -24,11 +25,21 @@ void *sm_tag_create(void) {
         sm_tag_destroy(ctx);
         return NULL;
     }
-    apriltag_detector_add_family_bits(ctx->detector, ctx->family, 1);
+    ctx->max_hamming = 1;
+    apriltag_detector_add_family_bits(ctx->detector, ctx->family, 2);
     ctx->detector->quad_decimate = 2.0;
     ctx->detector->nthreads = 2;
     ctx->detector->refine_edges = true;
     return ctx;
+}
+int32_t sm_tag_configure(void *handle, float quad_decimate, int32_t max_hamming) {
+    sm_context *ctx = handle;
+    if (!ctx || !ctx->detector) return -1;
+    if (!(quad_decimate >= 1.0f && quad_decimate <= 4.0f)) return -1;
+    if (max_hamming < 0 || max_hamming > 2) return -1;
+    ctx->detector->quad_decimate = quad_decimate;
+    ctx->max_hamming = max_hamming;
+    return 0;
 }
 void sm_tag_destroy(void *handle) {
     sm_context *ctx = handle;
@@ -70,20 +81,23 @@ int32_t sm_tag_detect(void *handle, double *records, int32_t capacity) {
     ctx->width = 0;
     zarray_t *detections = apriltag_detector_detect(ctx->detector, &im);
     if (!detections) return -1;
-    int n = zarray_size(detections);
-    if (n > capacity) {
-        apriltag_detections_destroy(detections);
-        return -2;
-    }
-    for (int i=0;i<n;i++) {
+    int total = zarray_size(detections);
+    int n = 0;
+    for (int i = 0; i < total; i++) {
         apriltag_detection_t *d = NULL;
-        zarray_get(detections,i,&d);
-        double *p = records + 13*i;
-        p[0]=d->id; p[1]=d->hamming; p[2]=d->decision_margin;
-        p[3]=d->c[0]; p[4]=d->c[1];
-        for (int j=0;j<4;j++) {
-            p[5+2*j]=d->p[j][0]; p[6+2*j]=d->p[j][1];
+        zarray_get(detections, i, &d);
+        if (!d || d->hamming > ctx->max_hamming) continue;
+        if (n >= capacity) {
+            apriltag_detections_destroy(detections);
+            return -2;
         }
+        double *p = records + 13 * n;
+        p[0] = d->id; p[1] = d->hamming; p[2] = d->decision_margin;
+        p[3] = d->c[0]; p[4] = d->c[1];
+        for (int j = 0; j < 4; j++) {
+            p[5 + 2 * j] = d->p[j][0]; p[6 + 2 * j] = d->p[j][1];
+        }
+        n++;
     }
     apriltag_detections_destroy(detections);
     return n;

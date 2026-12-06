@@ -24,7 +24,7 @@ from .layout import frame_directories
 MAX_FILE = 32 * 1024 * 1024
 MAX_FILES = 100000
 MAX_SESSION = 100 * 1024**3
-PATH = re.compile(r"(?:manifest\.json|(?:segment_\d{6}/)?frame_\d{8}/(?:rgb\.jpg|frame\.json|depth\.f32le|confidence\.u8|apriltags\.json))")
+PATH = re.compile(r"(?:manifest\.json|(?:segment_\d{6}/)?frame_\d{8}/(?:rgb\.jpg|frame\.json|depth\.f32le|confidence\.u8|smoothed_depth\.f32le|smoothed_confidence\.u8|apriltags\.json))")
 HASH = re.compile(r"[0-9a-f]{64}")
 
 class FileSpec(BaseModel):
@@ -199,7 +199,12 @@ def create_app(workspace,token):
                     prefix=folder.relative_to(payload).as_posix()
                     meta=json.loads((folder/"frame.json").read_text())
                     expected.update({prefix+"/frame.json",prefix+"/rgb.jpg"})
-                    for key,name in [("depth","depth.f32le"),("confidence","confidence.u8")]:
+                    for key,name in [
+                        ("depth","depth.f32le"),
+                        ("confidence","confidence.u8"),
+                        ("smoothed_depth","smoothed_depth.f32le"),
+                        ("smoothed_confidence","smoothed_confidence.u8"),
+                    ]:
                         raster=meta.get(key)
                         if raster is not None:
                             if raster.get("file")!=name:

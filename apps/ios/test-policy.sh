@@ -13,13 +13,13 @@ if [ -f Vendor/AprilTag/apriltag.c ]; then
     c_objs+=("$obj")
   done
   swiftc -O -import-objc-header Sources/AprilTagBridge.h \
-    Sources/CapturePolicy.swift Sources/CoverageProgress.swift Sources/ObjectOrbit.swift \
+    Sources/CapturePolicy.swift Sources/CaptureSettings.swift Sources/CoverageProgress.swift Sources/ObjectOrbit.swift \
     Sources/RoomGuidance.swift Sources/TagFrameScheduling.swift Sources/TagReadinessTracker.swift \
     PolicyTests/main.swift "${c_objs[@]}" -lm -lpthread -o "$tmp/check"
 else
   echo "Note: Vendor/AprilTag missing; skipping AprilTagBridge C checks (run apps/ios/prepare-apriltag.sh to enable)"
   swiftc -O -DSKIP_APRILTAG_C \
-    Sources/CapturePolicy.swift Sources/CoverageProgress.swift Sources/ObjectOrbit.swift \
+    Sources/CapturePolicy.swift Sources/CaptureSettings.swift Sources/CoverageProgress.swift Sources/ObjectOrbit.swift \
     Sources/RoomGuidance.swift Sources/TagFrameScheduling.swift Sources/TagReadinessTracker.swift \
     PolicyTests/main.swift -o "$tmp/check"
 fi

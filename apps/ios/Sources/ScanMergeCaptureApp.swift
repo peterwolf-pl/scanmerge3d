@@ -559,12 +559,24 @@ struct CaptureView: View {
 
     private var scanHUD: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("\(capture.tracking) • \(capture.frames) saved • \(capture.lidarAvailable ? "LiDAR" : "RGB only")")
+            Text("\(capture.activeProfile.name) • \(capture.tracking) • \(capture.frames) saved • \(capture.lidarAvailable ? "LiDAR" : "RGB only")")
                 .font(.caption.weight(.semibold))
             Text(capture.active ? capture.guidance : capture.status)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            if let est = capture.estimatedRemainingTimeText {
+                Text("Storage: \(est)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let warning = capture.qualityWarnings.first {
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
             if transfer.isSyncing || !transfer.pendingFolders.isEmpty || transfer.isConfigured {
                 Text("LAN sync: \(transfer.status)")
                     .font(.caption2)
@@ -652,35 +664,7 @@ struct CaptureView: View {
     }
 
     private var options: some View {
-        NavigationStack {
-            Form {
-                Section("Next scan") {
-                    TextField("Room / section", text: $label)
-                    Picker("Frame sampling", selection: $capture.mode) {
-                        ForEach(CapturePolicy.Mode.allCases) { mode in Text(mode.rawValue.capitalized).tag(mode) }
-                    }
-                }
-                .disabled(capture.active || capture.finishing)
-                Section("Capture details") {
-                    Text(capture.status)
-                    Text("Frames: \(capture.frames) | Segment: \(capture.segmentNumber)")
-                    Text("\(capture.tracking) • \(capture.guidance)")
-                    Text("Low-detail skips: \(capture.blurredFrames)")
-                    Text("AprilTag: " + (capture.visibleTags.isEmpty ? "None" : capture.visibleTags.map(String.init).joined(separator: ", ")) + " | Total: " + String(capture.seenTags.count))
-                    Text("Baseline-ready tags (≥3 views & ≥12 cm): \(capture.baselineReadyTags) | ≥3 frames: \(capture.tagCounts.values.filter { $0 >= 3 }.count)")
-                }
-                Section("Export") {
-                    Text("Files → On My iPhone → ScanMergeCapture. Keep every session independent.")
-                }
-            }
-            .navigationTitle("Scan options")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showOptions = false }
-                }
-            }
-        }
+        CaptureSettingsView(capture: capture, label: $label)
     }
 }
 

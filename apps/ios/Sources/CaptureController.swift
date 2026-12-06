@@ -24,6 +24,7 @@ private struct CaptureDisplayState: Equatable {
     var baselineReadyTags = 0
     var coveragePreview = CoverageProgress.Preview()
     var liveTagOverlays: [LiveAprilTagOverlay] = []
+    var qualityWarnings: [String] = []
 }
 
 /// Capture state and ARSession delegate callbacks are on main; coverage evidence stays on the writer.
@@ -59,18 +60,27 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var coveragePreview = CoverageProgress.Preview()
     @Published private(set) var tagCounts: [Int: Int] = [:]
     @Published private(set) var baselineReadyTags = 0
+    @Published private(set) var profiles: [CaptureProfile]
+    @Published private(set) var activeProfile: CaptureProfile
+    @Published private(set) var settings: CaptureSettings
+    @Published private(set) var qualityWarnings: [String] = []
+    @Published private(set) var estimatedRemainingTimeText: String?
     var onSessionCompleted: ((URL) -> Void)?
+    private let profileStore = CaptureProfileStore()
     private var tagReadiness = TagReadinessTracker()
     private var frameGate = TagFrameGate()
     private var displayThrottle: TagDisplayThrottle<CaptureDisplayState>!
     private var normalTrackingFrames = 0
     private var policy = CapturePolicy()
+    private var activeSettings: CaptureSettings
     private var lastPose: simd_float4x4?
     private var motionPose: simd_float4x4?
     private var motionTimestamp: Double?
+    private var sessionStartTimestamp: Double?
     private var lastAttempt = -Double.infinity
+    private var lastStorageCheck = -Double.infinity
+    private var lastExposureDuration: Double?
     private var coverage = CoverageProgress()
-    private let minimumFreeBytes: Int64 = 512 * 1024 * 1024
     @Published private(set) var sessionIDString: String?
     @Published private(set) var liveTagOverlays: [LiveAprilTagOverlay] = []
     private var previewRunning = false
@@ -79,8 +89,30 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     var onGuidanceFrame: (([SIMD3<Float>], simd_float4x4, Int) -> Void)?
 
     override init() {
+        let initialProfiles = profileStore.profiles
+        let initialActive = profileStore.activeProfile
+        let initialSettings = profileStore.activeSettings
+        self.profiles = initialProfiles
+        self.activeProfile = initialActive
+        self.settings = initialSettings
+        self.activeSettings = initialSettings
+        self.mode = initialSettings.samplingMode
         super.init()
-        displayThrottle = TagDisplayThrottle(initial: CaptureDisplayState(), interval: 0.25) { [weak self] state in
+        self.policy = CapturePolicy(settings: initialSettings)
+        self.tagReadiness = TagReadinessTracker(
+            minObservations: initialSettings.aprilTag.minimumObservationCount,
+            minBaselineM: Float(initialSettings.aprilTag.minimumCameraBaselineM)
+        )
+        rebuildDisplayThrottle(interval: initialSettings.performance.uiPublishIntervalSec)
+        let april = initialSettings.aprilTag
+        writer.async { [weak self] in self?.detector.configure(april) }
+        refreshStorageEstimate()
+        session.delegate = self
+        session.delegateQueue = .main
+    }
+
+    private func rebuildDisplayThrottle(interval: TimeInterval) {
+        displayThrottle = TagDisplayThrottle(initial: CaptureDisplayState(), interval: interval) { [weak self] state in
             guard let self else { return }
             if self.frames != state.frames { self.frames = state.frames }
             if self.blurredFrames != state.blurredFrames { self.blurredFrames = state.blurredFrames }
@@ -91,18 +123,144 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             if self.baselineReadyTags != state.baselineReadyTags { self.baselineReadyTags = state.baselineReadyTags }
             if self.coveragePreview != state.coveragePreview { self.coveragePreview = state.coveragePreview }
             if self.liveTagOverlays != state.liveTagOverlays { self.liveTagOverlays = state.liveTagOverlays }
+            if self.qualityWarnings != state.qualityWarnings { self.qualityWarnings = state.qualityWarnings }
         }
-        session.delegate = self
-        session.delegateQueue = .main
+    }
+
+    private func syncFromStore() {
+        profiles = profileStore.profiles
+        activeProfile = profileStore.activeProfile
+        settings = profileStore.activeSettings
+        activeSettings = settings
+        mode = settings.samplingMode
+        policy = CapturePolicy(settings: settings)
+        let april = settings.aprilTag
+        writer.async { [weak self] in self?.detector.configure(april) }
+        refreshStorageEstimate()
+    }
+
+    func selectProfile(id: UUID) {
+        guard !active, !finishing else { return }
+        profileStore.selectProfile(id: id)
+        syncFromStore()
+    }
+
+    func applySettings(_ updated: CaptureSettings) -> String? {
+        guard !active, !finishing else { return "Stop capture before modifying settings." }
+        do {
+            try profileStore.updateActiveSettings(updated)
+            syncFromStore()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func duplicateActiveProfile(named name: String) -> String? {
+        guard !active, !finishing else { return "Stop capture before duplicating profiles." }
+        do {
+            try profileStore.duplicateProfile(id: activeProfile.id, named: name)
+            syncFromStore()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func renameActiveProfile(to name: String) -> String? {
+        guard !active, !finishing else { return "Stop capture before renaming profiles." }
+        do {
+            try profileStore.renameProfile(id: activeProfile.id, to: name)
+            syncFromStore()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func deleteProfile(id: UUID) {
+        guard !active, !finishing else { return }
+        try? profileStore.deleteProfile(id: id)
+        syncFromStore()
+    }
+
+    func resetActiveProfileToDefault() {
+        guard !active, !finishing else { return }
+        profileStore.resetProfileToDefault(id: activeProfile.id)
+        syncFromStore()
+    }
+
+    func exportActiveProfileJSON() -> String? {
+        guard let data = try? profileStore.exportProfileData(id: activeProfile.id) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func importProfile(data: Data) -> String? {
+        guard !active, !finishing else { return "Stop capture before importing profiles." }
+        do {
+            try profileStore.importProfile(from: data)
+            syncFromStore()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func refreshStorageEstimate(availableBytesOverride: Int64? = nil) {
+        let bytes: Int64?
+        if let availableBytesOverride {
+            bytes = availableBytesOverride
+        } else if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                         appropriateFor: nil, create: false),
+                  let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]) {
+            bytes = values.volumeAvailableCapacityForImportantUsage
+        } else {
+            bytes = nil
+        }
+        guard let bytes else {
+            estimatedRemainingTimeText = nil
+            return
+        }
+        let sec = settings.estimatedRemainingRecordingSeconds(availableBytes: bytes)
+        let mins = Int(sec / 60.0)
+        if mins >= 120 {
+            estimatedRemainingTimeText = "~\(mins / 60)h \(mins % 60)m (\(bytes / (1024 * 1024)) MiB free)"
+        } else {
+            estimatedRemainingTimeText = "~\(max(0, mins))m (\(bytes / (1024 * 1024)) MiB free)"
+        }
+    }
+
+    private func makeARConfiguration(for configSettings: CaptureSettings) -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = []
+        if lidarAvailable {
+            if configSettings.lidar.recordRawDepth {
+                config.frameSemantics.insert(.sceneDepth)
+            }
+            if configSettings.lidar.recordSmoothedDepth &&
+               ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+                config.frameSemantics.insert(.smoothedSceneDepth)
+            } else if configSettings.lidar.recordSmoothedDepth && !configSettings.lidar.recordRawDepth {
+                config.frameSemantics.insert(.sceneDepth)
+            }
+        }
+        if configSettings.camera.highResolutionPhotoCapture || configSettings.camera.rgbRecordingQuality == .maximum {
+            if let hiRes = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
+                config.videoFormat = hiRes
+            } else if let best = ARWorldTrackingConfiguration.supportedVideoFormats.max(by: {
+                ($0.imageResolution.width * $0.imageResolution.height) < ($1.imageResolution.width * $1.imageResolution.height)
+            }) {
+                config.videoFormat = best
+            }
+        }
+        return config
     }
 
     func preparePreviewIfNeeded() {
         guard supported, !active, !finishing, !previewRunning else { return }
         previewRunning = true
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-        config.planeDetection = []
-        if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
+        let config = makeARConfiguration(for: settings)
         tracking = "Initializing"
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
@@ -111,10 +269,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         guard supported, !active, !finishing else { return }
         frameGate.invalidate()
         previewRunning = true
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-        config.planeDetection = []
-        if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
+        let config = makeARConfiguration(for: settings)
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
     }
 
@@ -169,6 +324,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         do {
             let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true)
+            var runSettings = settings
+            runSettings.samplingMode = mode
+            try runSettings.validate()
+            activeSettings = runSettings
             let id = UUID().uuidString
             sessionIDString = id
             let url = docs.appendingPathComponent(id + ".scanmerge", isDirectory: true)
@@ -178,19 +337,31 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                                 device_model: UIDevice.current.model,
                                 os_version: UIDevice.current.systemVersion,
                                 lidar_enabled: lidarAvailable, state: "recording",
-                                frame_count: 0, stop_reason: nil)
+                                frame_count: 0, stop_reason: nil,
+                                capture_settings: runSettings)
             try Self.writeJSON(info, to: url.appendingPathComponent("manifest.json"))
             root = url
             manifest = info
-            policy.mode = mode
+            policy = CapturePolicy(settings: runSettings)
             lastPose = nil
             motionPose = nil
             motionTimestamp = nil
+            sessionStartTimestamp = nil
             lastAttempt = -.infinity
+            lastStorageCheck = -.infinity
+            lastExposureDuration = nil
             // Enqueue before running ARKit so the first frame uses a fresh evidence map.
-            writer.async { [weak self] in self?.coverage.reset() }
+            let aprilCfg = runSettings.aprilTag
+            writer.async { [weak self] in
+                self?.coverage.reset()
+                self?.detector.configure(aprilCfg)
+            }
             frameGate.invalidate()
-            tagReadiness.reset()
+            tagReadiness = TagReadinessTracker(
+                minObservations: runSettings.aprilTag.minimumObservationCount,
+                minBaselineM: Float(runSettings.aprilTag.minimumCameraBaselineM)
+            )
+            rebuildDisplayThrottle(interval: runSettings.performance.uiPublishIntervalSec)
             displayThrottle.latest = CaptureDisplayState(guidance: "Move slowly and capture shared tags")
             displayThrottle.flush()
             normalTrackingFrames = 0
@@ -202,10 +373,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             active = true
             tracking = "Initializing"
             status = "Recording independent session " + id.prefix(8)
-            let config = ARWorldTrackingConfiguration()
-            config.worldAlignment = .gravity
-            config.planeDetection = []
-            if lidarAvailable { config.frameSemantics.insert(.sceneDepth) }
+            let config = makeARConfiguration(for: runSettings)
             // No AR mesh reconstruction: avoid retaining an entire room mesh.
             let runOptions: ARSession.RunOptions = (preserveWorldTracking && previewRunning)
                 ? [] : [.resetTracking, .removeExistingAnchors]
@@ -265,13 +433,16 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             if case .normal = frame.camera.trackingState {
                 updateTracking("Preview Ready")
                 let now = frame.timestamp
-                if let onGuidanceFrame, now - lastGuidanceSampleTime >= 0.22 {
+                let guidanceInterval = settings.performance.guidanceSampleIntervalSec
+                if let onGuidanceFrame, now - lastGuidanceSampleTime >= guidanceInterval {
                     lastGuidanceSampleTime = now
                     previewFrameCounter += 1
-                    let samples = Array(observedSurfaceSamples(frame).values)
+                    let samples = Array(observedSurfaceSamples(frame, settings: settings.lidar).values)
                     onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
                 }
-                if let ticket = frameGate.reserve(timestamp: now, capture: false, overlayInterval: 0.28) {
+                let tagInterval = max(settings.performance.previewOverlayIntervalSec,
+                                      1.0 / max(0.5, settings.aprilTag.detectionFrequencyHz))
+                if let ticket = frameGate.reserve(timestamp: now, capture: false, overlayInterval: tagInterval) {
                     writer.async { [weak self] in
                         guard let self else { return }
                         let overlays: [LiveAprilTagOverlay]
@@ -298,10 +469,82 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         }
         guard active, let root else { return }
         let now = frame.timestamp
-        if let onGuidanceFrame, now - lastGuidanceSampleTime >= 0.22 {
+        if sessionStartTimestamp == nil { sessionStartTimestamp = now }
+        if let sessionLimit = activeSettings.management.independentSessionDurationLimitSec,
+           let startTs = sessionStartTimestamp, now - startTs >= sessionLimit {
+            stop(reason: "session duration limit")
+            return
+        }
+
+        let thermal = ProcessInfo.processInfo.thermalState
+        var slowdown = 1.0
+        var warnings: [String] = []
+        switch thermal {
+        case .critical:
+            if activeSettings.management.safeRecordingTermination || activeSettings.management.thermalManagementPolicy == .strict {
+                stop(reason: "thermal limit")
+                return
+            }
+            warnings.append("Thermal state critical")
+        case .serious:
+            if activeSettings.management.thermalManagementPolicy == .strict {
+                stop(reason: "thermal limit")
+                return
+            }
+            if activeSettings.management.automaticRecordingSlowdown {
+                slowdown = activeSettings.performance.thermalSlowdownMultiplier
+                warnings.append("Thermal slowdown active (serious)")
+            } else {
+                warnings.append("Device thermal state serious")
+            }
+        case .fair:
+            if activeSettings.management.automaticRecordingSlowdown {
+                slowdown = min(1.5, activeSettings.performance.thermalSlowdownMultiplier)
+            }
+        case .nominal:
+            break
+        @unknown default:
+            break
+        }
+        policy = CapturePolicy(settings: activeSettings, thermalSlowdownFactor: slowdown)
+
+        if activeSettings.camera.exposureConsistencyDiagnostics {
+            let expDur = frame.camera.exposureDuration
+            let expOffset = frame.camera.exposureOffset
+            if abs(expOffset) > 1.5 {
+                warnings.append(String(format: "Exposure offset %.1f EV", expOffset))
+            }
+            if let prevDur = lastExposureDuration, prevDur > 0,
+               (expDur / prevDur > 2.5 || prevDur / max(expDur, 1e-6) > 2.5) {
+                warnings.append("Exposure duration shift detected")
+            }
+        }
+
+        if now - lastStorageCheck >= 2.0 {
+            lastStorageCheck = now
+            if let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+               let bytes = values.volumeAvailableCapacityForImportantUsage {
+                refreshStorageEstimate(availableBytesOverride: bytes)
+                let minBytes = Int64(activeSettings.management.minimumAvailableStorageMiB) * 1024 * 1024
+                if bytes < minBytes && activeSettings.management.safeRecordingTermination {
+                    stop(reason: "low storage")
+                    return
+                } else if bytes < minBytes * 2 {
+                    warnings.append("Low storage remaining")
+                }
+            }
+        }
+        if activeSettings.management.captureQualityWarnings {
+            displayThrottle.latest.qualityWarnings = warnings
+        } else {
+            displayThrottle.latest.qualityWarnings = []
+        }
+
+        let guidanceInterval = activeSettings.performance.guidanceSampleIntervalSec * slowdown
+        if let onGuidanceFrame, now - lastGuidanceSampleTime >= guidanceInterval {
             lastGuidanceSampleTime = now
             previewFrameCounter += 1
-            let samples = Array(observedSurfaceSamples(frame).values)
+            let samples = Array(observedSurfaceSamples(frame, settings: activeSettings.lidar).values)
             onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
         }
         switch frame.camera.trackingState {
@@ -346,24 +589,15 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                         rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
                         speed: speed, angularSpeed: angularSpeed, first: lastPose == nil)
                     updateGuidance(decision.reason)
-                    shouldCapture = now - lastAttempt >= 0.25 && decision.capture
+                    shouldCapture = now - lastAttempt >= policy.minimumInterval && decision.capture
                 }
             }
         } else {
             motionPose = pose; motionTimestamp = now
         }
-        if shouldCapture {
-            if ProcessInfo.processInfo.thermalState == .critical {
-                stop(reason: "thermal limit")
-                return
-            }
-            if let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-               let bytes = values.volumeAvailableCapacityForImportantUsage, bytes < minimumFreeBytes {
-                stop(reason: "low storage")
-                return
-            }
-        }
-        guard let ticket = frameGate.reserve(timestamp: now, capture: shouldCapture, overlayInterval: 0.35) else { return }
+        let overlayInterval = max(activeSettings.performance.previewOverlayIntervalSec,
+                                  1.0 / max(0.5, activeSettings.aprilTag.detectionFrequencyHz)) * slowdown
+        guard let ticket = frameGate.reserve(timestamp: now, capture: shouldCapture, overlayInterval: overlayInterval) else { return }
         if !shouldCapture {
             writer.async { [weak self] in
                 guard let self else { return }
@@ -385,9 +619,13 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         lastAttempt = now
+        lastExposureDuration = frame.camera.exposureDuration
         let capturedPolicy = policy
+        let capturedSettings = activeSettings
         let index = displayThrottle.latest.frames
-        if let start = segmentStart, now - start >= segmentDuration || segmentFrames >= maxSegmentFrames {
+        let segDuration = capturedSettings.management.maximumSegmentDurationSec
+        let segFramesLimit = capturedSettings.management.maximumFramesPerSegment
+        if let start = segmentStart, now - start >= segDuration || segmentFrames >= segFramesLimit {
             segmentIndex += 1
             segmentNumber = segmentIndex + 1
             segmentStart = nil
@@ -407,7 +645,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
                 let saved = try self.persist(frame: frame, tags: tags, root: segment, index: index,
                                              sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
-                                             mode: capturedPolicy.mode.rawValue)
+                                             mode: capturedPolicy.mode.rawValue, captureSettings: capturedSettings)
                 return (saved, overlays)
             }
             DispatchQueue.main.async {
@@ -426,9 +664,15 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             self.displayThrottle.latest.visibleTags = saved.ids
                             self.displayThrottle.latest.seenTags.formUnion(saved.ids)
                             let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
-                            self.tagReadiness.record(tagIDs: saved.ids, cameraPosition: camPos)
-                            self.displayThrottle.latest.tagCounts = self.tagReadiness.counts
-                            self.displayThrottle.latest.baselineReadyTags = self.tagReadiness.readyCount
+                            if capturedSettings.aprilTag.automaticMarkerReadiness {
+                                self.tagReadiness.record(tagIDs: saved.ids, cameraPosition: camPos)
+                                self.displayThrottle.latest.tagCounts = self.tagReadiness.counts
+                                self.displayThrottle.latest.baselineReadyTags = self.tagReadiness.readyCount
+                            } else {
+                                var nextCounts = self.displayThrottle.latest.tagCounts
+                                for id in saved.ids { nextCounts[id, default: 0] += 1 }
+                                self.displayThrottle.latest.tagCounts = nextCounts
+                            }
                             if let preview = saved.coveragePreview {
                                 self.displayThrottle.latest.coveragePreview = preview
                             }
@@ -464,7 +708,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func persist(frame: ARFrame, tags: NativeTagFrame, root: URL, index: Int, sharpness: Double,
-                         speed: Double, angularSpeed: Double, mode: String) throws -> CaptureResult {
+                         speed: Double, angularSpeed: Double, mode: String, captureSettings: CaptureSettings) throws -> CaptureResult {
         let name = String(format: "frame_%08d", index)
         let staging = root.appendingPathComponent("." + name + ".tmp", isDirectory: true)
         let target = root.appendingPathComponent(name, isDirectory: true)
@@ -474,21 +718,45 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         let rgb = frame.capturedImage
         try Self.writeJSON(tags, to: staging.appendingPathComponent("apriltags.json"))
         let image = CIImage(cvPixelBuffer: rgb)
+        let jpegQuality = captureSettings.camera.jpegCompressionQuality
         guard let color = CGColorSpace(name: CGColorSpace.sRGB),
               let jpeg = context.jpegRepresentation(of: image, colorSpace: color,
-                  options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.98]) else {
+                  options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): jpegQuality]) else {
             throw CaptureError.encoding
         }
         try jpeg.write(to: staging.appendingPathComponent("rgb.jpg"), options: .atomic)
         var depthInfo: Raster?
         var confidenceInfo: Raster?
-        if let depth = frame.sceneDepth {
+        var smoothedDepthInfo: Raster?
+        var smoothedConfidenceInfo: Raster?
+        var depthVariant = "none"
+        let rawDepth = frame.sceneDepth
+        let smoothDepth = frame.smoothedSceneDepth
+        if captureSettings.lidar.recordRawDepth, let depth = rawDepth ?? smoothDepth {
             depthInfo = try Self.writeRaster(depth.depthMap, expected: kCVPixelFormatType_DepthFloat32,
                                              bytesPerPixel: 4, name: "depth.f32le", folder: staging)
             if let confidence = depth.confidenceMap {
                 confidenceInfo = try Self.writeRaster(confidence, expected: kCVPixelFormatType_OneComponent8,
                                                       bytesPerPixel: 1, name: "confidence.u8", folder: staging)
             }
+            depthVariant = rawDepth != nil ? "raw" : "smoothed"
+            if captureSettings.lidar.recordSmoothedDepth, let sm = smoothDepth {
+                smoothedDepthInfo = try Self.writeRaster(sm.depthMap, expected: kCVPixelFormatType_DepthFloat32,
+                                                         bytesPerPixel: 4, name: "smoothed_depth.f32le", folder: staging)
+                if let smConf = sm.confidenceMap {
+                    smoothedConfidenceInfo = try Self.writeRaster(smConf, expected: kCVPixelFormatType_OneComponent8,
+                                                                  bytesPerPixel: 1, name: "smoothed_confidence.u8", folder: staging)
+                }
+                depthVariant = "raw+smoothed"
+            }
+        } else if captureSettings.lidar.recordSmoothedDepth, let depth = smoothDepth ?? rawDepth {
+            depthInfo = try Self.writeRaster(depth.depthMap, expected: kCVPixelFormatType_DepthFloat32,
+                                             bytesPerPixel: 4, name: "depth.f32le", folder: staging)
+            if let confidence = depth.confidenceMap {
+                confidenceInfo = try Self.writeRaster(confidence, expected: kCVPixelFormatType_OneComponent8,
+                                                      bytesPerPixel: 1, name: "confidence.u8", folder: staging)
+            }
+            depthVariant = smoothDepth != nil ? "smoothed" : "raw"
         }
         let k = frame.camera.intrinsics
         let t = frame.camera.transform
@@ -496,14 +764,19 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             rgb_width: CVPixelBufferGetWidth(rgb), rgb_height: CVPixelBufferGetHeight(rgb),
             intrinsics: (0..<3).map { r in (0..<3).map { c in Double(k[c][r]) } },
             T_arkit_camera: (0..<4).map { r in (0..<4).map { c in Double(t[c][r]) } },
-            depth: depthInfo, confidence: confidenceInfo, tracking: "normal",
+            depth: depthInfo, confidence: confidenceInfo,
+            smoothed_depth: smoothedDepthInfo, smoothed_confidence: smoothedConfidenceInfo,
+            depth_variant: depthVariant,
+            tracking: "normal",
             quality: FrameQuality(mode: mode, sharpness: sharpness, speed_m_s: speed,
-                                  angular_speed_deg_s: angularSpeed))
+                                  angular_speed_deg_s: angularSpeed,
+                                  exposure_duration_s: frame.camera.exposureDuration,
+                                  exposure_offset_ev: Double(frame.camera.exposureOffset)))
         try Self.writeJSON(meta, to: staging.appendingPathComponent("frame.json"))
         // Same-volume directory rename is the frame commit boundary.
         try fm.moveItem(at: staging, to: target)
         let camera = SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-        let preview = coverage.record(observedSurfaceSamples(frame), camera: camera, frameIndex: index)
+        let preview = coverage.record(observedSurfaceSamples(frame, settings: captureSettings.lidar), camera: camera, frameIndex: index)
         return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(), coveragePreview: preview)
     }
 
@@ -543,6 +816,7 @@ private struct Manifest: Codable {
     var state: String
     var frame_count: Int
     var stop_reason: String?
+    let capture_settings: CaptureSettings?
 }
 struct Raster: Codable {
     let file: String
@@ -554,12 +828,16 @@ private struct FrameMetadata: Codable {
     let rgb_width, rgb_height: Int
     let intrinsics, T_arkit_camera: [[Double]]
     let depth, confidence: Raster?
+    let smoothed_depth, smoothed_confidence: Raster?
+    let depth_variant: String?
     let tracking: String
     let quality: FrameQuality
 }
 private struct FrameQuality: Codable {
     let mode: String
     let sharpness, speed_m_s, angular_speed_deg_s: Double
+    let exposure_duration_s: Double?
+    let exposure_offset_ev: Double?
 }
 private struct CaptureResult {
     let ids: [Int]

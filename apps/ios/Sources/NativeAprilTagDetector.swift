@@ -21,12 +21,25 @@ struct NativeTagFrame: Codable {
 
 enum TagError: Error { case unavailable, pixelFormat, detectionFailed }
 
-/// Confine all detection calls to the existing serial capture writer.
+/// Confine all detection and configuration calls to the existing serial capture writer.
 final class NativeAprilTagDetector {
     private let handle: UnsafeMutableRawPointer? = sm_tag_create()
     private static let capacity = 587
     private var records = [Double](repeating: 0, count: capacity * 13)
+    private var minimumDecisionMargin: Double = 0.0
+    private var maximumHammingDistance: Int = 1
     deinit { if let handle { sm_tag_destroy(handle) } }
+
+    func configure(_ settings: AprilTagDetectionSettings) {
+        minimumDecisionMargin = settings.minimumDecisionMargin
+        maximumHammingDistance = settings.maximumHammingDistance
+        guard let handle else { return }
+        _ = sm_tag_configure(
+            handle,
+            settings.detectionQuality.quadDecimate,
+            Int32(settings.maximumHammingDistance)
+        )
+    }
 
     private func copyLuma(_ image: CVPixelBuffer, into handle: UnsafeMutableRawPointer) throws -> (Int, Int) {
         guard CVPixelBufferIsPlanar(image), CVPixelBufferGetPlaneCount(image) >= 1,
@@ -56,10 +69,13 @@ final class NativeAprilTagDetector {
             sm_tag_detect(handle, buffer.baseAddress, Int32(Self.capacity))
         }
         guard count >= 0 else { throw TagError.detectionFailed }
-        let detections = (0..<Int(count)).map { i -> NativeTag in
+        let detections = (0..<Int(count)).compactMap { i -> NativeTag? in
             let o = i * 13
-            return NativeTag(id: Int(records[o]), hamming: Int(records[o+1]),
-                             decision_margin: records[o+2],
+            let hamming = Int(records[o + 1])
+            let margin = records[o + 2]
+            guard hamming <= maximumHammingDistance, margin >= minimumDecisionMargin else { return nil }
+            return NativeTag(id: Int(records[o]), hamming: hamming,
+                             decision_margin: margin,
                              center_px: [records[o+3], records[o+4]],
                              corners_px: (0..<4).map { j in
                                  [records[o+5+2*j], records[o+6+2*j]]

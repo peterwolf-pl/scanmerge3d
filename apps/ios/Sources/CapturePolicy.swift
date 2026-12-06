@@ -1,7 +1,7 @@
 import Foundation
 
 struct CapturePolicy {
-    enum Mode: String, CaseIterable, Identifiable {
+    enum Mode: String, Codable, CaseIterable, Identifiable {
         case adaptive, timed
         var id: String { rawValue }
     }
@@ -10,13 +10,31 @@ struct CapturePolicy {
         let reason: String
     }
     var mode: Mode = .adaptive
-    let minimumInterval = 0.25
-    let maximumInterval = 1.5
-    let minimumTranslation = 0.04
-    let minimumRotation = 5.0
-    let maximumSpeed = 0.65
-    let maximumAngularSpeed = 60.0
-    let minimumSharpness = 4.0
+    var minimumInterval = 0.25
+    var maximumInterval = 1.5
+    var minimumTranslation = 0.04
+    var minimumRotation = 5.0
+    var maximumSpeed = 0.65
+    var maximumAngularSpeed = 60.0
+    var minimumSharpness = 4.0
+    var motionBlurRejection = true
+
+    init() {}
+
+    init(settings: CaptureSettings, thermalSlowdownFactor: Double = 1.0) {
+        let factor = max(1.0, thermalSlowdownFactor)
+        mode = settings.samplingMode
+        let intervalFromProfile = settings.camera.minimumFrameIntervalMs / 1000.0
+        let intervalFromRateCap = 1.0 / max(1.0, settings.camera.maximumCaptureFrameRateHz)
+        minimumInterval = max(intervalFromProfile, intervalFromRateCap) * factor
+        maximumInterval = settings.camera.stationaryFrameIntervalSec * factor
+        minimumTranslation = settings.camera.translationThresholdMm / 1000.0
+        minimumRotation = settings.camera.rotationThresholdDeg
+        maximumSpeed = settings.camera.maximumSpeedMps
+        maximumAngularSpeed = settings.camera.maximumAngularSpeedDegPerSec
+        minimumSharpness = settings.camera.minimumImageSharpness
+        motionBlurRejection = settings.camera.motionBlurRejection
+    }
 
     func decide(elapsed: Double, translation: Double, rotation: Double,
                 speed: Double, angularSpeed: Double, first: Bool) -> Decision {
@@ -24,7 +42,7 @@ struct CapturePolicy {
             return Decision(capture: false, reason: "Waiting for stable motion estimate")
         }
         if mode == .timed {
-            return Decision(capture: first || elapsed >= 0.5, reason: "Timed recording")
+            return Decision(capture: first || elapsed >= max(0.5, minimumInterval), reason: "Timed recording")
         }
         if speed > maximumSpeed || angularSpeed > maximumAngularSpeed {
             return Decision(capture: false, reason: "Move more slowly")
@@ -37,8 +55,8 @@ struct CapturePolicy {
     }
 
     func accepts(sharpness: Double, tagsDetected: Int = 0) -> Bool {
-        let floor = tagsDetected > 0 ? 2.5 : minimumSharpness
-        return sharpness.isFinite && (mode == .timed || sharpness >= floor)
+        let floor = tagsDetected > 0 ? min(2.5, minimumSharpness) : minimumSharpness
+        return sharpness.isFinite && (mode == .timed || !motionBlurRejection || sharpness >= floor)
     }
 }
 

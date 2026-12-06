@@ -21,6 +21,7 @@ from .appearance import export as export_colored_scene
 from .assets import list_assets, publish as publish_asset
 from .calibration import load_calibration, save_calibration
 from .capture import extract
+from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
@@ -1101,9 +1102,15 @@ def create_app(workspace, objectcapture_worker=None):
                     if not has_depth:
                         meta = json.loads((f / "frame.json").read_text())
                         has_depth = bool(meta.get("depth") and meta.get("confidence"))
-                result.append({"name":p.name,"label":m.get("label"),"frames":len(frames),
-                               "state":m.get("state"),"lidar":m.get("lidar_enabled"),
-                               "has_depth":has_depth,"tags":sorted(tags)})
+                entry = {"name":p.name,"label":m.get("label"),"frames":len(frames),
+                         "state":m.get("state"),"lidar":m.get("lidar_enabled"),
+                         "has_depth":has_depth,"tags":sorted(tags)}
+                if m.get("capture_settings") is not None:
+                    try:
+                        entry["effective_configuration"] = validate_capture_settings(m["capture_settings"])
+                    except ValueError as exc:
+                        entry["configuration_warning"] = str(exc)
+                result.append(entry)
             except (ValueError, OSError, TypeError) as e:
                 result.append({"name":p.name,"error":str(e)})
         return result

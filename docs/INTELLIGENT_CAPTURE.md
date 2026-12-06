@@ -12,6 +12,16 @@ The same serial worker retains at most one `ARFrame`, measures sharpness, runs n
 
 Status: host-side Swift policy/readiness/gate/throttle and AprilTag C bridge tests pass via `bash apps/ios/test-policy.sh`; full iOS Xcode compilation and physical LiDAR iPhone verification remain pending.
 
+## Versioned Capture Settings and Profiles (Phase 2)
+
+`CaptureSettings.swift` replaces hardcoded capture constants with a versioned (`schemaVersion = 1`) configuration persisted natively (`Application Support/ScanMergeCapture/capture_profiles_v1.json` + `UserDefaults`), and records the effective `capture_settings` in every session's `manifest.json`:
+
+- **Models:** `CaptureSettings`, `CaptureProfile` (`Building`, `Room`, `Machine`, `Detail`, `Custom` — duplicate, rename, JSON export/import, reset-to-default), `ReconstructionProfile` (voxel, atlas, frame step hints), `DevicePerformanceProfile` (`Low Power`, `Balanced`, `High Throughput`), and `AprilTagDetectionSettings`.
+- **Starting presets:** `Building` (500 ms, 100 mm, 10°, 0.60 m/s, 45°/s, 2.0 s, 40 mm voxel, 1024 atlas, step 3), `Room` (250 ms, 40 mm, 5°, 0.35 m/s, 30°/s, 1.5 s, 20 mm voxel, 2048 atlas, step 1), `Machine` (250 ms, 25 mm, 3°, 0.15 m/s, 20°/s, 1.0 s, 10 mm voxel, 2048 atlas, step 1), `Detail` (250 ms, 15 mm, 2°, 0.10 m/s, 15°/s, 1.0 s, 5 mm voxel, 4096 atlas, step 1 — explicitly disclaims sub-sensor LiDAR accuracy), and `Custom`.
+- **Advanced controls:** Camera (JPEG quality, RGB quality, min sharpness, rate cap, motion-blur toggle, exposure consistency warnings, high-res ARKit format selection), LiDAR (min confidence, depth bounds & discontinuity filter for derived preview only; raw and/or smoothed depth `smoothed_depth.f32le` + `smoothed_confidence.u8`), Capture management (storage segment duration/frame rollover distinct from optional independent ARKit session duration limit, min free storage + remaining recording time estimate, thermal slowdown/policy, safe termination), and AprilTag 36h11 (`quad_decimate`, preview frequency, decision margin, max Hamming, min observations & baseline, expected size, auto-readiness).
+
+Status: implemented; host-side Swift (`bash apps/ios/test-policy.sh`), iOS Simulator (`xcodebuild`), and Python manifest/quality/transfer/Studio checks (`tests/test_capture_settings.py`) pass. Physical iPhone 15 Pro field validation remains pending.
+
 ## Live 3D coverage guide
 
 The large live camera view replaces the top-down coverage tiles. Start/Finish stays visible, with capture settings and detailed diagnostics in Scan options. The controls sit beside the preview in short, wide layouts.
