@@ -12,7 +12,7 @@ struct SurfaceCell: Hashable {
 
 /// Live guidance for sampled locations, not surface reconstruction or validation.
 struct CoverageProgress {
-    struct Preview {
+    struct Preview: Equatable {
         let id = UUID()
         var amber: [SIMD3<Float>] = []
         var green: [SIMD3<Float>] = []

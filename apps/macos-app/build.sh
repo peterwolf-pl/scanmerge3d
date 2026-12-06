@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bundle="${BUILD_DIR:-.build}/ScanMergeStudioMac.app"
 mkdir -p "$bundle/Contents/MacOS"
-xcrun --sdk macosx swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
+xcrun --sdk "${SDKROOT:-macosx}" swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
   Sources/ScanMergeStudioMac/*.swift \
   -o "$bundle/Contents/MacOS/ScanMergeStudioMac"
 cat > "$bundle/Contents/Info.plist" <<'EOF'

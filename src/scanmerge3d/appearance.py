@@ -125,7 +125,8 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
     if set(p.name for p in captures)!=set(s["name"] for s in data["sources"]):
         raise ValueError("Supply the exact source capture directories")
     order={p.name:p for p in captures}
-    network={"ready_for_export":True,"T_reference_session":{s["name"]:s["transform"] for s in data["sources"]},
+    network={"ready_for_export":True,"reference":data["reference"],
+             "T_reference_session":{s["name"]:s["transform"] for s in data["sources"]},
              "submap_corrections":{s["name"]:s["submap_corrections"] for s in data["sources"] if "submap_corrections" in s}}
     frames,sources=index_frames([order[s["name"]] for s in data["sources"]],network,data["frame_step"])
     if sources!=data["sources"]: raise ValueError("Source depth/pose fingerprint differs from TSDF inputs")

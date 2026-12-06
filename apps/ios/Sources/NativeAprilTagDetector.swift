@@ -24,10 +24,11 @@ enum TagError: Error { case unavailable, pixelFormat, detectionFailed }
 /// Confine all detection calls to the existing serial capture writer.
 final class NativeAprilTagDetector {
     private let handle: UnsafeMutableRawPointer? = sm_tag_create()
+    private static let capacity = 587
+    private var records = [Double](repeating: 0, count: capacity * 13)
     deinit { if let handle { sm_tag_destroy(handle) } }
 
-    func detect(_ image: CVPixelBuffer) throws -> NativeTagFrame {
-        guard let handle else { throw TagError.unavailable }
+    private func copyLuma(_ image: CVPixelBuffer, into handle: UnsafeMutableRawPointer) throws -> (Int, Int) {
         guard CVPixelBufferIsPlanar(image), CVPixelBufferGetPlaneCount(image) >= 1,
               [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(image)),
@@ -41,11 +42,18 @@ final class NativeAprilTagDetector {
         let w = CVPixelBufferGetWidthOfPlane(image, 0)
         let h = CVPixelBufferGetHeightOfPlane(image, 0)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
-        let capacity = 587
-        var records = [Double](repeating: 0, count: capacity * 13)
+        guard let width = Int32(exactly: w), let height = Int32(exactly: h),
+              let rowBytes = Int32(exactly: stride),
+              sm_tag_copy_luma(handle, bytes.assumingMemoryBound(to: UInt8.self),
+                               width, height, rowBytes) >= 0 else { throw TagError.pixelFormat }
+        return (w, h)
+    }
+
+    func detect(_ image: CVPixelBuffer) throws -> NativeTagFrame {
+        guard let handle else { throw TagError.unavailable }
+        let (w, h) = try copyLuma(image, into: handle) // unlock before native detection
         let count = records.withUnsafeMutableBufferPointer { buffer in
-            sm_tag_detect(handle, bytes.assumingMemoryBound(to: UInt8.self), Int32(w),
-                          Int32(h), Int32(stride), buffer.baseAddress, Int32(capacity))
+            sm_tag_detect(handle, buffer.baseAddress, Int32(Self.capacity))
         }
         guard count >= 0 else { throw TagError.detectionFailed }
         let detections = (0..<Int(count)).map { i -> NativeTag in

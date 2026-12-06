@@ -24,6 +24,7 @@ from .layout import FRAME, frame_directories
 from .markers import dictionary
 from .pointcloud import _raster
 from .refine import _estimate_normals
+from .refinement_gate import metric_pose
 
 
 def _pivot_se3(vec6: np.ndarray, center: np.ndarray) -> np.ndarray:
@@ -153,6 +154,8 @@ def _extract_submap_tags(sm: dict, A: np.ndarray, cal: dict | None, sizes: dict[
         tags_path = f / "apriltags.json"
         if tags_path.is_file() and not tags_path.is_symlink():
             data = json.loads(tags_path.read_text())
+            if data.get('family') != 'tag36h11':
+                raise ValueError('Expected tag36h11 detector observations')
             src_w = float(data.get("image_width") or meta["rgb_width"])
             src_h = float(data.get("image_height") or meta["rgb_height"])
             sx = float(meta["rgb_width"]) / max(src_w, 1.0)
@@ -217,6 +220,10 @@ def optimize_submaps(
     progress=None,
 ) -> dict:
     """Jointly optimize submap SE(3) corrections, tag corners, and overlap geometry."""
+    if reference not in session_paths or set(initial_poses) != set(session_paths):
+        raise ValueError("Submap inputs must include the reference and exactly one pose per session")
+    if registry.get("family", "tag36h11") != "tag36h11":
+        raise ValueError("Expected tag36h11 registry")
     sizes = {int(m["tag_id"]): m.get("measured_size_m") for m in registry.get("markers", [])}
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
@@ -230,14 +237,17 @@ def optimize_submaps(
         if progress is not None:
             progress(s_idx, max(1, len(session_names)), f"Extracting submap features: {name[:12]}")
         root = Path(session_paths[name])
-        A = np.asarray(initial_poses[name], float)
+        A = metric_pose(initial_poses[name])
         existing_map = {}
         if name in fixed and existing_corrections and name in existing_corrections:
             for entry in existing_corrections[name]:
-                existing_map[(entry["segment"], int(entry["index_lo"]), int(entry["index_hi"]))] = np.asarray(entry["M"], float)
+                existing_map[(entry["segment"], int(entry["index_lo"]), int(entry["index_hi"]))] = metric_pose(entry["M"])
         cal = load_calibration(root)
         sms = partition_submaps(root, frames_per_submap=frames_per_submap)
         submaps_by_session[name] = []
+        ranges = {(s['segment'], s['index_lo'], s['index_hi']) for s in sms}
+        if set(existing_map) - ranges:
+            raise ValueError(f"Accepted submap partition changed for {name}")
         for sm in sms:
             M_existing = existing_map.get((sm["segment"], sm["index_lo"], sm["index_hi"]), np.eye(4))
             A_eff = M_existing @ A
@@ -247,6 +257,7 @@ def optimize_submaps(
             bounds = (cloud.min(0), cloud.max(0)) if len(cloud) else None
             entry = {
                 **sm,
+                "session": name,
                 "global_idx": len(all_submaps),
                 "fixed": name in fixed,
                 "M_existing": M_existing,
@@ -259,8 +270,9 @@ def optimize_submaps(
             all_submaps.append(entry)
             submaps_by_session[name].append(entry)
 
-    if not all_submaps:
-        return {"submap_corrections": {}, "landmarks": {}, "metrics": {"submaps": 0, "converged": True}}
+    if not all_submaps or any(not sms for sms in submaps_by_session.values()):
+        return {"submap_corrections": {}, "landmarks": {}, "metrics": {
+            "submaps": len(all_submaps), "converged": False, "reason": "empty capture/submap problem"}}
 
     # Lock the first submap of reference as global gauge anchor if not already fixed
     ref_first = next((sm for sm in all_submaps if sm["session"] == reference), all_submaps[0])
@@ -316,6 +328,28 @@ def optimize_submaps(
             tag_list.append({"tag_id": tid, "size_m": info["size_m"], "corners": info["corners"]})
     tag_observations = [(gidx, remap_t[ti], P_i, pts) for gidx, ti, P_i, pts in tag_observations if ti in remap_t]
 
+    # Priors and point-to-plane overlap can mask a gauge or tangent-plane nullspace.
+    # Require each moving submap to reach the gauge via measured, well-distributed
+    # shared tags; continuity alone is not independent geometric support.
+    seen = {sm['global_idx']: set() for sm in all_submaps}
+    for submap, tag, _, _ in tag_observations:
+        seen[submap].add(tag)
+    reached = {sm['global_idx'] for sm in all_submaps if sm['fixed']}
+    while True:
+        supported_tags = set().union(*(seen[g] for g in reached))
+        added = set()
+        for g in seen.keys() - reached:
+            shared = supported_tags & seen[g]
+            if len(shared) < 3:
+                continue
+            centers = np.array([tag_list[t]['corners'].mean(axis=0) for t in sorted(shared)])
+            singular = np.linalg.svd(centers - centers.mean(axis=0), compute_uv=False)
+            if singular[1] >= max(0.01, 0.02 * singular[0]):
+                added.add(g)
+        if not added:
+            break
+        reached.update(added)
+
     # Collect non-adjacent overlapping submap point-to-plane constraints
     overlap_constraints = []
     trees = {}
@@ -368,7 +402,7 @@ def optimize_submaps(
         return {
             "submap_corrections": existing_corrections or {},
             "landmarks": {},
-            "metrics": {"submaps": len(all_submaps), "free_submaps": 0, "converged": True, "evaluations": 0},
+            "metrics": {"submaps": len(all_submaps), "free_submaps": 0, "converged": False, "evaluations": 0, "reason": "no free submaps"},
         }
 
     # Build block sparsity pattern for fast trust-region least_squares
@@ -501,12 +535,19 @@ def optimize_submaps(
         reproj = (r_vec[:n_reproj] * 1.5) if n_reproj else np.empty(0)
         icp_start = n_reproj + n_metric
         icp_r = (r_vec[icp_start:icp_start + n_icp] * 0.015) if n_icp else np.empty(0)
-        rep = float(np.sqrt(np.mean(reproj ** 2))) if len(reproj) else None
+        rep = float(np.sqrt(np.mean(np.sum(reproj.reshape(-1, 2) ** 2, axis=1)))) if len(reproj) else None
         icp_val = float(np.sqrt(np.mean(icp_r ** 2))) if len(icp_r) else None
         return rep, icp_val
 
     init_rep, init_icp = _eval_errors(r0)
     fin_rep, fin_icp = _eval_errors(opt.fun)
+
+    positive_depth = True
+    for gidx, t_idx, P_init, _ in tag_observations:
+        tc = 6 * n_f + 12 * t_idx
+        vec = rf[6 * free_idx[gidx]:6 * free_idx[gidx] + 6] if gidx in free_idx else zero_vec
+        loc = _inv_pivot_apply(vec, pivots[gidx], rf[tc:tc + 12].reshape(4, 3))
+        positive_depth &= bool(np.all(loc @ P_init[2, :3] + P_init[2, 3] > 0.05))
 
     corrections = {}
     for sm in all_submaps:
@@ -522,6 +563,7 @@ def optimize_submaps(
             "index_lo": sm["index_lo"],
             "index_hi": sm["index_hi"],
             "M": M_total.tolist(),
+            "pivot_reference_m": sm["pivot"].tolist(),
         })
 
     landmarks = {}
@@ -539,6 +581,8 @@ def optimize_submaps(
             "tag_observations": len(tag_observations),
             "overlap_pairs": len(overlap_constraints),
             "adjacent_links": len(adj_constraints),
+            "unsupported_submaps": sorted(seen.keys() - reached),
+            "positive_depth": positive_depth,
             "initial_reproj_rmse_px": init_rep,
             "final_reproj_rmse_px": fin_rep,
             "initial_icp_rmse_m": init_icp,

@@ -2,7 +2,15 @@
 
 Adaptive mode gates keyframes using measured ARKit motion: minimum interval 0.25 s; 40 mm or 5 degrees of displacement from last committed pose; stationary refresh after 1.5 s; maximum camera speed 0.65 m/s and angular speed 60 deg/s. Velocity is estimated over at least 0.1 s. The actual cadence may be lower due to writer throughput and tracking. A sparse luminance Laplacian variance score rejects low-detail images below 12. This is not a calibrated blur classifier; plain walls, dark surfaces and noise can produce false results. Timed mode samples at 0.5 s and bypasses motion/low-detail gates, while preserving quality measurements. Select mode before capture. Tracking and thermal guards remain.
 
-The same serial worker retains one frame, measures sharpness, then persists accepted frames. Rejected frames do not consume frame IDs. Metadata quality fields are additive in v2. Tag counts are committed observation counts, not guaranteed cross-session overlap, triangulation or pose quality.
+The same serial worker retains at most one `ARFrame`, measures sharpness, runs native AprilTag 36h11 detection once per frame, then persists accepted frames. Rejected frames do not consume frame IDs. Metadata quality fields are additive in v2. Tag counts are committed observation counts, not guaranteed cross-session overlap, triangulation or pose quality.
+
+- **Bounded capture & AprilTag performance (Phase 1.3):**
+  - `TagFrameGate` admits at most one frame to the serial writer, suppresses duplicate or out-of-order ARKit timestamps, and uses epoch invalidation on session reset without prematurely releasing an in-flight writer slot.
+  - `AprilTagBridge` reuses a single per-detector scratch luma buffer (`sm_tag_copy_luma`) copied under `.readOnly` `CVPixelBuffer` lock and unlocked before running `apriltag_detector_detect` (`sm_tag_detect`), isolating caller buffers from any AprilTag C mutation.
+  - `TagReadinessTracker` updates per-marker observation counts and baseline readiness (`>= 3` saved observations, `>= 0.12 m` camera-center baseline) incrementally in bounded memory (`<= 64` retained samples while unready, freed upon readiness), replacing quadratic per-frame distance loops.
+  - `TagDisplayThrottle` coalesces main-queue SwiftUI HUD/overlay updates (`0.25 s` cadence) and flushes immediately at session start/stop boundaries.
+
+Status: host-side Swift policy/readiness/gate/throttle and AprilTag C bridge tests pass via `bash apps/ios/test-policy.sh`; full iOS Xcode compilation and physical LiDAR iPhone verification remain pending.
 
 ## Live 3D coverage guide
 

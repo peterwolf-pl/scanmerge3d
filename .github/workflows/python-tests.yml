@@ -1,14 +1,56 @@
-name: Python geometry tests
-on:
-  push:
-  pull_request:
+name: Reconstruction checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  synthetic:
+    name: Synthetic / ${{ matrix.os }} / Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+        python: ['3.11', '3.12', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: python -m pip install -e '.[test]'
-      - run: python -m pytest -q
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[test,studio,fusion]'
+      - run: python -m pip check
+      - if: runner.os == 'macOS'
+        run: bash apps/macos-tsdf/build.sh
+      - run: python -m pytest -q -rs
+
+  native:
+    name: Native compile and host-side policy checks (not field validation)
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swiftc --version
+      - run: bash apps/macos-app/build.sh
+      - run: bash apps/macos-app/test-preview.sh
+      - run: bash apps/macos-objectcapture/build.sh
+      - run: bash apps/macos-tsdf/build.sh
+      - name: Prepare pinned AprilTag sources and generate iOS project
+        working-directory: apps/ios
+        run: |
+          command -v xcodegen || brew install xcodegen
+          bash prepare-apriltag.sh
+          xcodegen generate
+      - run: bash apps/ios/test-policy.sh
+      - name: Compile for iOS Simulator (no sensor validation)
+        working-directory: apps/ios
+        run: xcodebuild -project ScanMergeCapture.xcodeproj -scheme ScanMergeCapture -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Compile for iOS devices (unsigned)
+        working-directory: apps/ios
+        run: xcodebuild -project ScanMergeCapture.xcodeproj -scheme ScanMergeCapture -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build

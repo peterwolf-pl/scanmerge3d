@@ -14,6 +14,18 @@ struct LiveAprilTagOverlay: Identifiable, Equatable {
     let sessionPoint: SIMD3<Double>?
 }
 
+private struct CaptureDisplayState: Equatable {
+    var frames = 0
+    var blurredFrames = 0
+    var guidance = "Ready"
+    var visibleTags: [Int] = []
+    var seenTags: Set<Int> = []
+    var tagCounts: [Int: Int] = [:]
+    var baselineReadyTags = 0
+    var coveragePreview = CoverageProgress.Preview()
+    var liveTagOverlays: [LiveAprilTagOverlay] = []
+}
+
 /// Capture state and ARSession delegate callbacks are on main; coverage evidence stays on the writer.
 /// At most one frame is retained by the serial disk writer.
 final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
@@ -32,7 +44,6 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var seenTags: Set<Int> = []
     private var root: URL?
     private var manifest: Manifest?
-    private var busy = false
     private var lastTimestamp = -Double.infinity
     private var stopReason = ""
     private var segmentIndex = 0
@@ -49,7 +60,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var tagCounts: [Int: Int] = [:]
     @Published private(set) var baselineReadyTags = 0
     var onSessionCompleted: ((URL) -> Void)?
-    private var tagPositions: [Int: [SIMD3<Float>]] = [:]
+    private var tagReadiness = TagReadinessTracker()
+    private var frameGate = TagFrameGate()
+    private var displayThrottle: TagDisplayThrottle<CaptureDisplayState>!
     private var normalTrackingFrames = 0
     private var policy = CapturePolicy()
     private var lastPose: simd_float4x4?
@@ -63,12 +76,22 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var previewRunning = false
     private var previewFrameCounter = 0
     private var lastGuidanceSampleTime = -Double.infinity
-    private var lastTagDetectTime = -Double.infinity
-    private var tagPreviewBusy = false
     var onGuidanceFrame: (([SIMD3<Float>], simd_float4x4, Int) -> Void)?
 
     override init() {
         super.init()
+        displayThrottle = TagDisplayThrottle(initial: CaptureDisplayState(), interval: 0.25) { [weak self] state in
+            guard let self else { return }
+            if self.frames != state.frames { self.frames = state.frames }
+            if self.blurredFrames != state.blurredFrames { self.blurredFrames = state.blurredFrames }
+            if self.guidance != state.guidance { self.guidance = state.guidance }
+            if self.visibleTags != state.visibleTags { self.visibleTags = state.visibleTags }
+            if self.seenTags != state.seenTags { self.seenTags = state.seenTags }
+            if self.tagCounts != state.tagCounts { self.tagCounts = state.tagCounts }
+            if self.baselineReadyTags != state.baselineReadyTags { self.baselineReadyTags = state.baselineReadyTags }
+            if self.coveragePreview != state.coveragePreview { self.coveragePreview = state.coveragePreview }
+            if self.liveTagOverlays != state.liveTagOverlays { self.liveTagOverlays = state.liveTagOverlays }
+        }
         session.delegate = self
         session.delegateQueue = .main
     }
@@ -86,6 +109,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
 
     func resetTrackingForRecalibration() {
         guard supported, !active, !finishing else { return }
+        frameGate.invalidate()
         previewRunning = true
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
@@ -158,29 +182,23 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             try Self.writeJSON(info, to: url.appendingPathComponent("manifest.json"))
             root = url
             manifest = info
-            frames = 0
             policy.mode = mode
             lastPose = nil
             motionPose = nil
             motionTimestamp = nil
             lastAttempt = -.infinity
-            blurredFrames = 0
-            coveragePreview = CoverageProgress.Preview()
             // Enqueue before running ARKit so the first frame uses a fresh evidence map.
             writer.async { [weak self] in self?.coverage.reset() }
-            tagCounts = [:]
-            baselineReadyTags = 0
-            tagPositions = [:]
+            frameGate.invalidate()
+            tagReadiness.reset()
+            displayThrottle.latest = CaptureDisplayState(guidance: "Move slowly and capture shared tags")
+            displayThrottle.flush()
             normalTrackingFrames = 0
-            guidance = "Move slowly and capture shared tags"
-            visibleTags = []
-            seenTags = []
             segmentIndex = 0
             segmentNumber = 1
             segmentStart = nil
             segmentFrames = 0
             lastTimestamp = -.infinity
-            busy = false
             active = true
             tracking = "Initializing"
             status = "Recording independent session " + id.prefix(8)
@@ -202,17 +220,23 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         finishing = true
         stopReason = reason
         if !previewRunning { session.pause() }
-        if !busy { finalizeSession() }
+        if !frameGate.isOccupied { finalizeSession() }
     }
 
     func pausePreview() {
         previewRunning = false
         if !active && !finishing {
+            frameGate.invalidate()
+            displayThrottle.latest.liveTagOverlays = []
+            displayThrottle.latest.visibleTags = []
+            displayThrottle.flush()
             session.pause()
         }
     }
 
     private func finalizeSession() {
+        frameGate.invalidate()
+        displayThrottle.flush()
         guard let root, var info = manifest else {
             finishing = false
             return
@@ -247,9 +271,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                     let samples = Array(observedSurfaceSamples(frame).values)
                     onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
                 }
-                if !tagPreviewBusy && now - lastTagDetectTime >= 0.28 {
-                    tagPreviewBusy = true
-                    lastTagDetectTime = now
+                if let ticket = frameGate.reserve(timestamp: now, capture: false, overlayInterval: 0.28) {
                     writer.async { [weak self] in
                         guard let self else { return }
                         let overlays: [LiveAprilTagOverlay]
@@ -259,9 +281,13 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             overlays = []
                         }
                         DispatchQueue.main.async {
-                            self.tagPreviewBusy = false
-                            self.liveTagOverlays = overlays
-                            self.visibleTags = Array(Set(overlays.map(\.id))).sorted()
+                            let validEpoch = self.frameGate.finish(ticket)
+                            if validEpoch && !self.active && self.previewRunning {
+                                self.displayThrottle.latest.liveTagOverlays = overlays
+                                self.displayThrottle.latest.visibleTags = Array(Set(overlays.map(\.id))).sorted()
+                                self.displayThrottle.schedule()
+                            }
+                            if self.finishing && !self.frameGate.isOccupied { self.finalizeSession() }
                         }
                     }
                 }
@@ -271,28 +297,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             return
         }
         guard active, let root else { return }
-        if let onGuidanceFrame, frame.timestamp - lastGuidanceSampleTime >= 0.22 {
-            lastGuidanceSampleTime = frame.timestamp
+        let now = frame.timestamp
+        if let onGuidanceFrame, now - lastGuidanceSampleTime >= 0.22 {
+            lastGuidanceSampleTime = now
             previewFrameCounter += 1
             let samples = Array(observedSurfaceSamples(frame).values)
             onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
-        }
-        if !tagPreviewBusy && !busy && frame.timestamp - lastTagDetectTime >= 0.35 {
-            tagPreviewBusy = true
-            lastTagDetectTime = frame.timestamp
-            writer.async { [weak self] in
-                guard let self else { return }
-                let overlays: [LiveAprilTagOverlay]
-                if let tf = try? self.detector.detect(frame.capturedImage) {
-                    overlays = self.buildTagOverlays(from: tf, frame: frame)
-                } else {
-                    overlays = []
-                }
-                DispatchQueue.main.async {
-                    self.tagPreviewBusy = false
-                    self.liveTagOverlays = overlays
-                }
-            }
         }
         switch frame.camera.trackingState {
         case .normal:
@@ -314,97 +324,125 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             motionPose = nil; motionTimestamp = nil
             return
         }
-        guard normalTrackingFrames >= 3 else {
-            updateGuidance("Stabilizing ARKit tracking...")
-            motionPose = frame.camera.transform; motionTimestamp = frame.timestamp
-            return
-        }
         let pose = frame.camera.transform
-        let now = frame.timestamp
-        guard let previous = motionPose, let previousTime = motionTimestamp else {
+        var shouldCapture = false
+        var speed = 0.0
+        var angularSpeed = 0.0
+        if normalTrackingFrames < 3 {
+            updateGuidance("Stabilizing ARKit tracking...")
             motionPose = pose; motionTimestamp = now
+        } else if let previous = motionPose, let previousTime = motionTimestamp {
+            let dt = now - previousTime
+            if dt >= 0.10 {
+                motionPose = pose; motionTimestamp = now
+                // Discontinuous timestamps invalidate the velocity estimate.
+                if dt > 1 {
+                    updateGuidance("Waiting for stable motion")
+                } else {
+                    speed = Double(poseDistance(previous, pose)) / dt
+                    angularSpeed = poseAngle(previous, pose) / dt
+                    let decision = policy.decide(elapsed: now - lastTimestamp,
+                        translation: lastPose.map { Double(poseDistance($0, pose)) } ?? 0,
+                        rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
+                        speed: speed, angularSpeed: angularSpeed, first: lastPose == nil)
+                    updateGuidance(decision.reason)
+                    shouldCapture = now - lastAttempt >= 0.25 && decision.capture
+                }
+            }
+        } else {
+            motionPose = pose; motionTimestamp = now
+        }
+        if shouldCapture {
+            if ProcessInfo.processInfo.thermalState == .critical {
+                stop(reason: "thermal limit")
+                return
+            }
+            if let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+               let bytes = values.volumeAvailableCapacityForImportantUsage, bytes < minimumFreeBytes {
+                stop(reason: "low storage")
+                return
+            }
+        }
+        guard let ticket = frameGate.reserve(timestamp: now, capture: shouldCapture, overlayInterval: 0.35) else { return }
+        if !shouldCapture {
+            writer.async { [weak self] in
+                guard let self else { return }
+                let overlays: [LiveAprilTagOverlay]
+                if let tf = try? self.detector.detect(frame.capturedImage) {
+                    overlays = self.buildTagOverlays(from: tf, frame: frame)
+                } else {
+                    overlays = []
+                }
+                DispatchQueue.main.async {
+                    let validEpoch = self.frameGate.finish(ticket)
+                    if validEpoch && self.active {
+                        self.displayThrottle.latest.liveTagOverlays = overlays
+                        self.displayThrottle.schedule()
+                    }
+                    if self.finishing && !self.frameGate.isOccupied { self.finalizeSession() }
+                }
+            }
             return
         }
-        let dt = now - previousTime
-        guard dt >= 0.10 else { return }
-        motionPose = pose; motionTimestamp = now
-        // Discontinuous timestamps invalidate the velocity estimate.
-        guard dt <= 1 else { updateGuidance("Waiting for stable motion"); return }
-        let speed = Double(poseDistance(previous, pose)) / dt
-        let angularSpeed = poseAngle(previous, pose) / dt
-        let decision = policy.decide(elapsed: now-lastTimestamp,
-            translation: lastPose.map { Double(poseDistance($0, pose)) } ?? 0,
-            rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
-            speed: speed, angularSpeed: angularSpeed, first: lastPose == nil)
-        updateGuidance(decision.reason)
-        guard !busy, now-lastAttempt >= 0.25, decision.capture else { return }
-        if ProcessInfo.processInfo.thermalState == .critical {
-            stop(reason: "thermal limit")
-            return
-        }
-        if let values = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let bytes = values.volumeAvailableCapacityForImportantUsage, bytes < minimumFreeBytes {
-            stop(reason: "low storage")
-            return
-        }
-        busy = true
-        lastAttempt = frame.timestamp
+        lastAttempt = now
         let capturedPolicy = policy
-        let index = frames
-        if let start = segmentStart, frame.timestamp - start >= segmentDuration || segmentFrames >= maxSegmentFrames {
+        let index = displayThrottle.latest.frames
+        if let start = segmentStart, now - start >= segmentDuration || segmentFrames >= maxSegmentFrames {
             segmentIndex += 1
             segmentNumber = segmentIndex + 1
             segmentStart = nil
             segmentFrames = 0
         }
-        if segmentStart == nil { segmentStart = frame.timestamp }
+        if segmentStart == nil { segmentStart = now }
         let segment = root.appendingPathComponent(String(format: "segment_%06d", segmentIndex), isDirectory: true)
         writer.async { [weak self] in
             guard let self else { return }
-            let result: Result<CaptureResult?, Error> = Result {
+            let result: Result<(CaptureResult?, [LiveAprilTagOverlay]?), Error> = Result {
                 let sharpness = try imageSharpness(frame.capturedImage)
                 let tags = try self.detector.detect(frame.capturedImage)
-                guard capturedPolicy.accepts(sharpness: sharpness, tagsDetected: tags.detections.count) else { return nil }
+                let overlays = ticket.includeOverlay ? self.buildTagOverlays(from: tags, frame: frame) : nil
+                guard capturedPolicy.accepts(sharpness: sharpness, tagsDetected: tags.detections.count) else {
+                    return (nil, overlays)
+                }
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
-                return try self.persist(frame: frame, tags: tags, root: segment, index: index,
-                                        sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
-                                        mode: capturedPolicy.mode.rawValue)
+                let saved = try self.persist(frame: frame, tags: tags, root: segment, index: index,
+                                             sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
+                                             mode: capturedPolicy.mode.rawValue)
+                return (saved, overlays)
             }
             DispatchQueue.main.async {
-                self.busy = false
-                switch result {
-                case .success(let saved):
-                    if let saved {
-                        self.frames += 1; self.segmentFrames += 1
-                        self.lastTimestamp = now
-                        self.lastPose = pose
-                        self.visibleTags = saved.ids
-                        self.seenTags.formUnion(saved.ids)
-                        let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
-                        for id in saved.ids {
-                            self.tagCounts[id, default: 0] += 1
-                            self.tagPositions[id, default: []].append(camPos)
+                let validEpoch = self.frameGate.finish(ticket)
+                if validEpoch {
+                    switch result {
+                    case .success((let saved, let overlays)):
+                        if let overlays {
+                            self.displayThrottle.latest.liveTagOverlays = overlays
                         }
-                        self.baselineReadyTags = self.tagPositions.values.filter { pts in
-                            guard pts.count >= 3 else { return false }
-                            var maxD: Float = 0
-                            for i in 0..<pts.count {
-                                for j in (i+1)..<pts.count {
-                                    maxD = max(maxD, simd_distance(pts[i], pts[j]))
-                                }
+                        if let saved {
+                            self.displayThrottle.latest.frames += 1
+                            self.segmentFrames += 1
+                            self.lastTimestamp = now
+                            self.lastPose = pose
+                            self.displayThrottle.latest.visibleTags = saved.ids
+                            self.displayThrottle.latest.seenTags.formUnion(saved.ids)
+                            let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+                            self.tagReadiness.record(tagIDs: saved.ids, cameraPosition: camPos)
+                            self.displayThrottle.latest.tagCounts = self.tagReadiness.counts
+                            self.displayThrottle.latest.baselineReadyTags = self.tagReadiness.readyCount
+                            if let preview = saved.coveragePreview {
+                                self.displayThrottle.latest.coveragePreview = preview
                             }
-                            return maxD >= 0.12
-                        }.count
-                        if let preview = saved.coveragePreview { self.coveragePreview = preview }
-                    } else {
-                        self.blurredFrames += 1
-                        self.guidance = "Low image detail / possible blur"
+                        } else {
+                            self.displayThrottle.latest.blurredFrames += 1
+                            self.displayThrottle.latest.guidance = "Low image detail / possible blur"
+                        }
+                        self.displayThrottle.schedule()
+                    case .failure(let error):
+                        self.stopReason = "error: " + error.localizedDescription
+                        if self.active { self.stop(reason: self.stopReason) }
                     }
-                case .failure(let error):
-                    self.stopReason = "error: " + error.localizedDescription
-                    if self.active { self.stop(reason: self.stopReason) }
                 }
-                if self.finishing { self.finalizeSession() }
+                if self.finishing && !self.frameGate.isOccupied { self.finalizeSession() }
             }
         }
     }
@@ -414,7 +452,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func updateGuidance(_ value: String) {
-        if guidance != value { guidance = value }
+        if displayThrottle.latest.guidance != value {
+            displayThrottle.latest.guidance = value
+            displayThrottle.schedule()
+        }
     }
 
     func sessionWasInterrupted(_ session: ARSession) { stop(reason: "AR interruption") }

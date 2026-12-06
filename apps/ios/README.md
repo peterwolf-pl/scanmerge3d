@@ -14,7 +14,7 @@ xcodegen generate
 open ScanMergeCapture.xcodeproj
 ```
 
-`project.yml` is authoritative; the generated Xcode project is ignored by git. In Xcode choose your development team, connect your iPhone, select it as the destination and Run. Allow camera access. File sharing and the bundle ID `pl.scanmerge3d.capture` are unchanged. Build verification without installing/signing: `xcodebuild -project ScanMergeCapture.xcodeproj -scheme ScanMergeCapture -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`. Policy checks: `bash test-policy.sh`.
+`project.yml` is authoritative; the generated Xcode project is ignored by git. In Xcode choose your development team, connect your iPhone, select it as the destination and Run. Allow camera access. File sharing and the bundle ID `pl.scanmerge3d.capture` are unchanged. Build verification without installing/signing: `xcodebuild -project ScanMergeCapture.xcodeproj -scheme ScanMergeCapture -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build`. Host-side policy, incremental readiness, frame gate, UI throttle, and AprilTag C bridge reuse checks: `bash test-policy.sh`.
 
 ## Room scan (existing package and transfer)
 

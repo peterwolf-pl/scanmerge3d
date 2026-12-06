@@ -26,6 +26,7 @@ from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
 from .layout import frame_directories
 from .lod import export_lod
+from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
 from .registry import Registry
@@ -63,6 +64,7 @@ class NetworkRequest(BaseModel):
     allow_assisted: bool = False
     bundle_adjust: bool = True
     base_job: str | None = None
+    checkpoints: list[dict] = []
 
 PreviewIndex = Annotated[int, Field(strict=True, ge=0, lt=100_000)]
 
@@ -1392,7 +1394,7 @@ def create_app(workspace, objectcapture_worker=None):
         return assisted_edges
 
     def _compute_network(folder, job, sessions, reference, allow_assisted=False, bundle_adjust=True,
-                         strict_merge=False):
+                         strict_merge=False, checkpoints=()):
         registry = load_registry()
         observations, extracted = {}, {}
         for i, name in enumerate(sessions):
@@ -1434,15 +1436,16 @@ def create_app(workspace, objectcapture_worker=None):
                 registry,
                 reference,
             )
-            metrics = ba["metrics"]
-            network["submap_metrics"] = metrics
-            if strict_merge and not (metrics["converged"] and metrics.get("active_tags", 0) >= 3
-                                     and metrics["final_reproj_rmse_px"] <= metrics["initial_reproj_rmse_px"]):
-                network["merge_refinement_warning"] = (
-                    "Submap refinement was not supported or did not pass its checks; kept the rigid tag network.")
-            else:
-                network["submap_corrections"] = ba["submap_corrections"]
-                network["landmarks"] = ba["landmarks"]
+            if not apply_submap_proposal(network, ba, checkpoints=checkpoints):
+                reason = network["submap_validation"].get("reason") or "Submap refinement rejected"
+                if strict_merge:
+                    network["merge_refinement_warning"] = (
+                        f"Submap refinement was not supported or did not pass its checks ({reason}); kept the rigid tag network."
+                    )
+                else:
+                    network["refinement_warning"] = (
+                        f"Submap refinement rejected ({reason}); kept the rigid tag network."
+                    )
         (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         if not network["ready_for_export"]:
             summary = "; ".join(
@@ -1632,7 +1635,7 @@ def create_app(workspace, objectcapture_worker=None):
     def merge_download(job: str):
         return FileResponse(completed_merge(job) / "merged.ply", filename=f"merged-{job}.ply")
 
-    def _run_extend_network(folder, job, base_job, requested_sessions, allow_assisted, bundle_adjust=True):
+    def _run_extend_network(folder, job, base_job, requested_sessions, allow_assisted, bundle_adjust=True, checkpoints=()):
         base_dir = output / base_job
         base_net = _load_alignment_as_network(base_job)
         base_poses = {s: np.asarray(T, float) for s, T in base_net["T_reference_session"].items()}
@@ -1715,6 +1718,9 @@ def create_app(workspace, objectcapture_worker=None):
             "ready_for_export": ready,
             "threshold_m": base_net.get("threshold_m", 0.015),
         }
+        for key in ("submap_corrections", "landmarks", "submap_metrics", "submap_acceptance"):
+            if key in base_net:
+                network[key] = base_net[key]
         if not ready:
             network["diagnostic_summary"] = "; ".join(
                 f"{s[:8]} accepted={sorted(extracted[s]['corners'].keys())}" for s in all_sessions
@@ -1730,9 +1736,11 @@ def create_app(workspace, objectcapture_worker=None):
                 fixed_sessions=set(base_poses.keys()),
                 existing_corrections=base_net.get("submap_corrections"),
             )
-            network["submap_corrections"] = ba["submap_corrections"]
-            network["submap_metrics"] = ba["metrics"]
-            network["landmarks"] = ba["landmarks"]
+            if not apply_submap_proposal(network, ba, fixed_sessions=set(base_poses.keys()), checkpoints=checkpoints):
+                reason = network["submap_validation"].get("reason") or "Submap refinement rejected"
+                network["refinement_warning"] = (
+                    f"Incremental submap refinement rejected ({reason}); preserved previously accepted alignment."
+                )
         (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         for j_idx, name in enumerate(new_sessions):
             idx = len(base_order) + j_idx
@@ -1751,10 +1759,12 @@ def create_app(workspace, objectcapture_worker=None):
         try:
             update(job,state="running",stage="Extracting markers")
             if request.base_job:
-                _run_extend_network(folder, job, request.base_job, request.sessions, request.allow_assisted, bundle_adjust=request.bundle_adjust)
+                _run_extend_network(folder, job, request.base_job, request.sessions, request.allow_assisted,
+                                    bundle_adjust=request.bundle_adjust, checkpoints=request.checkpoints)
                 return
             network = _compute_network(folder, job, request.sessions, request.reference,
-                                       allow_assisted=request.allow_assisted, bundle_adjust=request.bundle_adjust)
+                                       allow_assisted=request.allow_assisted, bundle_adjust=request.bundle_adjust,
+                                       checkpoints=request.checkpoints)
             update(job,network=network)
             if not network["ready_for_export"]:
                 update(job,state="failed",stage="Network rejected; inspect diagnostics",
@@ -1813,15 +1823,18 @@ def create_app(workspace, objectcapture_worker=None):
         align_path = output / job_id / "alignment.json"
         if net_path.is_file() and not net_path.is_symlink():
             net = json.loads(net_path.read_text())
-            if not net.get("ready_for_export"):
-                raise ValueError("Network alignment is not approved for export")
+            validate_saved_network(net)
             return net
         if align_path.is_file() and not align_path.is_symlink():
             al = json.loads(align_path.read_text())
             if "source" not in al or "target" not in al or "T_target_source" not in al:
                 raise ValueError("Pairwise alignment missing session identifiers")
+            if al["source"] == al["target"]:
+                raise ValueError("Pairwise alignment sessions must be distinct")
+            metric_pose(al["T_target_source"])
             return {
                 "ready_for_export": True,
+                "units": "m",
                 "reference": al["target"],
                 "T_reference_session": {
                     al["target"]: np.eye(4).tolist(),
@@ -1862,8 +1875,10 @@ def create_app(workspace, objectcapture_worker=None):
                 if len(req.sessions) == 2:
                     _, _, al = _compute_pairwise(
                         folder, job, req.sessions[1], req.sessions[0], allow_assisted=True)
+                    metric_pose(al["T_target_source"])
                     network = {
                         "ready_for_export": True,
+                        "units": "m",
                         "reference": req.sessions[0],
                         "T_reference_session": {
                             req.sessions[0]: np.eye(4).tolist(),
@@ -1883,14 +1898,19 @@ def create_app(workspace, objectcapture_worker=None):
                     registry_db.as_capture_registry(),
                     req.sessions[0],
                 )
-                if ba["metrics"].get("free_submaps", 0) > 0:
-                    network = {
-                        "ready_for_export": True,
-                        "reference": req.sessions[0],
-                        "T_reference_session": {req.sessions[0]: np.eye(4).tolist()},
-                        "submap_corrections": ba["submap_corrections"],
-                        "submap_metrics": ba["metrics"],
-                    }
+                network = {
+                    "ready_for_export": True,
+                    "units": "m",
+                    "reference": req.sessions[0],
+                    "T_reference_session": {req.sessions[0]: np.eye(4).tolist()},
+                }
+                if not apply_submap_proposal(network, ba):
+                    network["refinement_warning"] = (
+                        f"Submap refinement rejected ({network['submap_validation'].get('reason')}); kept unadjusted trajectory."
+                    )
+                (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
+                update(job, submap_validation=network["submap_validation"],
+                       refinement_warning=network.get("refinement_warning"))
             alignments = None if network is None else network["T_reference_session"]
             update(job, state="running", stage="Computing metric bounds")
             bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)

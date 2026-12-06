@@ -160,3 +160,93 @@ precondition(snappedCorner.id == landmarks[0].id)
 let customWallPt = RoomGeometryModel.resolvePickedPoint(SIMD3(2.5, 1.3, 0.07), from: landmarks, customIndex: 2)
 precondition(customWallPt.kind == .custom && customWallPt.tagID == nil)
 print("Room guidance checks passed: calibration, wall+furniture snap, Red/Yellow/Green progression, custom 3D pick & ray hit test")
+
+// Phase 1.3: Bounded incremental AprilTag readiness
+var tracker = TagReadinessTracker(minObservations: 3, minBaselineM: 0.12, maxSamplesPerMarker: 16, maxMarkers: 587)
+tracker.record(tagIDs: [5, 5], cameraPosition: SIMD3(0, 0, 0)) // duplicate ID in same frame counts once
+precondition(tracker.counts[5] == 1 && tracker.readyCount == 0)
+tracker.record(tagIDs: [5], cameraPosition: SIMD3(0.05, 0, 0))
+precondition(tracker.counts[5] == 2 && tracker.readyCount == 0)
+tracker.record(tagIDs: [5], cameraPosition: SIMD3(0.11, 0, 0)) // < 0.12 m -> still not ready
+precondition(tracker.counts[5] == 3 && tracker.readyCount == 0)
+precondition(tracker.states[5]?.samples.count == 3)
+tracker.record(tagIDs: [5], cameraPosition: SIMD3(0.125, 0, 0)) // reaches 0.125 m >= 0.12 m
+precondition(tracker.counts[5] == 4 && tracker.readyCount == 1)
+precondition(tracker.states[5]?.isReady == true && tracker.states[5]?.samples.isEmpty == true) // sample buffer freed
+
+// Bounded unready history when dwelling in < 12 cm ball
+for step in 0..<40 {
+    let x = Float(step % 10) * 0.005
+    tracker.record(tagIDs: [9], cameraPosition: SIMD3(x, 0, 0))
+}
+precondition(tracker.counts[9] == 40 && tracker.readyCount == 1)
+precondition((tracker.states[9]?.samples.count ?? 99) <= 16)
+tracker.record(tagIDs: [9], cameraPosition: SIMD3(0.15, 0, 0))
+precondition(tracker.readyCount == 2 && tracker.states[9]?.samples.isEmpty == true)
+tracker.record(tagIDs: [9], cameraPosition: SIMD3(.nan, 0, 0)) // ignores non-finite
+precondition(tracker.counts[9] == 41)
+tracker.reset()
+precondition(tracker.counts.isEmpty && tracker.readyCount == 0 && tracker.states.isEmpty)
+
+// Performance regression: 5,000 frames x 10 markers should complete rapidly in bounded memory
+var perfTracker = TagReadinessTracker()
+let t0 = DispatchTime.now().uptimeNanoseconds
+let perfIDs = Array(0..<10)
+for i in 0..<5_000 {
+    let pos = SIMD3<Float>(Float(i) * 0.001, 0, 0)
+    perfTracker.record(tagIDs: perfIDs, cameraPosition: pos)
+}
+let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+precondition(perfTracker.readyCount == 10 && perfTracker.counts[0] == 5_000)
+precondition(perfTracker.states.values.allSatisfy { $0.samples.isEmpty })
+precondition(elapsedMs < 1_000.0)
+
+// Phase 1.3: TagFrameGate duplicate suppression, serial locking & epoch reset
+var gate = TagFrameGate()
+precondition(gate.reserve(timestamp: .nan, capture: true, overlayInterval: 0.35) == nil)
+let t1 = gate.reserve(timestamp: 1.0, capture: true, overlayInterval: 0.35)!
+precondition(t1.includeOverlay)
+precondition(gate.isOccupied)
+precondition(gate.reserve(timestamp: 1.5, capture: true, overlayInterval: 0.35) == nil) // single slot occupied
+gate.invalidate() // session reset while worker is in-flight
+precondition(gate.isOccupied) // never frees slot early while worker holds frame
+precondition(gate.finish(t1) == false) // stale epoch rejected
+precondition(!gate.isOccupied)
+let t2 = gate.reserve(timestamp: 0.5, capture: false, overlayInterval: 0.35)! // reset allows fresh timestamps
+precondition(gate.finish(t2) == true)
+precondition(gate.reserve(timestamp: 0.5, capture: true, overlayInterval: 0.35) == nil) // duplicate timestamp suppressed
+precondition(gate.reserve(timestamp: 0.4, capture: true, overlayInterval: 0.35) == nil) // backward timestamp suppressed
+
+// Phase 1.3: TagDisplayThrottle coalescing & boundary flush
+var published: [Int] = []
+let throttle = TagDisplayThrottle<Int>(initial: 0, interval: 0.05) { published.append($0) }
+throttle.latest = 1; throttle.schedule()
+throttle.latest = 2; throttle.schedule()
+throttle.latest = 3; throttle.schedule()
+precondition(published.isEmpty)
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+precondition(published == [3])
+throttle.latest = 4
+throttle.flush()
+precondition(published == [3, 4])
+
+#if !SKIP_APRILTAG_C
+// Phase 1.3: AprilTag C bridge buffer reuse & caller immutability
+let bridge = sm_tag_create()!
+defer { sm_tag_destroy(bridge) }
+var luma = [UInt8](repeating: 128, count: 64 * 48)
+for y in 16..<32 { for x in 20..<44 { luma[y * 64 + x] = 250 } }
+let snapshot = luma
+let grow1 = luma.withUnsafeBufferPointer { sm_tag_copy_luma(bridge, $0.baseAddress!, 64, 48, 64) }
+precondition(grow1 == 1)
+var detBuf = [Double](repeating: 0, count: 587 * 13)
+let detCount1 = detBuf.withUnsafeMutableBufferPointer { sm_tag_detect(bridge, $0.baseAddress!, 587) }
+precondition(detCount1 >= 0 && luma == snapshot) // input never mutated
+let reuse = luma.withUnsafeBufferPointer { sm_tag_copy_luma(bridge, $0.baseAddress!, 64, 48, 64) }
+precondition(reuse == 0) // scratch buffer reused without reallocation
+let detCount2 = detBuf.withUnsafeMutableBufferPointer { sm_tag_detect(bridge, $0.baseAddress!, 587) }
+precondition(detCount2 == detCount1)
+let badStride = luma.withUnsafeBufferPointer { sm_tag_copy_luma(bridge, $0.baseAddress!, 64, 48, 32) }
+precondition(badStride == -1)
+#endif
+print(String(format: "Phase 1.3 checks passed: readiness, gate, throttle, AprilTag C reuse (5k frames in %.2f ms)", elapsedMs))

@@ -12,7 +12,7 @@ struct TileParams {
     uint numViews;
     float trunc;
     int minConfidence;
-    uint _pad0;
+    uint continued;
     uint _pad1;
 };
 
@@ -52,8 +52,8 @@ kernel void integrate_tsdf_views(
     float zMax = 5.0f + trunc;
     int minConf = params.minConfidence;
 
-    float val = 0.0f;
-    float w = 0.0f;
+    float val = params.continued ? values[gid] : 0.0f;
+    float w = params.continued ? weights[gid] : 0.0f;
 
     for (uint v = 0; v < params.numViews; v++) {
         ViewRecord vr = views[v];
@@ -122,14 +122,14 @@ struct TileParamsSwift {
     var numViews: UInt32
     var trunc: Float
     var minConfidence: Int32
-    var _pad0: UInt32 = 0
+    var continued: UInt32 = 0
     var _pad1: UInt32 = 0
 }
 
 struct ViewRecordSwift {
-    var p0: Float; var p1: Float; var p2: Float; var p3: Float
-    var p4: Float; var p5: Float; var p6: Float; var p7: Float
-    var p8: Float; var p9: Float; var p10: Float; var p11: Float
+    var p0: Float = 0; var p1: Float = 0; var p2: Float = 0; var p3: Float = 0
+    var p4: Float = 0; var p5: Float = 0; var p6: Float = 0; var p7: Float = 0
+    var p8: Float = 0; var p9: Float = 0; var p10: Float = 0; var p11: Float = 0
     var depthPtr: UInt64
     var confPtr: UInt64
     var wRgb: UInt32
@@ -141,171 +141,186 @@ struct ViewRecordSwift {
 struct RegisteredFrame {
     var w: UInt32
     var h: UInt32
-    var depthBuf: MTLBuffer
-    var confBuf: MTLBuffer
+    var buffer: MTLBuffer
 }
 
-private func readExact(_ fh: FileHandle, count: Int) -> Data? {
-    var collected = Data()
-    collected.reserveCapacity(count)
-    while collected.count < count {
-        let chunk = fh.readData(ofLength: count - collected.count)
-        if chunk.isEmpty { return nil }
-        collected.append(chunk)
+// v2 is a local little-endian protocol. A failed operation closes the session;
+// the client must discard all resident IDs and the unfinished tile.
+private struct WorkerError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+private func input(_ ptr: UnsafeMutableRawPointer, _ count: Int) throws {
+    var offset = 0
+    while offset < count {
+        let n = Darwin.read(STDIN_FILENO, ptr + offset, count - offset)
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { throw WorkerError("truncated worker request") }
+        offset += n
     }
-    return collected
 }
 
-private func readU32(_ fh: FileHandle) -> UInt32? {
-    guard let d = readExact(fh, count: 4) else { return nil }
-    return d.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+private func readNumber<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+    var n: T = 0
+    try withUnsafeMutableBytes(of: &n) { try input($0.baseAddress!, $0.count) }
+    return T(littleEndian: n)
 }
 
-private func writeExact(_ fh: FileHandle, data: Data) {
-    fh.write(data)
+private func outputNumber<T: FixedWidthInteger>(_ value: T) {
+    var n = value.littleEndian
+    withUnsafeBytes(of: &n) { FileHandle.standardOutput.write(Data($0)) }
+}
+
+private func pressure() -> Int32 {
+    var level: Int32 = 0
+    var size = MemoryLayout.size(ofValue: level)
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 ? level : 0
+}
+
+private func capabilities(_ device: MTLDevice?) -> [String: Any] {
+    ["protocol": 2, "metal": device != nil, "device": device?.name ?? "",
+     "physical_memory": ProcessInfo.processInfo.physicalMemory,
+     "recommended_working_set": device?.recommendedMaxWorkingSetSize ?? 0,
+     "max_buffer_length": device?.maxBufferLength ?? 0,
+     "page_bytes": Int(getpagesize()), "pressure": pressure(), "max_views": 64]
 }
 
 private func runServer() throws {
-    guard let device = MTLCreateSystemDefaultDevice(),
-          let queue = device.makeCommandQueue() else {
-        throw NSError(domain: "MetalTSDF", code: 1, userInfo: [NSLocalizedDescriptionKey: "No Metal GPU available"])
+    guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+        throw WorkerError("No Metal GPU available")
     }
     let library = try device.makeLibrary(source: tsdfKernelSource, options: nil)
     guard let fn = library.makeFunction(name: "integrate_tsdf_views") else {
-        throw NSError(domain: "MetalTSDF", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing Metal kernel"])
+        throw WorkerError("Missing Metal kernel")
     }
     let pipeline = try device.makeComputePipelineState(function: fn)
+    let hello = try JSONSerialization.data(withJSONObject: capabilities(device))
+    outputNumber(UInt32(hello.count))
+    FileHandle.standardOutput.write(hello)
 
-    let stdinFH = FileHandle.standardInput
-    let stdoutFH = FileHandle.standardOutput
-
+    let page = Int(getpagesize())
+    func charge(_ n: Int) -> Int { ((n + page - 1) / page) * page }
+    var budget = 0
     var frames = [UInt32: RegisteredFrame]()
-    var valBuf: MTLBuffer? = nil
-    var weightBuf: MTLBuffer? = nil
-    var bufCapacityBytes = 0
+    var resident = 0
+    var work: MTLBuffer?
+    var volumeBytes = 0, planeStride = 0
+    var shape = SIMD3<UInt32>(0, 0, 0)
+    var accumulated = false
 
-    let ack = Data([1])
-
-    while let cmd = readU32(stdinFH) {
-        switch cmd {
-        case 0:
-            return
-
-        case 1:
-            guard let frameId = readU32(stdinFH),
-                  let w = readU32(stdinFH),
-                  let h = readU32(stdinFH) else { return }
-            let pix = Int(w) * Int(h)
-            guard let depthData = readExact(stdinFH, count: pix * 4),
-                  let confData = readExact(stdinFH, count: pix) else { return }
-            guard let dBuf = depthData.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: pix * 4, options: .storageModeShared) }),
-                  let cBuf = confData.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: pix, options: .storageModeShared) }) else {
-                throw NSError(domain: "MetalTSDF", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed allocating frame GPU buffer"])
-            }
-            frames[frameId] = RegisteredFrame(w: w, h: h, depthBuf: dBuf, confBuf: cBuf)
-            writeExact(stdoutFH, data: ack)
-
-        case 2:
-            guard let hdr = readExact(stdinFH, count: 28) else { return }
-            let nx = hdr.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self).littleEndian }
-            let ny = hdr.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self).littleEndian }
-            let nz = hdr.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self).littleEndian }
-            let trunc = hdr.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Float.self) }
-            let minConf = hdr.withUnsafeBytes { $0.load(fromByteOffset: 16, as: Int32.self).littleEndian }
-            let numViews = hdr.withUnsafeBytes { $0.load(fromByteOffset: 20, as: UInt32.self).littleEndian }
-            let _ = hdr.withUnsafeBytes { $0.load(fromByteOffset: 24, as: UInt32.self).littleEndian }
-
-            let viewStride = 68
-            guard let viewsRaw = readExact(stdinFH, count: Int(numViews) * viewStride) else { return }
-
-            var records = [ViewRecordSwift]()
-            var activeFrames = [RegisteredFrame]()
-            records.reserveCapacity(Int(numViews))
-            viewsRaw.withUnsafeBytes { ptr in
-                for vi in 0..<Int(numViews) {
-                    let base = vi * viewStride
-                    let frameId = ptr.load(fromByteOffset: base, as: UInt32.self).littleEndian
-                    let wRgb = ptr.load(fromByteOffset: base + 4, as: UInt32.self).littleEndian
-                    let hRgb = ptr.load(fromByteOffset: base + 8, as: UInt32.self).littleEndian
-                    let wD = ptr.load(fromByteOffset: base + 12, as: UInt32.self).littleEndian
-                    let hD = ptr.load(fromByteOffset: base + 16, as: UInt32.self).littleEndian
-                    guard let fr = frames[frameId], fr.w == wD, fr.h == hD else { continue }
-                    activeFrames.append(fr)
-                    let mOff = base + 20
-                    records.append(ViewRecordSwift(
-                        p0: ptr.load(fromByteOffset: mOff + 0, as: Float.self),
-                        p1: ptr.load(fromByteOffset: mOff + 4, as: Float.self),
-                        p2: ptr.load(fromByteOffset: mOff + 8, as: Float.self),
-                        p3: ptr.load(fromByteOffset: mOff + 12, as: Float.self),
-                        p4: ptr.load(fromByteOffset: mOff + 16, as: Float.self),
-                        p5: ptr.load(fromByteOffset: mOff + 20, as: Float.self),
-                        p6: ptr.load(fromByteOffset: mOff + 24, as: Float.self),
-                        p7: ptr.load(fromByteOffset: mOff + 28, as: Float.self),
-                        p8: ptr.load(fromByteOffset: mOff + 32, as: Float.self),
-                        p9: ptr.load(fromByteOffset: mOff + 36, as: Float.self),
-                        p10: ptr.load(fromByteOffset: mOff + 40, as: Float.self),
-                        p11: ptr.load(fromByteOffset: mOff + 44, as: Float.self),
-                        depthPtr: fr.depthBuf.gpuAddress,
-                        confPtr: fr.confBuf.gpuAddress,
-                        wRgb: wRgb, hRgb: hRgb, wDepth: wD, hDepth: hD
-                    ))
+    func checkedBuffer(_ bytes: Int) throws -> MTLBuffer {
+        guard bytes > 0, bytes <= device.maxBufferLength,
+              let buf = device.makeBuffer(length: bytes, options: .storageModeShared),
+              buf.allocatedSize <= bytes else { throw WorkerError("Metal allocation failed or exceeds charged bytes") }
+        return buf
+    }
+    func ack() {
+        outputNumber(UInt32(1))
+        outputNumber(UInt32(frames.count))
+        outputNumber(UInt64(resident))
+        outputNumber(UInt64(work?.length ?? 0))
+        outputNumber(UInt64(device.currentAllocatedSize))
+    }
+    while true {
+        let cmd = try readNumber(UInt32.self)
+        if cmd == 0 { return }
+        // Drain command-buffer/resource autoreleases between synchronous requests.
+        try autoreleasepool {
+            switch cmd {
+            case 1: // set budget and prepare/reset a tile; 0x0x0 just configures registration
+                let cap = try readNumber(UInt64.self)
+                let nx = try readNumber(UInt32.self), ny = try readNumber(UInt32.self), nz = try readNumber(UInt32.self)
+                guard cap > 0, cap <= min(2 << 30, device.recommendedMaxWorkingSetSize),
+                      nx <= 8_000_000, ny <= 8_000_000, nz <= 8_000_000,
+                      UInt64(nx) * UInt64(ny) <= 8_000_000,
+                      UInt64(nx) * UInt64(ny) * UInt64(nz) <= 8_000_000 else { throw WorkerError("Invalid tile budget") }
+                budget = Int(cap)
+                shape = SIMD3(nx, ny, nz)
+                volumeBytes = Int(nx) * Int(ny) * Int(nz) * 4
+                planeStride = charge(volumeBytes)
+                let need = volumeBytes == 0 ? 0 : 2 * planeStride + charge(64 * MemoryLayout<ViewRecordSwift>.stride)
+                guard resident + need <= budget else { throw WorkerError("Tile exceeds budget") }
+                if work?.length != need {
+                    work = nil
+                    if need > 0 { work = try checkedBuffer(need) }
                 }
-            }
-
-            let totalVoxels = Int(nx) * Int(ny) * Int(nz)
-            let neededBytes = max(4, totalVoxels * 4)
-            if neededBytes > bufCapacityBytes {
-                valBuf = device.makeBuffer(length: neededBytes, options: .storageModeShared)
-                weightBuf = device.makeBuffer(length: neededBytes, options: .storageModeShared)
-                bufCapacityBytes = neededBytes
-            }
-            guard let vBuf = valBuf, let wBuf = weightBuf else {
-                throw NSError(domain: "MetalTSDF", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed allocating TSDF volume buffer"])
-            }
-
-            if records.isEmpty {
-                memset(vBuf.contents(), 0, totalVoxels * 4)
-                memset(wBuf.contents(), 0, totalVoxels * 4)
-            } else {
-                var tileParams = TileParamsSwift(
-                    nx: nx, ny: ny, nz: nz, numViews: UInt32(records.count),
-                    trunc: trunc, minConfidence: minConf
-                )
-                guard let viewsBuf = records.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: MemoryLayout<ViewRecordSwift>.stride * records.count, options: .storageModeShared) }),
-                      let cmdBuf = queue.makeCommandBuffer(),
-                      let enc = cmdBuf.makeComputeCommandEncoder() else {
-                    throw NSError(domain: "MetalTSDF", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed creating Metal compute pass"])
+                accumulated = false
+                ack()
+            case 4: // batch register (one ACK commits all IDs)
+                let count = try readNumber(UInt32.self)
+                guard (1...64).contains(count) else { throw WorkerError("Invalid registration count") }
+                for _ in 0..<count {
+                    let id = try readNumber(UInt32.self), w = try readNumber(UInt32.self), h = try readNumber(UInt32.self)
+                    guard (1...8192).contains(w), (1...8192).contains(h), frames[id] == nil else {
+                        throw WorkerError("Invalid registration")
+                    }
+                    let pix = Int(w) * Int(h)
+                    let bytes = charge(pix * 5)
+                    guard bytes <= budget - resident - (work?.length ?? 0) else { throw WorkerError("Frame budget exceeded") }
+                    let buf = try checkedBuffer(bytes)
+                    try input(buf.contents(), pix * 5)
+                    frames[id] = RegisteredFrame(w: w, h: h, buffer: buf)
+                    resident += bytes
                 }
+                ack()
+            case 5: // release acknowledged only after the previous compute has finished
+                let count = try readNumber(UInt32.self)
+                guard count <= UInt32(frames.count) else { throw WorkerError("Bad release count") }
+                for _ in 0..<count {
+                    let id = try readNumber(UInt32.self)
+                    guard let fr = frames.removeValue(forKey: id) else { throw WorkerError("Unknown release ID") }
+                    resident -= fr.buffer.length
+                }
+                ack()
+            case 2: // accumulate in original view order, with reusable packed volume/view storage
+                let trunc = Float(bitPattern: try readNumber(UInt32.self))
+                let conf = try readNumber(Int32.self), count = try readNumber(UInt32.self)
+                guard let work, trunc.isFinite, trunc > 0, (0...2).contains(conf), (1...64).contains(count),
+                      let cm = queue.makeCommandBuffer(), let enc = cm.makeComputeCommandEncoder() else {
+                    throw WorkerError("Invalid integration or compute allocation")
+                }
+                let viewOffset = 2 * planeStride
+                let records = (work.contents() + viewOffset).assumingMemoryBound(to: ViewRecordSwift.self)
+                for i in 0..<Int(count) {
+                    let id = try readNumber(UInt32.self), wRGB = try readNumber(UInt32.self), hRGB = try readNumber(UInt32.self)
+                    let w = try readNumber(UInt32.self), h = try readNumber(UInt32.self)
+                    guard wRGB > 0, hRGB > 0, let fr = frames[id], fr.w == w, fr.h == h else { throw WorkerError("Missing/mismatched frame") }
+                    var vr = ViewRecordSwift(depthPtr: fr.buffer.gpuAddress,
+                                             confPtr: fr.buffer.gpuAddress + UInt64(w) * UInt64(h) * 4,
+                                             wRgb: wRGB, hRgb: hRGB, wDepth: w, hDepth: h)
+                    // The twelve little-endian projection floats are the first 48 bytes of the GPU record.
+                    try withUnsafeMutableBytes(of: &vr) { try input($0.baseAddress!, 48) }
+                    records[i] = vr
+                    enc.useResource(fr.buffer, usage: .read)
+                }
+                var params = TileParamsSwift(nx: shape.x, ny: shape.y, nz: shape.z, numViews: count,
+                                            trunc: trunc, minConfidence: conf, continued: accumulated ? 1 : 0)
                 enc.setComputePipelineState(pipeline)
-                enc.setBytes(&tileParams, length: MemoryLayout<TileParamsSwift>.stride, index: 0)
-                enc.setBuffer(viewsBuf, offset: 0, index: 1)
-                enc.setBuffer(vBuf, offset: 0, index: 2)
-                enc.setBuffer(wBuf, offset: 0, index: 3)
-                for fr in activeFrames {
-                    enc.useResource(fr.depthBuf, usage: .read)
-                    enc.useResource(fr.confBuf, usage: .read)
-                }
-                let tgSize = MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, 256), height: 1, depth: 1)
-                let gridSize = MTLSize(width: totalVoxels, height: 1, depth: 1)
-                enc.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
+                enc.setBytes(&params, length: MemoryLayout<TileParamsSwift>.stride, index: 0)
+                enc.setBuffer(work, offset: viewOffset, index: 1)
+                enc.setBuffer(work, offset: 0, index: 2)
+                enc.setBuffer(work, offset: planeStride, index: 3)
+                enc.dispatchThreads(MTLSize(width: volumeBytes / 4, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: min(pipeline.maxTotalThreadsPerThreadgroup, 256), height: 1, depth: 1))
                 enc.endEncoding()
-                cmdBuf.commit()
-                cmdBuf.waitUntilCompleted()
-                if let err = cmdBuf.error { throw err }
+                cm.commit()
+                cm.waitUntilCompleted()
+                if let err = cm.error { throw err }
+                accumulated = true
+                ack()
+            case 6: // read only a finished tile (no accumulation round-trip between batches)
+                guard accumulated, let work else { throw WorkerError("No integrated tile") }
+                outputNumber(UInt64(volumeBytes))
+                for offset in [0, planeStride] {
+                    FileHandle.standardOutput.write(Data(bytesNoCopy: work.contents() + offset, count: volumeBytes, deallocator: .none))
+                }
+            case 7:
+                outputNumber(pressure())
+            default:
+                throw WorkerError("Unknown v2 command")
             }
-
-            var outLen = UInt64(totalVoxels * 4).littleEndian
-            let lenData = withUnsafeBytes(of: &outLen) { Data($0) }
-            writeExact(stdoutFH, data: lenData)
-            writeExact(stdoutFH, data: Data(bytesNoCopy: vBuf.contents(), count: totalVoxels * 4, deallocator: .none))
-            writeExact(stdoutFH, data: Data(bytesNoCopy: wBuf.contents(), count: totalVoxels * 4, deallocator: .none))
-
-        case 3:
-            frames.removeAll()
-            writeExact(stdoutFH, data: ack)
-
-        default:
-            throw NSError(domain: "MetalTSDF", code: 6, userInfo: [NSLocalizedDescriptionKey: "Unknown command \(cmd)"])
         }
     }
 }
@@ -314,7 +329,7 @@ let args = Array(CommandLine.arguments.dropFirst())
 do {
     if args == ["--check"] {
         let dev = MTLCreateSystemDefaultDevice()
-        let payload: [String: Any] = ["event": "capability", "metal": dev != nil, "device": dev?.name ?? ""]
+        let payload = capabilities(dev)
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         print(String(data: data, encoding: .utf8) ?? "{}")
         exit(dev != nil ? 0 : 2)
@@ -323,10 +338,10 @@ do {
             inputURL: URL(fileURLWithPath: args[1]),
             outputURL: URL(fileURLWithPath: args[2])
         )
-    } else if args.isEmpty || args == ["--server"] {
+    } else if args == ["--server-v2"] {
         try runServer()
     } else {
-        fputs("Usage: scanmerge-metal-tsdf [--check | --server | --usdz-to-glb INPUT.usdz OUTPUT.glb]\n", stderr)
+        fputs("Usage: scanmerge-metal-tsdf [--check | --server-v2 | --usdz-to-glb INPUT.usdz OUTPUT.glb]\n", stderr)
         exit(2)
     }
 } catch {

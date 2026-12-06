@@ -11,6 +11,16 @@ For multiple captures provide --network pointing to a successful Studio network.
 
 Output: config.json, tile-ID/mesh.ply (if observed), tile-ID/tile.json, and tileset.json after completion. This is a ScanMerge-specific manifest, NOT an OGC 3D Tiles tileset. Empty tiles are recorded rather than fabricated. A 96-cell core at 20 mm covers 1.92 m per axis. The maximum tile count is 10,000, frame index 100,000, and working volume 8 million voxels. All frames are indexed in memory; this is not a sparse out-of-core voxel hash. Actual peak memory includes mesh extraction. No color textures, seam welding, LOD, browser mesh rendering or automatic ROI detection yet. Real device and architectural field validation remain required.
 
+## Metal GPU TSDF and memory management (Phase 1.1)
+
+When `apps/macos-tsdf` is built on Apple Silicon (`bash apps/macos-tsdf/build.sh`), `scanmerge3d.tiles` defaults to `backend="auto"` and negotiates protocol v2 with `scanmerge-metal-tsdf`:
+
+- **Resource-aware budgets & policies:** `MetalSettings(policy, budget_mib, timeout_s)` supports `Automatic`, `Conservative`, `Balanced`, `Performance`, and `Custom` (in `(0, 2048]` MiB). Budgets are bounded by `MTLDevice.recommendedMaxWorkingSetSize`, physical memory, `maxBufferLength`, and runtime macOS VM pressure (`kern.memorystatus_vm_pressure_level`), checked dynamically across tiles and batches.
+- **Bounded LRU GPU frame cache & reusable workspace:** Depth (`f32le`) and confidence (`u8`) rasters are packed into one shared `MTLBuffer` per frame and evicted in LRU order before exceeding the negotiated working-set budget. Large view lists (>64 views or exceeding remaining frame budget) split into sequential continuation batches reusing the tile workspace buffer without round-tripping intermediate TSDF grids to CPU.
+- **Deadlines, restart & non-mixed CPU fallback:** IPC requests enforce `timeout_s`. On worker crash/timeout/pressure reduction, `tiles` discards the old worker and stale IDs, restarts the worker once, and retries the tile from scratch. Under `backend="auto"`, unrecoverable worker or budget errors fall back cleanly to a fresh CPU TSDF integration for that tile without mixing partial GPU/CPU buffers; explicit `backend="metal"` fails closed. Every `tile.json` and `tileset.json` records backend provenance, `metal_settings`, and `metal_telemetry` (hits, misses, evictions, restarts, fallbacks, peak resource/device bytes).
+
+Status: implemented, Metal worker compiled and synthetically tested on Apple M2; multi-room physical capture benchmarks remain pending.
+
 ## GLB catalogue
 
 Export verified tile meshes to independent GLB 2.0 assets:
