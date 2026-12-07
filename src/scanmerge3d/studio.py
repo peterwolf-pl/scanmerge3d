@@ -23,6 +23,7 @@ from .calibration import load_calibration, save_calibration
 from .capture import extract
 from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
+from .estimator import estimate_reconstruction_workload
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
 from .layout import frame_directories
@@ -31,6 +32,7 @@ from .marker_network import build_connectivity_graph
 from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
+from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, resolve_reconstruction_profile
 from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
@@ -96,8 +98,13 @@ class MergeRequest(BaseModel):
 class ReconstructRequest(BaseModel):
     sessions: list[str] = []
     scene_name: str
+    profile: str | None = None
+    operation_mode: str = "full"
     voxel_mm: float = 20.0
+    tile_cells: int | None = None
+    halo_cells: int | None = None
     frame_step: int = 1
+    min_confidence: int | None = None
     colorize: bool = True
     appearance_mode: str = "uv"
     atlas_size: int = 1024
@@ -105,10 +112,31 @@ class ReconstructRequest(BaseModel):
     harmonize: bool = True
     bundle_adjust: bool = True
     tsdf_backend: str = "auto"
+    weld_seams: bool = False
     network_job: str | None = None
     base_scene: str | None = None
     building: str = ""
     floor: str = ""
+    room: str = ""
+    bounds: list[float] | None = None
+
+
+class EstimateRequest(BaseModel):
+    sessions: list[str] = []
+    profile: str | None = None
+    operation_mode: str = "full"
+    voxel_mm: float = 20.0
+    tile_cells: int | None = None
+    halo_cells: int | None = None
+    frame_step: int = 1
+    min_confidence: int | None = None
+    colorize: bool = True
+    appearance_mode: str = "uv"
+    atlas_size: int = 1024
+    bundle_adjust: bool = True
+    tsdf_backend: str = "auto"
+    network_job: str | None = None
+    base_scene: str | None = None
     room: str = ""
     bounds: list[float] | None = None
 
@@ -1920,7 +1948,53 @@ def create_app(workspace, objectcapture_worker=None):
                     return base_scene_dir, p
         raise ValueError("Base scene does not have matching TSDF tiles on disk")
 
-    def run_reconstruct(job, req, network, base_info=None):
+    def _resolve_reconstruct_settings(req, allow_bounds_volume=None):
+        op_mode = str(req.operation_mode or "full").strip().lower()
+        if op_mode not in OPERATION_MODES:
+            raise ValueError(f"Invalid operation_mode; expected one of {OPERATION_MODES}")
+        if op_mode == "selected_region" and req.bounds is None:
+            raise ValueError("Selected-region reconstruction requires 6-element metric bounds")
+        if op_mode == "selected_room" and not str(req.room or "").strip():
+            raise ValueError("Selected-room reconstruction requires a room name")
+        if op_mode in ("texture_only", "incremental") and not req.base_scene:
+            raise ValueError(f"{op_mode} mode requires an existing base_scene")
+
+        fset = getattr(req, "model_fields_set", set())
+        overrides = {}
+        for key in ("voxel_mm", "tile_cells", "halo_cells", "frame_step", "min_confidence", "atlas_size", "bundle_adjust", "tsdf_backend"):
+            val = getattr(req, key, None)
+            if val is not None and (req.profile is None or key in fset):
+                overrides[key] = val
+        resolved = resolve_reconstruction_profile(
+            profile=req.profile or "custom",
+            overrides=overrides,
+            bounds_volume_m3=allow_bounds_volume,
+        )
+        appearance_mode = "none" if (op_mode == "geometry_only" or not req.colorize) else req.appearance_mode
+        if appearance_mode not in ("uv", "vertex", "none"):
+            raise ValueError("Invalid appearance mode")
+        if op_mode == "texture_only" and appearance_mode == "none":
+            appearance_mode = "uv"
+        return op_mode, resolved, appearance_mode
+
+    def _select_room_sessions(room_name: str) -> list[str]:
+        target_low = room_name.strip().lower()
+        room_tags = {
+            int(m["tag_id"])
+            for m in registry_db.list()
+            if str(m.get("room") or "").strip().lower() == target_low
+        }
+        matched = []
+        for item in _scan_catalog(include_tags=True):
+            if item.get("state") != "complete" or not item.get("has_depth"):
+                continue
+            label_low = str(item.get("label") or "").strip().lower()
+            has_tag = bool(room_tags & set(item.get("tags") or []))
+            if target_low in label_low or has_tag:
+                matched.append(item["name"])
+        return matched
+
+    def run_reconstruct(job, req, network, base_info=None, resolved=None, op_mode="full", appearance_mode=None):
         folder = output / job
         try:
             captures = [scan(name) for name in req.sessions]
@@ -1941,10 +2015,10 @@ def create_app(workspace, objectcapture_worker=None):
                     }
                 else:
                     network = _compute_network(folder, job, req.sessions, req.sessions[0],
-                                               allow_assisted=True, bundle_adjust=req.bundle_adjust)
+                                               allow_assisted=True, bundle_adjust=resolved["bundle_adjust"] if resolved else req.bundle_adjust)
                     if not network["ready_for_export"]:
                         raise ValueError("Multi-session network rejected: " + network.get("diagnostic_summary", "inspect network.json"))
-            elif len(req.sessions) == 1 and network is None and req.bundle_adjust:
+            elif len(req.sessions) == 1 and network is None and (resolved["bundle_adjust"] if resolved else req.bundle_adjust):
                 update(job, state="running", stage="Optimizing intra-session submaps (removing ARKit drift)")
                 ba = optimize_submaps(
                     {req.sessions[0]: captures[0]},
@@ -1968,27 +2042,52 @@ def create_app(workspace, objectcapture_worker=None):
             alignments = None if network is None else network["T_reference_session"]
             update(job, state="running", stage="Computing metric bounds")
             bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)
-            tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
+            cfg = resolved or _resolve_reconstruct_settings(req)[1]
+            mode = appearance_mode if appearance_mode is not None else ("none" if not req.colorize else req.appearance_mode)
             scene_dir = root / "scenes" / req.scene_name
             base_scene_dir, base_tiles_dir = base_info if base_info else (None, None)
             cb = lambda done, total, msg: update(job, stage=msg, progress=round(done / max(1, total), 3))
-            if base_tiles_dir is not None:
+            if op_mode == "texture_only" and base_tiles_dir is not None:
+                tiles_dir = base_tiles_dir
+                tiles_res = json.loads((tiles_dir / "tileset.json").read_text())
+                reused_tiles_count = len(tiles_res.get("tiles", []))
+                recomputed_tiles_count = 0
+                update(job, stage=f"Re-baking {mode} textures on existing TSDF tiles")
+            elif base_tiles_dir is not None:
+                tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
                 update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
-                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=req.tsdf_backend)
+                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=cfg["tsdf_backend"])
+                reused_tiles_count = tiles_res.get("reused_tiles")
+                recomputed_tiles_count = tiles_res.get("recomputed_tiles")
             else:
-                update(job, stage=f"Integrating TSDF tiles ({req.voxel_mm:g} mm)")
-                tiles_res = run_tiles(captures, tiles_dir, bounds, voxel=req.voxel_mm / 1000.0,
-                                      network=network, frame_step=req.frame_step, progress=cb, backend=req.tsdf_backend)
-            mode = "none" if not req.colorize else req.appearance_mode
+                tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
+                update(job, stage=f"Integrating TSDF tiles ({cfg['voxel_mm']:g} mm, {cfg['tsdf_backend']})")
+                tiles_res = run_tiles(
+                    captures, tiles_dir, bounds,
+                    voxel=cfg["voxel_mm"] / 1000.0,
+                    cells=cfg["tile_cells"],
+                    halo=cfg["halo_cells"],
+                    network=network,
+                    confidence=cfg["min_confidence"],
+                    frame_step=cfg["frame_step"],
+                    progress=cb,
+                    backend=cfg["tsdf_backend"],
+                    profile_provenance=cfg,
+                    weld_seams=bool(getattr(req, "weld_seams", False)),
+                )
+                reused_tiles_count = tiles_res.get("reused_tiles")
+                recomputed_tiles_count = tiles_res.get("recomputed_tiles")
             if mode in ("uv", "vertex"):
                 msg = ("Baking photographic UV textures & exporting GLB scene"
                        if mode == "uv" else "Projecting photographic vertex colors & exporting GLB scene")
                 update(job, stage=msg)
+                tex_base_scene = None if op_mode == "texture_only" else base_scene_dir
+                tex_base_tiles = None if op_mode == "texture_only" else base_tiles_dir
                 scene_res = export_colored_scene(
                     tiles_dir, captures, scene_dir,
                     building=req.building, floor=req.floor, room=req.room,
-                    base_scene=base_scene_dir, base_tiles=base_tiles_dir, progress=cb,
-                    mode=mode, atlas_size=req.atlas_size, mask_tags=req.mask_tags, harmonize=req.harmonize,
+                    base_scene=tex_base_scene, base_tiles=tex_base_tiles, progress=cb,
+                    mode=mode, atlas_size=cfg["atlas_size"], mask_tags=req.mask_tags, harmonize=req.harmonize,
                 )
             else:
                 update(job, stage="Generating LOD GLB streaming scene")
@@ -1998,41 +2097,90 @@ def create_app(workspace, objectcapture_worker=None):
             (scene_dir / "studio-tiles.json").write_text(json.dumps({"tiles_dir": tiles_dir.name}))
             update(job, state="complete", stage="Finished", progress=1.0,
                    scene_name=req.scene_name,
+                   profile=cfg["profile_id"],
+                   operation_mode=op_mode,
+                   backend=tiles_res.get("backend"),
                    triangles=tiles_res["triangles"],
                    tiles=len(scene_res["tiles"]),
-                   reused_tiles=tiles_res.get("reused_tiles"),
-                   recomputed_tiles=tiles_res.get("recomputed_tiles"),
+                   reused_tiles=reused_tiles_count,
+                   recomputed_tiles=recomputed_tiles_count,
+                   boundary_consistency=tiles_res.get("boundary_consistency"),
                    bounds=bounds)
         except Exception as e:
             update(job, state="failed", stage="Stopped", error=str(e))
+
+    @app.get("/api/reconstruction/profiles")
+    def reconstruction_profiles():
+        return list_profiles_payload()
+
+    @app.post("/api/reconstruct/estimate")
+    def estimate_reconstruct(req: EstimateRequest):
+        try:
+            op_mode, cfg, app_mode = _resolve_reconstruct_settings(req)
+            network = None
+            sessions = list(req.sessions)
+            if op_mode == "selected_room" and not sessions:
+                sessions = _select_room_sessions(req.room)
+            if req.network_job:
+                if not JOB_ID.fullmatch(req.network_job):
+                    raise ValueError("Invalid alignment job ID")
+                network = _load_alignment_as_network(req.network_job)
+                if not sessions:
+                    sessions = list(network["T_reference_session"].keys())
+            if req.base_scene:
+                _, base_tiles_dir = _find_base_tiles(req.base_scene)
+                base_sources = [s["name"] for s in json.loads((base_tiles_dir / "tileset.json").read_text())["sources"]]
+                for bname in base_sources:
+                    if bname not in sessions:
+                        sessions.append(bname)
+            if not sessions:
+                raise ValueError("Select one or more sessions to estimate")
+            captures = [scan(name) for name in sessions]
+            alignments = None if network is None else network["T_reference_session"]
+            bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)
+            if req.profile == "auto_hardware":
+                vol_m3 = float(np.prod(np.asarray(bounds[3:], float) - np.asarray(bounds[:3], float)))
+                _, cfg, app_mode = _resolve_reconstruct_settings(req, allow_bounds_volume=vol_m3)
+            est = estimate_reconstruction_workload(
+                captures,
+                bounds,
+                voxel_m=cfg["voxel_mm"] / 1000.0,
+                tile_cells=cfg["tile_cells"],
+                halo_cells=cfg["halo_cells"],
+                frame_step=cfg["frame_step"],
+                atlas_size=cfg["atlas_size"],
+                appearance_mode=app_mode,
+                tsdf_backend=cfg["tsdf_backend"],
+                network=network,
+                operation_mode=op_mode,
+            )
+            est["profile"] = cfg
+            est["bounds"] = [round(float(x), 4) for x in bounds]
+            est["sessions"] = sessions
+            return est
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/api/reconstruct")
     def submit_reconstruct(req: ReconstructRequest):
         try:
             if not SCENE_NAME.fullmatch(req.scene_name):
                 raise ValueError("Invalid scene name")
-            if not 5.0 <= req.voxel_mm <= 100.0:
-                raise ValueError("Voxel spacing must be 5-100 mm")
-            if not 1 <= req.frame_step <= 10:
-                raise ValueError("Frame step must be 1-10")
-            if req.appearance_mode not in ("uv", "vertex", "none"):
-                raise ValueError("Invalid appearance mode")
-            if req.tsdf_backend not in ("auto", "metal", "cpu"):
-                raise ValueError("Invalid TSDF backend")
-            if not 128 <= int(req.atlas_size) <= 4096:
-                raise ValueError("Atlas size must be 128-4096")
+            op_mode, cfg, app_mode = _resolve_reconstruct_settings(req)
             scene_dir = root / "scenes" / req.scene_name
             if scene_dir.exists():
                 raise ValueError("Scene name already exists; choose a new scene name")
             network = None
+            if op_mode == "selected_room" and not req.sessions:
+                req.sessions = _select_room_sessions(req.room)
+                if not req.sessions:
+                    raise ValueError(f"No complete captures found matching room {req.room!r}")
             if req.network_job:
                 if not JOB_ID.fullmatch(req.network_job):
                     raise ValueError("Invalid alignment job ID")
                 network = _load_alignment_as_network(req.network_job)
                 if not req.sessions:
                     req.sessions = list(network["T_reference_session"].keys())
-            if not req.sessions or len(set(req.sessions)) != len(req.sessions):
-                raise ValueError("Select one or more distinct sessions (or pick an alignment job)")
             base_info = None
             if req.base_scene:
                 base_scene_dir, base_tiles_dir = _find_base_tiles(req.base_scene)
@@ -2041,6 +2189,8 @@ def create_app(workspace, objectcapture_worker=None):
                 for bname in base_sources:
                     if bname not in req.sessions:
                         req.sessions.append(bname)
+            if not req.sessions or len(set(req.sessions)) != len(req.sessions):
+                raise ValueError("Select one or more distinct sessions (or pick an alignment job)")
             for name in req.sessions:
                 p = scan(name)
                 m = json.loads((p / "manifest.json").read_text())
@@ -2080,8 +2230,8 @@ def create_app(workspace, objectcapture_worker=None):
             job = uuid4().hex
             (output / job).mkdir()
             jobs[job] = {"id": job, "state": "queued", "stage": "Queued", "scene_name": req.scene_name}
-        executor.submit(run_reconstruct, job, req, network, base_info)
-        return {"id": job}
+        executor.submit(run_reconstruct, job, req, network, base_info, cfg, op_mode, app_mode)
+        return {"id": job, "profile": cfg["profile_id"], "operation_mode": op_mode}
 
     @app.get("/api/jobs/{job}")
     def status(job: str):

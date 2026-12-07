@@ -481,9 +481,9 @@ def bake_atlas(
 
     lower = vertices.min(0)
     upper = vertices.max(0)
-    visible_frames = [
-        fr for fr in frames if visible_fn(fr[4], fr[5], fr[6], lower, upper, tolerance)
-    ]
+    from scanmerge3d.spatial_index import index_frames_to_aabbs
+    cand_indices = index_frames_to_aabbs(frames, [(lower, upper)], tolerance, visible_fn)[0]
+    visible_frames = [frames[i] for i in cand_indices]
 
     gains = np.ones(len(visible_frames), dtype=np.float64)
     if harmonize and len(visible_frames) > 1:

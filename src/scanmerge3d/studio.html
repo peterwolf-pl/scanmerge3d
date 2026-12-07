@@ -144,23 +144,41 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
     </div>
     <div style="flex:1;min-width:240px">
       <label>Scene name <input id="recSceneName" value="room-01" placeholder="room-01"></label>
-      <label>Extend existing scene (incremental — reuses untouched tiles) <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
-      <label>Voxel spacing (mm) <input id="recVoxel" type="number" min="5" max="100" step="5" value="10"></label>
-      <label>TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy</option></select></label>
-      <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (slowest, full)</option><option value="2" selected>Every 2nd frame (2x faster)</option><option value="4">Every 4th frame (quick preview)</option></select></label>
-      <label>Alignment job (optional — auto-fills sessions if left unselected) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
-      <label>Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas (museum quality)</option><option value="vertex">Vertex colors (fast)</option><option value="none">Geometry only (no RGB)</option></select></label>
-      <label>Texture atlas size <select id="recAtlasSize"><option value="512">512 px (preview)</option><option value="1024" selected>1024 px (standard)</option><option value="2048">2048 px (museum archival)</option></select></label>
+      <label>Reconstruction profile <select id="recProfile"><option value="auto_hardware" selected>Automatic (Hardware-aware)</option><option value="preview">Preview (50 mm / 64 / step 4)</option><option value="standard">Standard (20 mm / 96 / step 2)</option><option value="high">High (10 mm / 96 / step 1)</option><option value="ultra">Ultra (5 mm / 64 / 4096 UV)</option><option value="custom">Custom</option></select></label>
+      <label>Operation mode <select id="recOpMode"><option value="full" selected>Full reconstruction</option><option value="geometry_only">Geometry only (no RGB)</option><option value="texture_only">Texture-only regeneration</option><option value="selected_region">Selected 3D region (bounds)</option><option value="selected_room">Selected room</option><option value="incremental">Incremental extend base scene</option></select></label>
+      <label>Extend / base scene <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
+      <div class="row">
+        <label style="flex:1">Voxel (mm) <input id="recVoxel" type="number" min="3" max="200" step="1" value="20"></label>
+        <label style="flex:1">Tile cells <input id="recTileCells" type="number" min="8" max="180" step="8" value="96"></label>
+        <label style="flex:1">Halo cells <input id="recHaloCells" type="number" min="4" max="16" step="2" value="4"></label>
+      </div>
+      <div class="row">
+        <label style="flex:1">TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy (Dense Reference)</option><option value="sparse">Sparse Block-Hashed TSDF</option></select></label>
+        <label style="flex:1">Min LiDAR conf <select id="recMinConf"><option value="1">1 (Preview / wide)</option><option value="2" selected>2 (High confidence)</option><option value="0">0 (All)</option></select></label>
+      </div>
+      <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (full)</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame (preview)</option></select></label>
+      <label>Alignment job (optional) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
+      <div class="row">
+        <label style="flex:1">Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas</option><option value="vertex">Vertex colors</option><option value="none">Geometry only</option></select></label>
+        <label style="flex:1">Texture atlas <select id="recAtlasSize"><option value="512">512 px</option><option value="1024" selected>1024 px</option><option value="2048">2048 px</option><option value="4096">4096 px</option></select></label>
+      </div>
+      <div class="row">
+        <label style="flex:1">Room filter <input id="recRoom" placeholder="e.g. Press Hall"></label>
+        <label style="flex:1">Region bounds (minX,minY,minZ,maxX,maxY,maxZ) <input id="recBounds" placeholder="optional 6 floats"></label>
+      </div>
       <label class="inline"><input id="recMaskTags" type="checkbox" checked> Mask AprilTags out of wall textures</label>
       <label class="inline"><input id="recHarmonize" type="checkbox" checked> Harmonize exposure across frames</label>
       <label class="inline"><input id="recBundleAdjust" type="checkbox" checked> Submap bundle adjustment (remove ARKit drift)</label>
+      <label class="inline"><input id="recWeldSeams" type="checkbox"> Weld consistent seams across adjacent tile boundaries</label>
     </div>
   </div>
   <p id="recCapInfo"><small>Checking Metal GPU TSDF accelerator...</small></p>
   <div class="row">
+    <button id="recEstimate" type="button">Estimate workload</button>
     <button id="recRun">Reconstruct &amp; stream scene</button>
     <span id="recInfo"><small>Computes bounds automatically from depth observations.</small></span>
   </div>
+  <pre id="recEstimateOut" style="display:none"></pre>
 </section>
 
 <section>
@@ -610,25 +628,71 @@ el('runNetwork').onclick=async()=>{
   finally{el('runNetwork').disabled=false;el('run').disabled=false}
 };
 
+let recPresets=null;
+async function loadRecProfiles(){
+  try{
+    const d=await request('/api/reconstruction/profiles');
+    recPresets=d.presets||{};
+    applyRecProfile(el('recProfile')?.value||'auto_hardware');
+  }catch(_){}
+}
+function applyRecProfile(pid){
+  const p=recPresets?.[pid];if(!p)return;
+  if(el('recVoxel'))el('recVoxel').value=p.voxel_mm;
+  if(el('recTileCells'))el('recTileCells').value=p.tile_cells;
+  if(el('recHaloCells'))el('recHaloCells').value=p.halo_cells;
+  if(el('recFrameStep'))el('recFrameStep').value=String(p.frame_step);
+  if(el('recMinConf'))el('recMinConf').value=String(p.min_confidence);
+  if(el('recAtlasSize'))el('recAtlasSize').value=String(p.atlas_size);
+  if(el('recBundleAdjust'))el('recBundleAdjust').checked=!!p.bundle_adjust;
+  if(el('recBackend'))el('recBackend').value=p.tsdf_backend||'auto';
+}
+if(el('recProfile'))el('recProfile').onchange=e=>applyRecProfile(e.target.value);
+function gatherRecPayload(){
+  const rawBounds=(el('recBounds')?.value||'').trim();
+  const bounds=rawBounds?rawBounds.split(/[\s,]+/).map(Number):null;
+  const opMode=el('recOpMode')?.value||'full';
+  const appearanceMode=opMode==='geometry_only'?'none':el('recAppearance').value;
+  return {
+    sessions:Array.from(el('recSessions').selectedOptions,o=>o.value),
+    scene_name:el('recSceneName').value.trim(),
+    profile:el('recProfile')?.value||'custom',
+    operation_mode:opMode,
+    voxel_mm:Number(el('recVoxel').value),
+    tile_cells:Number(el('recTileCells')?.value||96),
+    halo_cells:Number(el('recHaloCells')?.value||4),
+    frame_step:Number(el('recFrameStep').value),
+    min_confidence:Number(el('recMinConf')?.value||2),
+    colorize:appearanceMode!=='none',
+    appearance_mode:appearanceMode,
+    atlas_size:Number(el('recAtlasSize').value),
+    mask_tags:el('recMaskTags').checked,
+    harmonize:el('recHarmonize').checked,
+    bundle_adjust:el('recBundleAdjust').checked,
+    weld_seams:!!el('recWeldSeams')?.checked,
+    tsdf_backend:el('recBackend').value,
+    network_job:el('recNetworkJob').value||null,
+    base_scene:el('recBaseScene').value||null,
+    room:el('recRoom')?.value.trim()||'',
+    bounds
+  };
+}
+if(el('recEstimate'))el('recEstimate').onclick=async()=>{
+  const out=el('recEstimateOut');out.style.display='block';out.textContent='Estimating workload...';
+  try{
+    const p=gatherRecPayload();
+    const est=await request('/api/reconstruct/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});
+    out.textContent=JSON.stringify({voxels:est.estimated_voxels,tiles:est.estimated_tiles,non_empty_tiles:est.estimated_non_empty_tiles,peak_ram_mib:est.peak_working_memory_mib,gpu_mib:est.gpu_memory_mib,temp_disk_mib:est.temp_disk_mib,texture_ram_mib:est.texture_memory_mib,expected_output_mib:est.expected_output_mib,warnings:est.warnings},null,2);
+  }catch(e){out.textContent=e.message}
+};
+loadRecProfiles();
 el('recSessions').onchange=()=>{if(el('recNetworkJob'))el('recNetworkJob').value='';};
 el('recRun').onclick=async()=>{
   el('recRun').disabled=true;
-  const sessions=Array.from(el('recSessions').selectedOptions,o=>o.value);
-  const sceneName=el('recSceneName').value.trim();
-  const voxel=Number(el('recVoxel').value);
-  const frameStep=Number(el('recFrameStep').value);
-  const tsdfBackend=el('recBackend').value;
-  const networkJob=el('recNetworkJob').value||null;
-  const baseScene=el('recBaseScene').value||null;
-  const appearanceMode=el('recAppearance').value;
-  const atlasSize=Number(el('recAtlasSize').value);
-  const maskTags=el('recMaskTags').checked;
-  const harmonize=el('recHarmonize').checked;
-  const bundleAdjust=el('recBundleAdjust').checked;
-  const colorize=appearanceMode!=='none';
+  const payload=gatherRecPayload();
   el('recInfo').textContent='Submitting TSDF reconstruction...';
   try{
-    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions,scene_name:sceneName,voxel_mm:voxel,frame_step:frameStep,colorize,appearance_mode:appearanceMode,atlas_size:atlasSize,mask_tags:maskTags,harmonize,bundle_adjust:bundleAdjust,tsdf_backend:tsdfBackend,network_job:networkJob,base_scene:baseScene})});
+    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     await pollJob(j.id,async s=>{
       const reuseInfo=s.reused_tiles!=null?` | reused ${s.reused_tiles}, recomputed ${s.recomputed_tiles} tiles`:'';
       el('recInfo').textContent='Ready: '+s.scene_name+' ('+(s.triangles||0).toLocaleString()+' triangles'+reuseInfo+')';

@@ -25,6 +25,7 @@ from .markers import dictionary
 from .pointcloud import _raster
 from .refine import _estimate_normals
 from .refinement_gate import metric_pose
+from .spatial_index import AABBTree
 
 
 def _pivot_se3(vec6: np.ndarray, center: np.ndarray) -> np.ndarray:
@@ -361,14 +362,19 @@ def optimize_submaps(
             if int(np.count_nonzero(surf)) >= 8:
                 trees[sm["global_idx"]] = (tr, sm["cloud"], nrm, surf)
 
-    for a, b in itertools.combinations(all_submaps, 2):
+    # Use AABBTree spatial index for O(N log N + k) submap overlap candidate pairs.
+    submap_bounds = [
+        (sm["bounds"][0], sm["bounds"][1]) if sm["bounds"] is not None else (sm["pivot"] + 1e9, sm["pivot"] - 1e9)
+        for sm in all_submaps
+    ]
+    cand_pairs = AABBTree(submap_bounds).query_pairs(padding=0.15)
+    for ia, ib in cand_pairs:
+        a, b = all_submaps[ia], all_submaps[ib]
         if a["fixed"] and b["fixed"]:
             continue
         if a["session"] == b["session"] and a["segment"] == b["segment"] and abs(a["submap_idx"] - b["submap_idx"]) < 2:
             continue
         if a["bounds"] is None or b["bounds"] is None:
-            continue
-        if np.any(a["bounds"][1] + 0.15 < b["bounds"][0]) or np.any(b["bounds"][1] + 0.15 < a["bounds"][0]):
             continue
         # Ensure target submap has valid surface normals
         if b["global_idx"] not in trees and a["global_idx"] in trees:

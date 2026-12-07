@@ -296,11 +296,12 @@ final class MacStudioModel: ObservableObject {
 }
 
 struct ContentView: View {
-    private enum PreviewMode: Hashable { case objectCapture, rawLiDAR, mergeCaptures, floorPlan }
+    private enum PreviewMode: Hashable { case objectCapture, rawLiDAR, mergeCaptures, reconstruct, floorPlan }
 
     @StateObject private var model = MacStudioModel()
     @StateObject private var objects = ObjectStudioModel()
     @StateObject private var mergeModel = MergeCapturesModel()
+    @StateObject private var reconstructModel = ReconstructionModel()
     @StateObject private var floorPlanModel = FloorPlanViewModel()
     @State private var previewMode = PreviewMode.objectCapture
 
@@ -354,6 +355,7 @@ struct ContentView: View {
                     Text("Object Photos / USDZ").tag(PreviewMode.objectCapture)
                     Text("Raw LiDAR").tag(PreviewMode.rawLiDAR)
                     Text("Merge Captures").tag(PreviewMode.mergeCaptures)
+                    Text("Reconstruct 3D").tag(PreviewMode.reconstruct)
                     Text("Floor Plan 2D").tag(PreviewMode.floorPlan)
                 }
                 .pickerStyle(.segmented)
@@ -361,6 +363,7 @@ struct ContentView: View {
                 case .objectCapture: objectCaptureDetail
                 case .rawLiDAR: RawCapturePreviewView()
                 case .mergeCaptures: MergeCapturesView(model: mergeModel)
+                case .reconstruct: ReconstructionView(model: reconstructModel, workspaceCaptures: model.captures, workspaceScenes: model.scenes)
                 case .floorPlan: FloorPlanView(model: floorPlanModel)
                 }
             }

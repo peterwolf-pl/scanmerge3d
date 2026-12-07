@@ -1,8 +1,14 @@
 import argparse
 import json
 from pathlib import Path
+from .appearance import export as export_scene
+from .estimator import estimate_reconstruction_workload
+from .lod import export_lod
 from .markers import write_sheet
+from .reconstruction_profiles import OPERATION_MODES, resolve_reconstruction_profile
+from .refinement_gate import validate_saved_network
 from .registration import align_tags
+from .tiles import run as run_tiles
 
 
 def main():
@@ -13,26 +19,90 @@ def main():
     p.add_argument('--count', type=int, default=20)
     p.add_argument('--size-mm', type=float, default=50)
     p.add_argument('--output', type=Path, required=True)
+
     p = sub.add_parser('align', help='Register metric 3D tag corner observations')
     p.add_argument('source', type=Path)
     p.add_argument('target', type=Path)
     p.add_argument('--threshold-mm', type=float, default=15)
     p.add_argument('--output', type=Path, required=True)
+
+    for cmd_name in ('estimate', 'reconstruct'):
+        r = sub.add_parser(cmd_name, help=f'{cmd_name.capitalize()} TSDF reconstruction with Phase 5 profiles')
+        r.add_argument('captures', nargs='+', type=Path)
+        r.add_argument('--bounds', nargs=6, type=float, required=True)
+        r.add_argument('--profile', choices=['preview', 'standard', 'high', 'ultra', 'custom', 'auto_hardware'], default='standard')
+        r.add_argument('--operation-mode', choices=list(OPERATION_MODES), default='full')
+        r.add_argument('--voxel-mm', type=float, default=None)
+        r.add_argument('--tile-cells', type=int, default=None)
+        r.add_argument('--halo-cells', type=int, default=None)
+        r.add_argument('--frame-step', type=int, default=None)
+        r.add_argument('--confidence', type=int, choices=[0, 1, 2], default=None)
+        r.add_argument('--atlas-size', type=int, default=None)
+        r.add_argument('--backend', choices=['auto', 'metal', 'cpu', 'sparse', 'dense'], default=None)
+        r.add_argument('--appearance-mode', choices=['uv', 'vertex', 'none'], default='uv')
+        r.add_argument('--network', type=Path, default=None)
+        r.add_argument('--weld-seams', action='store_true')
+        if cmd_name == 'reconstruct':
+            r.add_argument('--tiles-dir', type=Path, required=True)
+            r.add_argument('--scene-dir', type=Path, default=None)
+
     args = parser.parse_args()
     if args.command == 'markers':
         if not 1 <= args.count <= 587:
             parser.error('count must be 1..587')
-        print(write_sheet(args.output, range(args.first_id, args.first_id+args.count), args.size_mm))
-    else:
+        print(write_sheet(args.output, range(args.first_id, args.first_id + args.count), args.size_mm))
+    elif args.command == 'align':
         def read(path):
             data = json.loads(path.read_text())
             if data.get('units') != 'm' or data.get('family') != 'tag36h11':
                 raise ValueError('Expected tag36h11 observations in meters')
             return data['corners']
-        result = align_tags(read(args.source), read(args.target), args.threshold_mm/1000)
+        result = align_tags(read(args.source), read(args.target), args.threshold_mm / 1000)
         with args.output.open('x') as f:
             json.dump(result, f, indent=2)
             f.write('\n')
+    else:
+        network = json.loads(args.network.read_text()) if args.network else None
+        if network is not None:
+            validate_saved_network(network)
+        overrides = {
+            'voxel_mm': args.voxel_mm,
+            'tile_cells': args.tile_cells,
+            'halo_cells': args.halo_cells,
+            'frame_step': args.frame_step,
+            'min_confidence': args.confidence,
+            'atlas_size': args.atlas_size,
+            'tsdf_backend': args.backend,
+        }
+        cfg = resolve_reconstruction_profile(args.profile, overrides=overrides)
+        app_mode = 'none' if args.operation_mode == 'geometry_only' else args.appearance_mode
+        if args.command == 'estimate':
+            est = estimate_reconstruction_workload(
+                args.captures, args.bounds, voxel_m=cfg['voxel_mm'] / 1000.0,
+                tile_cells=cfg['tile_cells'], halo_cells=cfg['halo_cells'],
+                frame_step=cfg['frame_step'], atlas_size=cfg['atlas_size'],
+                appearance_mode=app_mode, tsdf_backend=cfg['tsdf_backend'],
+                network=network, operation_mode=args.operation_mode,
+            )
+            print(json.dumps({'profile': cfg, 'estimate': est}, indent=2))
+        else:
+            tiles_res = run_tiles(
+                args.captures, args.tiles_dir, args.bounds,
+                voxel=cfg['voxel_mm'] / 1000.0, cells=cfg['tile_cells'], halo=cfg['halo_cells'],
+                confidence=cfg['min_confidence'], frame_step=cfg['frame_step'],
+                network=network, backend=cfg['tsdf_backend'],
+                profile_provenance=cfg, weld_seams=args.weld_seams,
+            )
+            out = {'tiles': tiles_res}
+            if args.scene_dir is not None:
+                if app_mode in ('uv', 'vertex'):
+                    out['scene'] = export_scene(
+                        args.tiles_dir, args.captures, args.scene_dir,
+                        mode=app_mode, atlas_size=cfg['atlas_size'],
+                    )
+                else:
+                    out['scene'] = export_lod(args.tiles_dir, args.scene_dir)
+            print(json.dumps(out, indent=2))
 
 
 if __name__ == '__main__':

@@ -11,6 +11,7 @@ from .calibration import depth_intrinsics, undistort_image
 from .capture import projection
 from .glb_tiles import read_mesh,write_glb,TILE_ID
 from .pointcloud import _raster
+from .spatial_index import index_frames_to_aabbs
 from .tiles import index_frames,visible,atomic_json,sha
 from .uv_texture import build_uv_atlas,bake_atlas
 
@@ -152,50 +153,63 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
     output.parent.mkdir(parents=True,exist_ok=True)
     stage=output.parent/("."+output.name+"-"+uuid4().hex);stage.mkdir()
     records=[];seen=set();frame_cache=OrderedDict()
-    mesh_tiles=[t for t in data["tiles"] if t["state"]=="mesh"]
+    mesh_tiles = [t for t in data["tiles"] if t["state"] == "mesh"]
+    mesh_aabbs = [(np.asarray(t["bounds_m"][0], float), np.asarray(t["bounds_m"][1], float)) for t in mesh_tiles]
+    tile_frames_idx = index_frames_to_aabbs(frames, mesh_aabbs, tolerance, visible)
+    new_frames_idx = index_frames_to_aabbs(new_frames, mesh_aabbs, tolerance, visible) if new_frames is not frames else tile_frames_idx
     try:
-        mesh_idx=0
+        mesh_idx = 0
+        aabb_idx = 0
         for t in data["tiles"]:
-            ident=t["id"]
-            if not TILE_ID.fullmatch(ident) or ident in seen: raise ValueError("Invalid tile ID")
+            ident = t["id"]
+            if not TILE_ID.fullmatch(ident) or ident in seen:
+                raise ValueError("Invalid tile ID")
             seen.add(ident)
-            if t["state"]=="empty":continue
-            if t["state"]!="mesh":raise ValueError("Invalid tile state")
-            p=source/ident/"mesh.ply"
-            if t["uri"]!=ident+"/mesh.ply" or sha(p)!=t["sha256"]:raise ValueError("Tile checksum mismatch")
-            bkey=(tuple(np.rint(np.asarray(t["bounds_m"],float).ravel()*10000).astype(int)),t["sha256"])
-            lo_b,hi_b=np.asarray(t["bounds_m"],float)
-            touched_rgb=any(visible(P,w,h,lo_b,hi_b,tolerance) for _,_,_,_,P,w,h,_ in new_frames)
+            if t["state"] == "empty":
+                continue
+            if t["state"] != "mesh":
+                raise ValueError("Invalid tile state")
+            p = source / ident / "mesh.ply"
+            if t["uri"] != ident + "/mesh.ply" or sha(p) != t["sha256"]:
+                raise ValueError("Tile checksum mismatch")
+            bkey = (tuple(np.rint(np.asarray(t["bounds_m"], float).ravel() * 10000).astype(int)), t["sha256"])
+            touched_rgb = bool(new_frames_idx[aabb_idx])
+            tile_frames = [frames[fi] for fi in tile_frames_idx[aabb_idx]]
+            aabb_idx += 1
             if bkey in reusable and not touched_rgb:
-                bs,rec=reusable[bkey]
-                lv=rec["levels"][0]
-                src_glb=bs/lv["uri"]; src_obs=bs/rec["observation_uri"]
-                if src_glb.is_file() and src_obs.is_file() and sha(src_glb)==lv["sha256"] and sha(src_obs)==rec["observation_sha256"]:
-                    dest=stage/(ident+"-lod0.glb"); provenance=stage/(ident+"-observations.npy")
-                    shutil.copyfile(src_glb,dest); shutil.copyfile(src_obs,provenance)
-                    records.append({**rec,"id":ident,"observation_uri":provenance.name,
-                                    "levels":[{**lv,"uri":dest.name}]})
+                bs, rec = reusable[bkey]
+                lv = rec["levels"][0]
+                src_glb = bs / lv["uri"]
+                src_obs = bs / rec["observation_uri"]
+                if src_glb.is_file() and src_obs.is_file() and sha(src_glb) == lv["sha256"] and sha(src_obs) == rec["observation_sha256"]:
+                    dest = stage / (ident + "-lod0.glb")
+                    provenance = stage / (ident + "-observations.npy")
+                    shutil.copyfile(src_glb, dest)
+                    shutil.copyfile(src_obs, provenance)
+                    records.append({**rec, "id": ident, "observation_uri": provenance.name,
+                                    "levels": [{**lv, "uri": dest.name}]})
                     continue
-            v,f=read_mesh(p)
-            if len(v)!=t["vertices"] or len(f)!=t["triangles"]:raise ValueError("Tile count mismatch")
-            dest=stage/(ident+"-lod0.glb")
-            extra_rec={}
-            if mode=="uv":
-                ov,of,ouvs=build_uv_atlas(v,f,atlas_size=int(atlas_size))
-                png,stats=bake_atlas(
-                    ov,of,ouvs,frames,tolerance=tolerance,atlas_size=int(atlas_size),
-                    mask_tags=mask_tags,harmonize=harmonize,
-                    load_fn=lambda folder,m,w,h,snaps: _load_frame_data(folder,m,w,h,snaps,frame_cache),
+            v, f = read_mesh(p)
+            if len(v) != t["vertices"] or len(f) != t["triangles"]:
+                raise ValueError("Tile count mismatch")
+            dest = stage / (ident + "-lod0.glb")
+            extra_rec = {}
+            if mode == "uv":
+                ov, of, ouvs = build_uv_atlas(v, f, atlas_size=int(atlas_size))
+                png, stats = bake_atlas(
+                    ov, of, ouvs, tile_frames, tolerance=tolerance, atlas_size=int(atlas_size),
+                    mask_tags=mask_tags, harmonize=harmonize,
+                    load_fn=lambda folder, m, w, h, snaps: _load_frame_data(folder, m, w, h, snaps, frame_cache),
                     visible_fn=visible,
                 )
-                write_glb(dest,ov,of,t["bounds_m"][0],uvs=ouvs,texture_png=png)
-                selected=stats["selected"]
-                out_v,out_f=ov,of
-                extra_rec={"colored_texels":stats["observed_texels"],"unobserved_texels":stats["unobserved_texels"]}
+                write_glb(dest, ov, of, t["bounds_m"][0], uvs=ouvs, texture_png=png)
+                selected = stats["selected"]
+                out_v, out_f = ov, of
+                extra_rec = {"colored_texels": stats["observed_texels"], "unobserved_texels": stats["unobserved_texels"]}
             else:
-                colors,selected=paint(v,f,frames,tolerance,cache=frame_cache)
-                write_glb(dest,v,f,t["bounds_m"][0],colors)
-                out_v,out_f=v,f
+                colors, selected = paint(v, f, tile_frames, tolerance, cache=frame_cache)
+                write_glb(dest, v, f, t["bounds_m"][0], colors)
+                out_v, out_f = v, f
             # -1 means no accepted image; this sidecar is independent of RGB.
             provenance=stage/(ident+"-observations.npy");np.save(provenance,selected,allow_pickle=False)
             records.append({"id":ident,"bounds_m":[out_v.min(0).tolist(),out_v.max(0).tolist()],
