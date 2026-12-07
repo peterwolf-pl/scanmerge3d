@@ -125,10 +125,13 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <label>Base alignment to extend (optional) <select id="netBaseJob"><option value="">From scratch (recompute all selected)</option></select></label>
   <select id="network" multiple size="5" style="width:100%"></select>
   <div class="row">
-    <label class="inline"><input type="checkbox" id="netAssisted" checked> Allow 1–2 tag + ICP fallback links</label>
-    <label class="inline"><input type="checkbox" id="netBundleAdjust" checked> Submap bundle adjustment (remove ARKit drift)</label>
+    <label class="inline"><input id="netAssisted" checked type="checkbox"> Allow 1–2 tag + ICP fallback links</label>
+    <label class="inline"><input id="netBundleAdjust" checked type="checkbox"> Submap bundle adjustment (remove ARKit drift)</label>
     <button id="runNetwork">Optimize and export network</button>
+    <button id="refreshNetGraph" type="button">Inspect tag connectivity graph</button>
   </div>
+  <svg id="netGraphSvg" viewBox="0 0 640 240" style="width:100%;max-height:240px;background:#0e1217;border:1px solid #2b323b;border-radius:6px;margin-top:8px"></svg>
+  <pre id="netGraphDetails">Click "Inspect tag connectivity graph" to view shared markers, conditioning, independent validation, and capture recommendations.</pre>
 </section>
 </div>
 
@@ -188,6 +191,7 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
       <label>Y (m) <input id="my" type="number" step="any" style="width:100px"></label>
       <label>Z (m) <input id="mz" type="number" step="any" style="width:100px"></label>
       <label>Note <input id="markerNote"></label>
+      <label class="inline"><input id="markerCheckpoint" type="checkbox"> Independent checkpoint (excluded from optimization)</label>
       <button>Save marker</button>
     </div>
   </form>
@@ -513,7 +517,7 @@ el('run').onclick=async()=>{
 };
 
 async function markerRefresh(){try{const m=await request('/api/markers');el('markers').textContent=JSON.stringify(m,null,2);window.setPlanMarkers?.(m)}catch(e){el('markers').textContent=e.message}}
-el('markerForm').onsubmit=async e=>{e.preventDefault();const n=id=>el(id).value===''?null:Number(el(id).value);try{const id=n('tagID');await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:n('tagSize')/1000,floor:el('floor').value,room:el('room').value,x_m:n('mx'),y_m:n('my'),z_m:n('mz'),yaw_deg:n('yaw'),note:el('markerNote').value})});await markerRefresh()}catch(e){el('markers').textContent=e.message}};
+el('markerForm').onsubmit=async e=>{e.preventDefault();const n=id=>el(id).value===''?null:Number(el(id).value);try{const id=n('tagID');await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:n('tagSize')/1000,floor:el('floor').value,room:el('room').value,x_m:n('mx'),y_m:n('my'),z_m:n('mz'),yaw_deg:n('yaw'),note:el('markerNote').value,is_checkpoint:el('markerCheckpoint').checked})});await markerRefresh()}catch(e){el('markers').textContent=e.message}};
 el('bulkRegisterTags').onclick=async()=>{
   const mm=Number(el('bulkTagSize').value);
   if(!detectedTagIDs.length){el('markers').textContent='No detected tag IDs found in captures.';return}
@@ -526,6 +530,71 @@ el('bulkRegisterTags').onclick=async()=>{
   }catch(e){el('markers').textContent=e.message}
 };
 
+function renderNetGraph(g){
+  const svg=el('netGraphSvg'),details=el('netGraphDetails');
+  if(!svg||!details)return;
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  const nodes=g.nodes||[],edges=g.edges||[];
+  const ns='http://www.w3.org/2000/svg';
+  const pos={};
+  const cx=320,cy=120,rx=220,ry=78;
+  nodes.forEach((n,i)=>{
+    const a=(2*Math.PI*i/Math.max(1,nodes.length))-Math.PI/2;
+    pos[n.id]={x:nodes.length===1?cx:cx+rx*Math.cos(a),y:nodes.length===1?cy:cy+ry*Math.sin(a)};
+  });
+  for(const e of edges){
+    const p1=pos[e.a],p2=pos[e.b];if(!p1||!p2)continue;
+    const stroke=e.quality==='strong'?'#3fb950':e.quality==='marginal'?'#d29922':'#f85149';
+    const line=document.createElementNS(ns,'line');
+    line.setAttribute('x1',p1.x);line.setAttribute('y1',p1.y);line.setAttribute('x2',p2.x);line.setAttribute('y2',p2.y);
+    line.setAttribute('stroke',stroke);line.setAttribute('stroke-width',e.quality==='strong'?'3':'2');
+    if(e.quality!=='strong')line.setAttribute('stroke-dasharray','5 4');
+    svg.appendChild(line);
+    const lbl=document.createElementNS(ns,'text');
+    lbl.setAttribute('x',(p1.x+p2.x)/2);lbl.setAttribute('y',(p1.y+p2.y)/2-4);
+    lbl.setAttribute('fill','#c9d1d9');lbl.setAttribute('font-size','10');lbl.setAttribute('text-anchor','middle');
+    const rmse=e.registration_residual_m!=null?` ${(e.registration_residual_m*1000).toFixed(1)}mm`:'';
+    lbl.textContent=`${e.accepted_marker_count}/${e.shared_count} tags${rmse}`;
+    svg.appendChild(lbl);
+  }
+  for(const n of nodes){
+    const p=pos[n.id];
+    const disc=n.connected===false;
+    const c=document.createElementNS(ns,'circle');
+    c.setAttribute('cx',p.x);c.setAttribute('cy',p.y);c.setAttribute('r','16');
+    c.setAttribute('fill',disc?'#5a1d22':n.is_reference?'#1f6feb':'#21262d');
+    c.setAttribute('stroke',disc?'#f85149':'#58a6ff');c.setAttribute('stroke-width','2');
+    svg.appendChild(c);
+    const t=document.createElementNS(ns,'text');
+    t.setAttribute('x',p.x);t.setAttribute('y',p.y+28);t.setAttribute('fill','#e6edf3');
+    t.setAttribute('font-size','10');t.setAttribute('text-anchor','middle');
+    t.textContent=`${n.id.slice(0,12)} (${n.accepted_marker_count})`;
+    svg.appendChild(t);
+  }
+  const summary={
+    target_shared_markers:g.target_shared_markers,
+    minimum_required_shared_markers:g.minimum_required_shared_markers,
+    disconnected_sessions:g.disconnected_sessions,
+    weak_connections:g.weak_connections,
+    independent_validation:g.independent_validation,
+    recommendations:g.recommendations,
+    edges:edges.map(e=>({pair:`${e.a.slice(0,8)}<->${e.b.slice(0,8)}`,quality:e.quality,shared:e.shared_markers,accepted:e.accepted_markers,rejected:e.rejected_markers,residual_mm:e.registration_residual_m!=null?Number((e.registration_residual_m*1000).toFixed(2)):null,conditioning:e.geometric_conditioning,reason:e.reason||null}))
+  };
+  details.textContent=JSON.stringify(summary,null,2);
+}
+
+async function refreshNetGraph(jobId=null){
+  try{
+    const selected=Array.from(el('network').selectedOptions,o=>o.value);
+    const qs=new URLSearchParams();
+    if(selected.length)qs.set('sessions',selected.join(','));
+    if(jobId)qs.set('job_id',jobId);
+    const g=await request('/api/network/graph?'+qs.toString());
+    renderNetGraph(g);
+  }catch(e){if(el('netGraphDetails'))el('netGraphDetails').textContent=e.message}
+}
+if(el('refreshNetGraph'))el('refreshNetGraph').onclick=()=>refreshNetGraph(el('netBaseJob')?.value||null);
+
 el('runNetwork').onclick=async()=>{
   el('runNetwork').disabled=true;el('run').disabled=true;el('files').replaceChildren();
   const baseJob=el('netBaseJob').value||null;
@@ -535,6 +604,7 @@ el('runNetwork').onclick=async()=>{
       window.setCloudJob?.(j.id,(s.files||[]).filter(n=>n.endsWith('.ply')));
       for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}
     });
+    await refreshNetGraph(j.id);
     if(el('recNetworkJob').querySelector(`option[value="${j.id}"]`))el('recNetworkJob').value=j.id;
   }catch(e){el('status').textContent=e.message}
   finally{el('runNetwork').disabled=false;el('run').disabled=false}

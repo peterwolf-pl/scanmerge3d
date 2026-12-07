@@ -162,6 +162,7 @@ struct AprilTagDetectionSettings: Codable, Equatable {
     var minimumCameraBaselineM: Double
     var expectedMarkerSizeM: Double?
     var automaticMarkerReadiness: Bool
+    var adaptiveModeSwitching: Bool = true
 
     static let `default` = AprilTagDetectionSettings(
         detectionQuality: .standard,
@@ -171,8 +172,42 @@ struct AprilTagDetectionSettings: Codable, Equatable {
         minimumObservationCount: 3,
         minimumCameraBaselineM: 0.12,
         expectedMarkerSizeM: nil,
-        automaticMarkerReadiness: true
+        automaticMarkerReadiness: true,
+        adaptiveModeSwitching: true
     )
+
+    init(detectionQuality: DetectionQuality,
+         detectionFrequencyHz: Double,
+         minimumDecisionMargin: Double,
+         maximumHammingDistance: Int,
+         minimumObservationCount: Int,
+         minimumCameraBaselineM: Double,
+         expectedMarkerSizeM: Double?,
+         automaticMarkerReadiness: Bool,
+         adaptiveModeSwitching: Bool = true) {
+        self.detectionQuality = detectionQuality
+        self.detectionFrequencyHz = detectionFrequencyHz
+        self.minimumDecisionMargin = minimumDecisionMargin
+        self.maximumHammingDistance = maximumHammingDistance
+        self.minimumObservationCount = minimumObservationCount
+        self.minimumCameraBaselineM = minimumCameraBaselineM
+        self.expectedMarkerSizeM = expectedMarkerSizeM
+        self.automaticMarkerReadiness = automaticMarkerReadiness
+        self.adaptiveModeSwitching = adaptiveModeSwitching
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        detectionQuality = try c.decode(DetectionQuality.self, forKey: .detectionQuality)
+        detectionFrequencyHz = try c.decode(Double.self, forKey: .detectionFrequencyHz)
+        minimumDecisionMargin = try c.decode(Double.self, forKey: .minimumDecisionMargin)
+        maximumHammingDistance = try c.decode(Int.self, forKey: .maximumHammingDistance)
+        minimumObservationCount = try c.decode(Int.self, forKey: .minimumObservationCount)
+        minimumCameraBaselineM = try c.decode(Double.self, forKey: .minimumCameraBaselineM)
+        expectedMarkerSizeM = try c.decodeIfPresent(Double.self, forKey: .expectedMarkerSizeM)
+        automaticMarkerReadiness = try c.decode(Bool.self, forKey: .automaticMarkerReadiness)
+        adaptiveModeSwitching = try c.decodeIfPresent(Bool.self, forKey: .adaptiveModeSwitching) ?? true
+    }
 }
 
 struct CameraCaptureSettings: Codable, Equatable {

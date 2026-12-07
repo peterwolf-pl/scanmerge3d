@@ -11,8 +11,9 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 from .calibration import load_calibration, has_distortion, undistort_pixels
-from .markers import dictionary
 from .layout import frame_directories
+from .marker_quality import score_marker
+from .markers import dictionary
 
 ARKIT_FROM_CV = np.diag([1., -1., -1., 1.])
 
@@ -228,18 +229,23 @@ def extract(root, registry):
     if registry.get("family") != "tag36h11":
         raise ValueError("Expected tag36h11 registry")
     sizes = {}
+    checkpoints = set()
     for entry in registry["markers"]:
         tag = int(entry["tag_id"])
         if tag in sizes or not 0 <= tag < 587:
             raise ValueError("Duplicate or invalid registry ID")
         # No nominal-size substitution: operator must measure printed labels.
         sizes[tag] = entry.get("measured_size_m")
+        if entry.get("is_checkpoint"):
+            checkpoints.add(tag)
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
     detector = cv2.aruco.ArucoDetector(dictionary(), params)
     cal = load_calibration(root)
     use_dist = has_distortion(cal)
     observations = {}
+    native_telemetry = {}
+    focal_samples = []
     rejected_frames = []
     frame_count = 0
     previous_timestamp = -float("inf")
@@ -249,12 +255,18 @@ def extract(root, registry):
             timestamp = float(meta["timestamp_s"])
             if not np.isfinite(timestamp) or timestamp <= previous_timestamp:
                 raise ValueError("Non-monotonic timestamp")
-            P = projection(meta["intrinsics"], meta["T_arkit_camera"])
+            K = np.asarray(meta["intrinsics"], float)
+            P = projection(K, meta["T_arkit_camera"])
             center = np.asarray(meta["T_arkit_camera"], float)[:3, 3]
+            focal_samples.append(float(0.5 * (K[0, 0] + K[1, 1])))
             tags_path = folder / "apriltags.json"
+            frame_native = {}
             if tags_path.is_file() and not tags_path.is_symlink():
-                native_ids = {int(d["id"]) for d in json.loads(tags_path.read_text()).get("detections", [])}
-                if not any(tag in sizes for tag in native_ids):
+                native_dets = json.loads(tags_path.read_text()).get("detections", [])
+                for d in native_dets:
+                    tid = int(d["id"])
+                    frame_native[tid] = d
+                if not any(tag in sizes for tag in frame_native):
                     previous_timestamp = timestamp
                     frame_count += 1
                     continue
@@ -273,20 +285,59 @@ def extract(root, registry):
                     if use_dist:
                         pts = undistort_pixels(pts, meta["intrinsics"], cal["distortion"])
                     observations.setdefault(tag, []).append((P, pts, center))
+                    if tag in frame_native:
+                        nd = frame_native[tag]
+                        if nd.get("decision_margin") is not None:
+                            native_telemetry.setdefault(tag, {"margins": [], "hammings": []})["margins"].append(float(nd["decision_margin"]))
+                        if nd.get("hamming") is not None:
+                            native_telemetry.setdefault(tag, {"margins": [], "hammings": []})["hammings"].append(int(nd["hamming"]))
         except (ValueError, KeyError, OSError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
             rejected_frames.append({"frame": folder.name, "reason": str(exc)})
+    focal_px = float(np.median(focal_samples)) if focal_samples else None
     result = {"units": "m", "family": "tag36h11", "session_id": manifest["session_id"],
-              "corners": {}, "quality": {}, "rejected_tags": {}, "rejected_frames": rejected_frames,
+              "corners": {}, "checkpoint_corners": {}, "quality": {}, "marker_reports": {},
+              "rejected_tags": {}, "rejected_frames": rejected_frames,
               "processed_frames": frame_count, "capture_state": manifest.get("state")}
     for tag, views in observations.items():
+        tel = native_telemetry.get(tag, {})
+        is_cp = tag in checkpoints
         try:
             if sizes[tag] is None:
                 raise ValueError("Printed marker size not measured")
             corners, quality = estimate_tag(views, float(sizes[tag]))
-            result["corners"][str(tag)] = corners
+            if is_cp:
+                result["checkpoint_corners"][str(tag)] = corners
+            else:
+                result["corners"][str(tag)] = corners
             result["quality"][str(tag)] = quality
+            result["marker_reports"][str(tag)] = score_marker(
+                tag, views,
+                size_m=float(sizes[tag]),
+                corners_3d=corners,
+                reprojection_error_px=quality.get("max_reprojection_px"),
+                decision_margins=tel.get("margins") or None,
+                hammings=tel.get("hammings") or None,
+                focal_px=focal_px,
+                is_checkpoint=is_cp,
+            )
         except (ValueError, np.linalg.LinAlgError) as exc:
             result["rejected_tags"][str(tag)] = str(exc)
+            result["marker_reports"][str(tag)] = score_marker(
+                tag, views,
+                size_m=float(sizes[tag]) if sizes[tag] is not None else None,
+                decision_margins=tel.get("margins") or None,
+                hammings=tel.get("hammings") or None,
+                focal_px=focal_px,
+                rejection_reason=str(exc),
+                is_checkpoint=is_cp,
+            )
+    for tag, size in sizes.items():
+        if str(tag) not in result["marker_reports"]:
+            result["marker_reports"][str(tag)] = score_marker(
+                tag, [],
+                size_m=float(size) if size is not None else None,
+                is_checkpoint=(tag in checkpoints),
+            )
     return result
 
 

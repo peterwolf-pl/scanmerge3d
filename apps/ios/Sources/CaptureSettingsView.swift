@@ -207,6 +207,7 @@ struct CaptureSettingsView: View {
                             value: $draft.aprilTag.minimumObservationCount, in: 1...12)
                     SliderRow(title: "Min baseline (m)", value: $draft.aprilTag.minimumCameraBaselineM, range: 0.04...1.0, step: 0.02, format: "%.2f m")
                     Toggle("Automatic marker readiness", isOn: $draft.aprilTag.automaticMarkerReadiness)
+                    Toggle("Adaptive decimation switching", isOn: $draft.aprilTag.adaptiveModeSwitching)
                     Toggle("Expected marker size", isOn: Binding(
                         get: { draft.aprilTag.expectedMarkerSizeM != nil },
                         set: { draft.aprilTag.expectedMarkerSizeM = $0 ? 0.16 : nil }
@@ -231,6 +232,17 @@ struct CaptureSettingsView: View {
                     Text("Low-detail skips: \(capture.blurredFrames)")
                     Text("AprilTag: " + (capture.visibleTags.isEmpty ? "None" : capture.visibleTags.map(String.init).joined(separator: ", ")) + " | Total: " + String(capture.seenTags.count))
                     Text("Baseline-ready tags: \(capture.baselineReadyTags) | ≥min frames: \(capture.tagCounts.values.filter { $0 >= draft.aprilTag.minimumObservationCount }.count)")
+                    Text("Active AprilTag profile: \(capture.activeTagProfile.displayName)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if !capture.markerStatuses.isEmpty {
+                        ForEach(capture.markerStatuses.keys.sorted(), id: \.self) { id in
+                            let st = capture.markerStatuses[id]?.rawValue ?? "Not detected"
+                            let cnt = capture.tagCounts[id, default: 0]
+                            Text("Tag #\(id): \(st) (\(cnt) views)")
+                                .font(.caption2)
+                                .foregroundStyle(st == TagReadinessTracker.MarkerStatus.readyForRegistration.rawValue ? .green : .secondary)
+                        }
+                    }
                     if !capture.qualityWarnings.isEmpty {
                         ForEach(capture.qualityWarnings, id: \.self) { warning in
                             Text(warning).font(.caption2).foregroundStyle(.orange)

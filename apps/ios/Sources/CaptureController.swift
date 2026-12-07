@@ -21,7 +21,9 @@ private struct CaptureDisplayState: Equatable {
     var visibleTags: [Int] = []
     var seenTags: Set<Int> = []
     var tagCounts: [Int: Int] = [:]
+    var markerStatuses: [Int: TagReadinessTracker.MarkerStatus] = [:]
     var baselineReadyTags = 0
+    var activeTagProfile: AprilTagDetectionSettings.DetectionQuality = .standard
     var coveragePreview = CoverageProgress.Preview()
     var liveTagOverlays: [LiveAprilTagOverlay] = []
     var qualityWarnings: [String] = []
@@ -59,7 +61,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var blurredFrames = 0
     @Published private(set) var coveragePreview = CoverageProgress.Preview()
     @Published private(set) var tagCounts: [Int: Int] = [:]
+    @Published private(set) var markerStatuses: [Int: TagReadinessTracker.MarkerStatus] = [:]
     @Published private(set) var baselineReadyTags = 0
+    @Published private(set) var activeTagProfile: AprilTagDetectionSettings.DetectionQuality = .standard
     @Published private(set) var profiles: [CaptureProfile]
     @Published private(set) var activeProfile: CaptureProfile
     @Published private(set) var settings: CaptureSettings
@@ -68,6 +72,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     var onSessionCompleted: ((URL) -> Void)?
     private let profileStore = CaptureProfileStore()
     private var tagReadiness = TagReadinessTracker()
+    private var adaptiveTag = AdaptiveAprilTagController()
     private var frameGate = TagFrameGate()
     private var displayThrottle: TagDisplayThrottle<CaptureDisplayState>!
     private var normalTrackingFrames = 0
@@ -97,11 +102,17 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         self.settings = initialSettings
         self.activeSettings = initialSettings
         self.mode = initialSettings.samplingMode
+        self.activeTagProfile = initialSettings.aprilTag.detectionQuality
         super.init()
         self.policy = CapturePolicy(settings: initialSettings)
         self.tagReadiness = TagReadinessTracker(
             minObservations: initialSettings.aprilTag.minimumObservationCount,
             minBaselineM: Float(initialSettings.aprilTag.minimumCameraBaselineM)
+        )
+        self.adaptiveTag = AdaptiveAprilTagController(
+            baseProfile: initialSettings.aprilTag.detectionQuality,
+            minimumDecisionMargin: initialSettings.aprilTag.minimumDecisionMargin,
+            enabled: initialSettings.aprilTag.adaptiveModeSwitching
         )
         rebuildDisplayThrottle(interval: initialSettings.performance.uiPublishIntervalSec)
         let april = initialSettings.aprilTag
@@ -120,7 +131,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             if self.visibleTags != state.visibleTags { self.visibleTags = state.visibleTags }
             if self.seenTags != state.seenTags { self.seenTags = state.seenTags }
             if self.tagCounts != state.tagCounts { self.tagCounts = state.tagCounts }
+            if self.markerStatuses != state.markerStatuses { self.markerStatuses = state.markerStatuses }
             if self.baselineReadyTags != state.baselineReadyTags { self.baselineReadyTags = state.baselineReadyTags }
+            if self.activeTagProfile != state.activeTagProfile { self.activeTagProfile = state.activeTagProfile }
             if self.coveragePreview != state.coveragePreview { self.coveragePreview = state.coveragePreview }
             if self.liveTagOverlays != state.liveTagOverlays { self.liveTagOverlays = state.liveTagOverlays }
             if self.qualityWarnings != state.qualityWarnings { self.qualityWarnings = state.qualityWarnings }
@@ -134,6 +147,12 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         activeSettings = settings
         mode = settings.samplingMode
         policy = CapturePolicy(settings: settings)
+        activeTagProfile = settings.aprilTag.detectionQuality
+        adaptiveTag = AdaptiveAprilTagController(
+            baseProfile: settings.aprilTag.detectionQuality,
+            minimumDecisionMargin: settings.aprilTag.minimumDecisionMargin,
+            enabled: settings.aprilTag.adaptiveModeSwitching
+        )
         let april = settings.aprilTag
         writer.async { [weak self] in self?.detector.configure(april) }
         refreshStorageEstimate()
@@ -310,6 +329,75 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    private static func markerPixelSpan(_ det: NativeTag) -> Double {
+        guard det.corners_px.count == 4 else { return 0 }
+        var total = 0.0
+        for i in 0..<4 {
+            let a = det.corners_px[i], b = det.corners_px[(i + 1) % 4]
+            total += hypot(b[0] - a[0], b[1] - a[1])
+        }
+        return total / 4.0
+    }
+
+    private func buildMarkerObservations(from tagFrame: NativeTagFrame, frame: ARFrame) -> [TagReadinessTracker.MarkerObservation] {
+        let w = Double(max(1, tagFrame.image_width))
+        let h = Double(max(1, tagFrame.image_height))
+        let T = frame.camera.transform
+        let camPos = SIMD3<Double>(Double(T.columns.3.x), Double(T.columns.3.y), Double(T.columns.3.z))
+        let k = frame.camera.intrinsics
+        let fx = Double(k[0][0]), fy = Double(k[1][1]), cx = Double(k[2][0]), cy = Double(k[2][1])
+        return tagFrame.detections.map { det in
+            let span = Self.markerPixelSpan(det)
+            var dir: SIMD3<Float>?
+            if fx > 0, fy > 0 {
+                let u = det.center_px[0], v = det.center_px[1]
+                let localRay = SIMD4<Float>(Float((u - cx) / fx), Float(-(v - cy) / fy), -1.0, 0.0)
+                let worldRay = T * localRay
+                let v3 = SIMD3<Float>(worldRay.x, worldRay.y, worldRay.z)
+                if simd_length_squared(v3) > 1e-6 { dir = simd_normalize(v3) }
+            }
+            if dir == nil {
+                let cn = CGPoint(x: det.center_px[0] / w, y: det.center_px[1] / h)
+                if let pt = sampleLiDARPoint(in: frame, normalizedPoint: cn) {
+                    let delta = pt - camPos
+                    let v3 = SIMD3<Float>(Float(delta.x), Float(delta.y), Float(delta.z))
+                    if simd_length_squared(v3) > 1e-6 { dir = simd_normalize(v3) }
+                }
+            }
+            return TagReadinessTracker.MarkerObservation(
+                id: det.id,
+                decisionMargin: det.decision_margin,
+                hamming: det.hamming,
+                pixelSpan: span,
+                viewDirection: dir
+            )
+        }
+    }
+
+    private func updateAdaptiveTagProfile(timestamp: Double, tags: NativeTagFrame?, overlays: [LiveAprilTagOverlay]?,
+                                        speed: Double, angularSpeed: Double, durationMs: Double,
+                                        cameraPos: SIMD3<Double>) {
+        let minSpan = tags?.detections.map(Self.markerPixelSpan).filter { $0 > 0 }.min()
+        let minMargin = tags?.detections.map(\.decision_margin).min()
+        let dist = overlays?.compactMap(\.sessionPoint).map { simd_distance($0, cameraPos) }.max()
+        let obs = AdaptiveAprilTagController.Observation(
+            timestampSec: timestamp,
+            minMarkerPixelSize: minSpan,
+            minDecisionMargin: minMargin,
+            cameraSpeedMps: speed,
+            angularSpeedDegPerSec: angularSpeed,
+            processingTimeMs: durationMs,
+            estimatedDistanceM: dist,
+            thermalLevel: AdaptiveAprilTagController.ThermalLevel(processThermalState: ProcessInfo.processInfo.thermalState)
+        )
+        let res = adaptiveTag.update(obs)
+        if res.changed {
+            let next = res.profile
+            displayThrottle.latest.activeTagProfile = next
+            writer.async { [weak self] in self?.detector.setDetectionProfile(next) }
+        }
+    }
+
     func currentCameraRay() -> (origin: SIMD3<Double>, direction: SIMD3<Double>)? {
         guard let frame = session.currentFrame else { return nil }
         let T = frame.camera.transform
@@ -352,6 +440,11 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             lastExposureDuration = nil
             // Enqueue before running ARKit so the first frame uses a fresh evidence map.
             let aprilCfg = runSettings.aprilTag
+            adaptiveTag = AdaptiveAprilTagController(
+                baseProfile: aprilCfg.detectionQuality,
+                minimumDecisionMargin: aprilCfg.minimumDecisionMargin,
+                enabled: aprilCfg.adaptiveModeSwitching
+            )
             writer.async { [weak self] in
                 self?.coverage.reset()
                 self?.detector.configure(aprilCfg)
@@ -362,7 +455,10 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 minBaselineM: Float(runSettings.aprilTag.minimumCameraBaselineM)
             )
             rebuildDisplayThrottle(interval: runSettings.performance.uiPublishIntervalSec)
-            displayThrottle.latest = CaptureDisplayState(guidance: "Move slowly and capture shared tags")
+            displayThrottle.latest = CaptureDisplayState(
+                guidance: "Move slowly and capture shared tags",
+                activeTagProfile: aprilCfg.detectionQuality
+            )
             displayThrottle.flush()
             normalTrackingFrames = 0
             segmentIndex = 0
@@ -445,15 +541,16 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 if let ticket = frameGate.reserve(timestamp: now, capture: false, overlayInterval: tagInterval) {
                     writer.async { [weak self] in
                         guard let self else { return }
-                        let overlays: [LiveAprilTagOverlay]
-                        if let tf = try? self.detector.detect(frame.capturedImage) {
-                            overlays = self.buildTagOverlays(from: tf, frame: frame)
-                        } else {
-                            overlays = []
-                        }
+                        let tf = try? self.detector.detect(frame.capturedImage)
+                        let durationMs = self.detector.lastDetectionDurationMs
+                        let overlays = tf.map { self.buildTagOverlays(from: $0, frame: frame) } ?? []
                         DispatchQueue.main.async {
                             let validEpoch = self.frameGate.finish(ticket)
                             if validEpoch && !self.active && self.previewRunning {
+                                let T = frame.camera.transform
+                                let camPos = SIMD3<Double>(Double(T.columns.3.x), Double(T.columns.3.y), Double(T.columns.3.z))
+                                self.updateAdaptiveTagProfile(timestamp: now, tags: tf, overlays: overlays,
+                                                              speed: 0, angularSpeed: 0, durationMs: durationMs, cameraPos: camPos)
                                 self.displayThrottle.latest.liveTagOverlays = overlays
                                 self.displayThrottle.latest.visibleTags = Array(Set(overlays.map(\.id))).sorted()
                                 self.displayThrottle.schedule()
@@ -601,15 +698,16 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         if !shouldCapture {
             writer.async { [weak self] in
                 guard let self else { return }
-                let overlays: [LiveAprilTagOverlay]
-                if let tf = try? self.detector.detect(frame.capturedImage) {
-                    overlays = self.buildTagOverlays(from: tf, frame: frame)
-                } else {
-                    overlays = []
-                }
+                let tf = try? self.detector.detect(frame.capturedImage)
+                let durationMs = self.detector.lastDetectionDurationMs
+                let overlays = tf.map { self.buildTagOverlays(from: $0, frame: frame) } ?? []
                 DispatchQueue.main.async {
                     let validEpoch = self.frameGate.finish(ticket)
                     if validEpoch && self.active {
+                        let camPos = SIMD3<Double>(Double(pose.columns.3.x), Double(pose.columns.3.y), Double(pose.columns.3.z))
+                        self.updateAdaptiveTagProfile(timestamp: now, tags: tf, overlays: overlays,
+                                                      speed: speed, angularSpeed: angularSpeed,
+                                                      durationMs: durationMs, cameraPos: camPos)
                         self.displayThrottle.latest.liveTagOverlays = overlays
                         self.displayThrottle.schedule()
                     }
@@ -635,24 +733,29 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         let segment = root.appendingPathComponent(String(format: "segment_%06d", segmentIndex), isDirectory: true)
         writer.async { [weak self] in
             guard let self else { return }
-            let result: Result<(CaptureResult?, [LiveAprilTagOverlay]?), Error> = Result {
+            let result: Result<(CaptureResult?, [LiveAprilTagOverlay]?, NativeTagFrame?, Double), Error> = Result {
                 let sharpness = try imageSharpness(frame.capturedImage)
                 let tags = try self.detector.detect(frame.capturedImage)
+                let durationMs = self.detector.lastDetectionDurationMs
                 let overlays = ticket.includeOverlay ? self.buildTagOverlays(from: tags, frame: frame) : nil
                 guard capturedPolicy.accepts(sharpness: sharpness, tagsDetected: tags.detections.count) else {
-                    return (nil, overlays)
+                    return (nil, overlays, tags, durationMs)
                 }
                 try FileManager.default.createDirectory(at: segment, withIntermediateDirectories: true)
                 let saved = try self.persist(frame: frame, tags: tags, root: segment, index: index,
                                              sharpness: sharpness, speed: speed, angularSpeed: angularSpeed,
                                              mode: capturedPolicy.mode.rawValue, captureSettings: capturedSettings)
-                return (saved, overlays)
+                return (saved, overlays, tags, durationMs)
             }
             DispatchQueue.main.async {
                 let validEpoch = self.frameGate.finish(ticket)
                 if validEpoch {
                     switch result {
-                    case .success((let saved, let overlays)):
+                    case .success((let saved, let overlays, let tags, let durationMs)):
+                        let camPosD = SIMD3<Double>(Double(pose.columns.3.x), Double(pose.columns.3.y), Double(pose.columns.3.z))
+                        self.updateAdaptiveTagProfile(timestamp: now, tags: tags, overlays: overlays,
+                                                      speed: speed, angularSpeed: angularSpeed,
+                                                      durationMs: durationMs, cameraPos: camPosD)
                         if let overlays {
                             self.displayThrottle.latest.liveTagOverlays = overlays
                         }
@@ -665,13 +768,19 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             self.displayThrottle.latest.seenTags.formUnion(saved.ids)
                             let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
                             if capturedSettings.aprilTag.automaticMarkerReadiness {
-                                self.tagReadiness.record(tagIDs: saved.ids, cameraPosition: camPos)
+                                self.tagReadiness.record(observations: saved.observations, cameraPosition: camPos)
                                 self.displayThrottle.latest.tagCounts = self.tagReadiness.counts
+                                self.displayThrottle.latest.markerStatuses = self.tagReadiness.statuses
                                 self.displayThrottle.latest.baselineReadyTags = self.tagReadiness.readyCount
                             } else {
                                 var nextCounts = self.displayThrottle.latest.tagCounts
-                                for id in saved.ids { nextCounts[id, default: 0] += 1 }
+                                var nextStatuses = self.displayThrottle.latest.markerStatuses
+                                for id in saved.ids {
+                                    nextCounts[id, default: 0] += 1
+                                    nextStatuses[id] = .detected
+                                }
                                 self.displayThrottle.latest.tagCounts = nextCounts
+                                self.displayThrottle.latest.markerStatuses = nextStatuses
                             }
                             if let preview = saved.coveragePreview {
                                 self.displayThrottle.latest.coveragePreview = preview
@@ -777,7 +886,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         try fm.moveItem(at: staging, to: target)
         let camera = SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let preview = coverage.record(observedSurfaceSamples(frame, settings: captureSettings.lidar), camera: camera, frameIndex: index)
-        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(), coveragePreview: preview)
+        let obs = buildMarkerObservations(from: tags, frame: frame)
+        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(), observations: obs, coveragePreview: preview)
     }
 
     static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,
@@ -841,5 +951,6 @@ private struct FrameQuality: Codable {
 }
 private struct CaptureResult {
     let ids: [Int]
+    let observations: [TagReadinessTracker.MarkerObservation]
     let coveragePreview: CoverageProgress.Preview?
 }

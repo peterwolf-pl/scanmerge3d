@@ -22,6 +22,14 @@ Status: host-side Swift policy/readiness/gate/throttle and AprilTag C bridge tes
 
 Status: implemented; host-side Swift (`bash apps/ios/test-policy.sh`), iOS Simulator (`xcodebuild`), and Python manifest/quality/transfer/Studio checks (`tests/test_capture_settings.py`) pass. Physical iPhone 15 Pro field validation remains pending.
 
+## Adaptive AprilTag Detector & Per-Marker Quality Scoring (Phase 3.1 & 3.2)
+
+- **Adaptive detector (`AdaptiveAprilTagController.swift`, `NativeAprilTagDetector.swift`):** Supports all four native `tag36h11` decimation profiles — `Energy saving` (`3.0`), `Standard` (`2.0`), `High accuracy` (`1.5`), `Calibration` (`1.0`) — preserving corner order (`apriltag_native_p0_p1_p2_p3`). Switches adaptively from per-frame marker pixel span, decision margin, camera translational/angular speed, detection processing latency, LiDAR distance where available, and thermal state, guarded by multi-frame dwell hysteresis and minimum switch interval to prevent mode thrashing (with immediate `.critical` thermal downgrade to `Energy saving`). Can be toggled via `aprilTag.adaptiveModeSwitching`.
+- **On-device & offline marker scoring (`TagReadinessTracker.swift`, `marker_quality.py`, `capture.py`):** Evaluates valid observation count, decision margin, Hamming distance, reprojection error, camera baseline, viewpoint diversity, viewing angle, marker size consistency, spatial distribution, and analytical triangulation uncertainty (`estimated_uncertainty_m`, an analytical baseline-range indicator rather than independent physical survey accuracy).
+- **Seven marker statuses:** `Not detected`, `Detected`, `Insufficient observations`, `Weak geometry`, `Ready for registration`, `Rejected`, and `Validated`.
+
+Status: implemented and tested via `bash apps/ios/test-policy.sh` and `tests/test_apriltag_intelligence.py`; physical field validation remains pending.
+
 ## Live 3D coverage guide
 
 The large live camera view replaces the top-down coverage tiles. Start/Finish stays visible, with capture settings and detailed diagnostics in Scan options. The controls sit beside the preview in short, wide layouts.

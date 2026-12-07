@@ -224,7 +224,8 @@ def optimize_submaps(
         raise ValueError("Submap inputs must include the reference and exactly one pose per session")
     if registry.get("family", "tag36h11") != "tag36h11":
         raise ValueError("Expected tag36h11 registry")
-    sizes = {int(m["tag_id"]): m.get("measured_size_m") for m in registry.get("markers", [])}
+    # Exclude independent surveyed checkpoints from optimization.
+    sizes = {int(m["tag_id"]): m.get("measured_size_m") for m in registry.get("markers", []) if not m.get("is_checkpoint")}
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
     detector = cv2.aruco.ArucoDetector(dictionary(), params)

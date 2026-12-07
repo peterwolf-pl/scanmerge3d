@@ -328,3 +328,101 @@ precondition(!machinePolicy.decide(elapsed: 0.4, translation: 0.03, rotation: 0,
 precondition(machinePolicy.decide(elapsed: 0.5, translation: 0.03, rotation: 0, speed: 0.10, angularSpeed: 5, first: false).capture)
 precondition(CaptureSettings.parameterCatalog.count >= 20)
 print("Phase 2 checks passed: presets, validation, profile store, export/import, reset & policy wiring")
+
+// Phase 3: Adaptive AprilTag detector hysteresis & enriched marker quality statuses
+precondition(AprilTagDetectionSettings.DetectionQuality.energySaving.quadDecimate == 3.0)
+precondition(AprilTagDetectionSettings.DetectionQuality.standard.quadDecimate == 2.0)
+precondition(AprilTagDetectionSettings.DetectionQuality.highAccuracy.quadDecimate == 1.5)
+precondition(AprilTagDetectionSettings.DetectionQuality.calibration.quadDecimate == 1.0)
+
+let legacyTagJSON = #"{"detectionQuality":"standard","detectionFrequencyHz":10,"minimumDecisionMargin":22,"maximumHammingDistance":0,"minimumObservationCount":3,"minimumCameraBaselineM":0.12,"expectedMarkerSizeM":0.10,"automaticMarkerReadiness":true}"#
+let decodedLegacyTag = try JSONDecoder().decode(AprilTagDetectionSettings.self, from: Data(legacyTagJSON.utf8))
+precondition(decodedLegacyTag.adaptiveModeSwitching == true)
+precondition(decodedLegacyTag.minimumDecisionMargin == 22)
+
+var adaptive = AdaptiveAprilTagController(
+    baseProfile: .standard,
+    minimumDecisionMargin: 20.0,
+    enabled: true,
+    dwellFramesRequired: 3,
+    minSwitchIntervalSec: 2.0,
+    processingBudgetMs: 35.0
+)
+// Single spike of small distant marker should NOT immediately flip mode (anti-thrashing)
+let lowObs1 = AdaptiveAprilTagController.Observation(
+    timestampSec: 1.0, minMarkerPixelSize: 18.0, minDecisionMargin: 22.0,
+    cameraSpeedMps: 0.05, angularSpeedDegPerSec: 3.0, processingTimeMs: 12.0,
+    estimatedDistanceM: 3.2, thermalLevel: .nominal
+)
+precondition(adaptive.update(lowObs1) == (.standard, false))
+let lowObs2 = AdaptiveAprilTagController.Observation(
+    timestampSec: 1.5, minMarkerPixelSize: 18.0, minDecisionMargin: 22.0,
+    cameraSpeedMps: 0.05, angularSpeedDegPerSec: 3.0, processingTimeMs: 12.0,
+    estimatedDistanceM: 3.2, thermalLevel: .nominal
+)
+precondition(adaptive.update(lowObs2) == (.standard, false))
+let lowObs3 = AdaptiveAprilTagController.Observation(
+    timestampSec: 2.2, minMarkerPixelSize: 18.0, minDecisionMargin: 22.0,
+    cameraSpeedMps: 0.05, angularSpeedDegPerSec: 3.0, processingTimeMs: 12.0,
+    estimatedDistanceM: 3.2, thermalLevel: .nominal
+)
+precondition(adaptive.update(lowObs3) == (.highAccuracy, true))
+
+// Immediate safety downgrade when device hits critical thermal pressure
+let criticalObs = AdaptiveAprilTagController.Observation(
+    timestampSec: 2.4, minMarkerPixelSize: 18.0, minDecisionMargin: 22.0,
+    cameraSpeedMps: 0.05, angularSpeedDegPerSec: 3.0, processingTimeMs: 12.0,
+    estimatedDistanceM: 3.2, thermalLevel: .critical
+)
+precondition(adaptive.update(criticalObs) == (.energySaving, true))
+adaptive.reset()
+precondition(adaptive.activeProfile == .standard)
+
+// Enriched MarkerObservation status progression & viewpoint spread
+precondition(Set([
+    TagReadinessTracker.MarkerStatus.notDetected,
+    .detected,
+    .insufficientObservations,
+    .weakGeometry,
+    .readyForRegistration,
+    .rejected,
+    .validated,
+]).count == 7)
+
+var qualityTracker = TagReadinessTracker(minObservations: 3, minBaselineM: 0.15)
+qualityTracker.record(
+    observations: [TagReadinessTracker.MarkerObservation(
+        id: 10, decisionMargin: 52.0, hamming: 0, pixelSpan: 48.0,
+        viewDirection: SIMD3<Float>(0, 0, -1)
+    )],
+    cameraPosition: SIMD3<Float>(0, 0, 0)
+)
+precondition(qualityTracker.statuses[10] == .detected)
+qualityTracker.record(
+    observations: [TagReadinessTracker.MarkerObservation(
+        id: 10, decisionMargin: 50.0, hamming: 0, pixelSpan: 47.0,
+        viewDirection: SIMD3<Float>(0.02, 0, -1)
+    )],
+    cameraPosition: SIMD3<Float>(0.02, 0, 0)
+)
+precondition(qualityTracker.statuses[10] == .insufficientObservations)
+qualityTracker.record(
+    observations: [TagReadinessTracker.MarkerObservation(
+        id: 10, decisionMargin: 51.0, hamming: 0, pixelSpan: 46.0,
+        viewDirection: SIMD3<Float>(0.04, 0, -1)
+    )],
+    cameraPosition: SIMD3<Float>(0.03, 0, 0)
+)
+precondition(qualityTracker.statuses[10] == .weakGeometry)
+let weakScore = qualityTracker.states[10]!.qualityScore
+qualityTracker.record(
+    observations: [TagReadinessTracker.MarkerObservation(
+        id: 10, decisionMargin: 55.0, hamming: 0, pixelSpan: 50.0,
+        viewDirection: SIMD3<Float>(0.45, 0.1, -0.89)
+    )],
+    cameraPosition: SIMD3<Float>(0.25, 0, 0)
+)
+precondition(qualityTracker.statuses[10] == .readyForRegistration)
+precondition(qualityTracker.states[10]!.viewpointSpreadDeg > 20.0)
+precondition(qualityTracker.states[10]!.qualityScore > weakScore)
+print("Phase 3 checks passed: AdaptiveAprilTagController, MarkerStatus & enriched MarkerObservation")

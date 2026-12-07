@@ -27,6 +27,7 @@ from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
 from .layout import frame_directories
 from .lod import export_lod
+from .marker_network import build_connectivity_graph
 from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
@@ -144,6 +145,7 @@ class MarkerInput(BaseModel):
     z_m: float | None = None
     yaw_deg: float | None = None
     note: str = ""
+    is_checkpoint: bool = False
 
 class Pair(BaseModel):
     source: str
@@ -1201,8 +1203,9 @@ def create_app(workspace, objectcapture_worker=None):
         manifest = json.loads((capture_path / "manifest.json").read_text())
         frames = frame_directories(capture_path, manifest)
         cal = load_calibration(capture_path)
-        sizes_sig = sorted((int(m["tag_id"]), m.get("measured_size_m")) for m in registry["markers"])
+        sizes_sig = sorted((int(m["tag_id"]), m.get("measured_size_m"), bool(m.get("is_checkpoint", False))) for m in registry["markers"])
         key_payload = json.dumps({
+            "v": 3,
             "name": capture_path.name,
             "session_id": manifest.get("session_id"),
             "state": manifest.get("state"),
@@ -1453,7 +1456,12 @@ def create_app(workspace, objectcapture_worker=None):
                     network["refinement_warning"] = (
                         f"Submap refinement rejected ({reason}); kept the rigid tag network."
                     )
-        (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
+        def _attach_connectivity_graph(net, extracted_map):
+            graph = build_connectivity_graph(extracted_map, registry, network=net)
+            net["marker_connectivity"] = graph
+            net["independent_validation"] = graph["independent_validation"]
+            return net
+
         if not network["ready_for_export"]:
             summary = "; ".join(
                 f"{s[:8]} accepted={sorted(extracted[s]['corners'].keys())}"
@@ -1461,6 +1469,8 @@ def create_app(workspace, objectcapture_worker=None):
                 for s in sessions
             )
             network["diagnostic_summary"] = summary
+        _attach_connectivity_graph(network, extracted)
+        (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         return network
 
     def resolve_manual_marks(selection):
@@ -1732,6 +1742,9 @@ def create_app(workspace, objectcapture_worker=None):
             network["diagnostic_summary"] = "; ".join(
                 f"{s[:8]} accepted={sorted(extracted[s]['corners'].keys())}" for s in all_sessions
             )
+            graph = build_connectivity_graph(extracted, registry, network=network)
+            network["marker_connectivity"] = graph
+            network["independent_validation"] = graph["independent_validation"]
             (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
             update(job, network=network, state="failed", stage="Incremental network rejected",
                    error=network["diagnostic_summary"], files=["network.json"])
@@ -1748,6 +1761,9 @@ def create_app(workspace, objectcapture_worker=None):
                 network["refinement_warning"] = (
                     f"Incremental submap refinement rejected ({reason}); preserved previously accepted alignment."
                 )
+        graph = build_connectivity_graph(extracted, registry, network=network)
+        network["marker_connectivity"] = graph
+        network["independent_validation"] = graph["independent_validation"]
         (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         for j_idx, name in enumerate(new_sessions):
             idx = len(base_order) + j_idx
@@ -1824,6 +1840,37 @@ def create_app(workspace, objectcapture_worker=None):
             jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[]}
         executor.submit(run_network,job,request)
         return {"id":job}
+
+    @app.get("/api/network/graph")
+    def network_graph(sessions: str = "", job_id: str | None = None):
+        try:
+            net = _load_alignment_as_network(job_id) if job_id else None
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        try:
+            registry = load_registry()
+        except OSError:
+            registry = {"markers": []}
+        requested = [s.strip() for s in sessions.split(",") if s.strip()]
+        if not requested:
+            if net and isinstance(net.get("T_reference_session"), dict):
+                requested = list(net["T_reference_session"].keys())
+            else:
+                requested = [
+                    item["name"]
+                    for item in _scan_catalog(include_tags=False)
+                    if item.get("state") == "complete"
+                ][:100]
+        try:
+            extracted = {name: extract_cached(scan(name), registry) for name in requested}
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        graph = build_connectivity_graph(extracted, registry, network=net)
+        graph["job_id"] = job_id
+        graph["session_marker_reports"] = {
+            name: extracted[name].get("marker_reports", {}) for name in requested
+        }
+        return graph
 
     def _load_alignment_as_network(job_id):
         net_path = output / job_id / "network.json"

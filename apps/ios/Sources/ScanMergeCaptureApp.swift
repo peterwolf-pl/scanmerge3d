@@ -565,6 +565,10 @@ struct CaptureView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            Text("Tags ready: \(capture.baselineReadyTags) (\(capture.activeTagProfile.rawValue))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
             if let est = capture.estimatedRemainingTimeText {
                 Text("Storage: \(est)")
                     .font(.caption2)

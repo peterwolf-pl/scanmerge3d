@@ -28,16 +28,21 @@ final class NativeAprilTagDetector {
     private var records = [Double](repeating: 0, count: capacity * 13)
     private var minimumDecisionMargin: Double = 0.0
     private var maximumHammingDistance: Int = 1
+    private(set) var lastDetectionDurationMs: Double = 0.0
     deinit { if let handle { sm_tag_destroy(handle) } }
 
     func configure(_ settings: AprilTagDetectionSettings) {
         minimumDecisionMargin = settings.minimumDecisionMargin
         maximumHammingDistance = settings.maximumHammingDistance
+        setDetectionProfile(settings.detectionQuality)
+    }
+
+    func setDetectionProfile(_ profile: AprilTagDetectionSettings.DetectionQuality) {
         guard let handle else { return }
         _ = sm_tag_configure(
             handle,
-            settings.detectionQuality.quadDecimate,
-            Int32(settings.maximumHammingDistance)
+            profile.quadDecimate,
+            Int32(maximumHammingDistance)
         )
     }
 
@@ -64,10 +69,12 @@ final class NativeAprilTagDetector {
 
     func detect(_ image: CVPixelBuffer) throws -> NativeTagFrame {
         guard let handle else { throw TagError.unavailable }
+        let t0 = DispatchTime.now().uptimeNanoseconds
         let (w, h) = try copyLuma(image, into: handle) // unlock before native detection
         let count = records.withUnsafeMutableBufferPointer { buffer in
             sm_tag_detect(handle, buffer.baseAddress, Int32(Self.capacity))
         }
+        lastDetectionDurationMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         guard count >= 0 else { throw TagError.detectionFailed }
         let detections = (0..<Int(count)).compactMap { i -> NativeTag? in
             let o = i * 13
