@@ -27,6 +27,7 @@ private struct CaptureDisplayState: Equatable {
     var coveragePreview = CoverageProgress.Preview()
     var liveTagOverlays: [LiveAprilTagOverlay] = []
     var qualityWarnings: [String] = []
+    var localNextBestView: NextBestViewAdvisor.Recommendation? = nil
 }
 
 /// Capture state and ARSession delegate callbacks are on main; coverage evidence stays on the writer.
@@ -36,6 +37,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     let supported = ARWorldTrackingConfiguration.isSupported
     let lidarAvailable = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     @Published private(set) var active = false
+    @Published private(set) var pausedForReview = false
     @Published private(set) var finishing = false
     @Published private(set) var frames = 0
     @Published private(set) var status = "Ready"
@@ -69,6 +71,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var settings: CaptureSettings
     @Published private(set) var qualityWarnings: [String] = []
     @Published private(set) var estimatedRemainingTimeText: String?
+    @Published private(set) var localNextBestView: NextBestViewAdvisor.Recommendation?
     var onSessionCompleted: ((URL) -> Void)?
     private let profileStore = CaptureProfileStore()
     private var tagReadiness = TagReadinessTracker()
@@ -76,6 +79,9 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var frameGate = TagFrameGate()
     private var displayThrottle: TagDisplayThrottle<CaptureDisplayState>!
     private var normalTrackingFrames = 0
+    private var trackingInterruptionCount = 0
+    private var lastTrackingInterruptionReason: String?
+    private var inLimitedTracking = false
     private var policy = CapturePolicy()
     private var activeSettings: CaptureSettings
     private var lastPose: simd_float4x4?
@@ -85,13 +91,16 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
     private var lastAttempt = -Double.infinity
     private var lastStorageCheck = -Double.infinity
     private var lastExposureDuration: Double?
+    private var lastAngularSpeed = 0.0
     private var coverage = CoverageProgress()
+    private var cachedIncompleteTargets: [NextBestViewAdvisor.SurfaceTarget] = []
+    private var cachedLocalStats = SpatialCoverageStats()
     @Published private(set) var sessionIDString: String?
     @Published private(set) var liveTagOverlays: [LiveAprilTagOverlay] = []
     private var previewRunning = false
     private var previewFrameCounter = 0
     private var lastGuidanceSampleTime = -Double.infinity
-    var onGuidanceFrame: (([SIMD3<Float>], simd_float4x4, Int) -> Void)?
+    var onGuidanceFrame: (([SurfaceSampleDetail], simd_float4x4, [NextBestViewAdvisor.MarkerTarget], ClosedRange<Double>, Double, Int) -> Void)?
 
     override init() {
         let initialProfiles = profileStore.profiles
@@ -137,6 +146,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             if self.coveragePreview != state.coveragePreview { self.coveragePreview = state.coveragePreview }
             if self.liveTagOverlays != state.liveTagOverlays { self.liveTagOverlays = state.liveTagOverlays }
             if self.qualityWarnings != state.qualityWarnings { self.qualityWarnings = state.qualityWarnings }
+            if self.localNextBestView != state.localNextBestView { self.localNextBestView = state.localNextBestView }
         }
     }
 
@@ -461,6 +471,13 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             )
             displayThrottle.flush()
             normalTrackingFrames = 0
+            trackingInterruptionCount = 0
+            lastTrackingInterruptionReason = nil
+            inLimitedTracking = false
+            cachedIncompleteTargets = []
+            cachedLocalStats = SpatialCoverageStats()
+            lastAngularSpeed = 0
+            pausedForReview = false
             segmentIndex = 0
             segmentNumber = 1
             segmentStart = nil
@@ -478,13 +495,90 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         } catch { status = "Start failed: " + error.localizedDescription }
     }
 
+    func pauseForCompletionReview() {
+        guard active, !pausedForReview, !finishing else { return }
+        pausedForReview = true
+        session.pause()
+        status = "Reviewing capture completion — resume or finalize save."
+    }
+
+    func resumeFromCompletionReview() {
+        guard active, pausedForReview, !finishing else { return }
+        pausedForReview = false
+        normalTrackingFrames = 0
+        motionPose = nil
+        motionTimestamp = nil
+        status = "Resumed session " + (sessionIDString?.prefix(8) ?? "")
+        let config = makeARConfiguration(for: activeSettings)
+        session.run(config, options: []) // Keep world origin & anchors intact
+    }
+
+    func finalizeReviewedSession(reason: String = "operator") {
+        pausedForReview = false
+        stop(reason: reason)
+    }
+
     func stop(reason: String) {
         guard active else { return }
+        pausedForReview = false
         active = false
         finishing = true
         stopReason = reason
         if !previewRunning { session.pause() }
         if !frameGate.isOccupied { finalizeSession() }
+    }
+
+    private func optimalDistanceRange(for preset: CaptureProfile.PresetKind) -> ClosedRange<Double> {
+        switch preset {
+        case .detail: return 0.25...1.20
+        case .machine: return 0.35...1.60
+        case .room, .custom: return 0.55...2.80
+        case .building: return 0.90...4.20
+        }
+    }
+
+    private func unreadyMarkerTargets(from overlays: [LiveAprilTagOverlay] = []) -> [NextBestViewAdvisor.MarkerTarget] {
+        let overlayPos = Dictionary(overlays.compactMap { ov in ov.sessionPoint.map { (ov.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        return tagReadiness.states.compactMap { (tid, st) in
+            guard st.status == .detected || st.status == .insufficientObservations || st.status == .weakGeometry else {
+                return nil
+            }
+            return NextBestViewAdvisor.MarkerTarget(
+                id: tid,
+                position: overlayPos[tid],
+                status: st.status,
+                qualityScore: st.qualityScore
+            )
+        }
+    }
+
+    func buildCompletionReport(roomCoverage: RoomCoverageSummary?) -> CaptureCompletionReport {
+        var usedBytes: Int64 = 0
+        if let root, let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) {
+            for case let url as URL in en {
+                if let vals = try? url.resourceValues(forKeys: [.fileSizeKey]), let sz = vals.fileSize {
+                    usedBytes += Int64(sz)
+                }
+            }
+        }
+        var availBytes: Int64?
+        if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false),
+           let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]) {
+            availBytes = vals.volumeAvailableCapacityForImportantUsage
+        }
+        return CaptureCompletionSummaryBuilder.build(
+            spatialStats: cachedLocalStats,
+            roomCoverage: roomCoverage,
+            tagStatuses: tagReadiness.statuses,
+            trackingInterruptionsCount: trackingInterruptionCount,
+            lastTrackingInterruption: lastTrackingInterruptionReason,
+            sessionStorageBytes: usedBytes,
+            availableStorageBytes: availBytes,
+            savedFramesCount: frames,
+            skippedFramesCount: blurredFrames,
+            warnings: qualityWarnings,
+            activeTagProfileName: activeTagProfile.displayName
+        )
     }
 
     func pausePreview() {
@@ -533,8 +627,8 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 if let onGuidanceFrame, now - lastGuidanceSampleTime >= guidanceInterval {
                     lastGuidanceSampleTime = now
                     previewFrameCounter += 1
-                    let samples = Array(observedSurfaceSamples(frame, settings: settings.lidar).values)
-                    onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
+                    let details = observedSurfaceSampleDetails(frame, settings: settings.lidar)
+                    onGuidanceFrame(details, frame.camera.transform, unreadyMarkerTargets(), optimalDistanceRange(for: activeProfile.preset), 0.0, previewFrameCounter)
                 }
                 let tagInterval = max(settings.performance.previewOverlayIntervalSec,
                                       1.0 / max(0.5, settings.aprilTag.detectionFrequencyHz))
@@ -564,7 +658,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
             }
             return
         }
-        guard active, let root else { return }
+        guard active, !pausedForReview, let root else { return }
         let now = frame.timestamp
         if sessionStartTimestamp == nil { sessionStartTimestamp = now }
         if let sessionLimit = activeSettings.management.independentSessionDurationLimitSec,
@@ -641,20 +735,33 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         if let onGuidanceFrame, now - lastGuidanceSampleTime >= guidanceInterval {
             lastGuidanceSampleTime = now
             previewFrameCounter += 1
-            let samples = Array(observedSurfaceSamples(frame, settings: activeSettings.lidar).values)
-            onGuidanceFrame(samples, frame.camera.transform, previewFrameCounter)
+            let details = observedSurfaceSampleDetails(frame, settings: activeSettings.lidar)
+            onGuidanceFrame(details, frame.camera.transform, unreadyMarkerTargets(from: liveTagOverlays),
+                            optimalDistanceRange(for: activeProfile.preset), lastAngularSpeed, previewFrameCounter)
         }
         switch frame.camera.trackingState {
         case .normal:
             updateTracking("Normal")
+            inLimitedTracking = false
             normalTrackingFrames += 1
         case .limited(let reason):
-            updateTracking("Limited: \(reason)")
+            let reasonStr = "\(reason)"
+            updateTracking("Limited: \(reasonStr)")
+            if !inLimitedTracking && frames > 0 {
+                inLimitedTracking = true
+                trackingInterruptionCount += 1
+                lastTrackingInterruptionReason = reasonStr
+            }
             normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
         case .notAvailable:
             updateTracking("Unavailable")
+            if !inLimitedTracking && frames > 0 {
+                inLimitedTracking = true
+                trackingInterruptionCount += 1
+                lastTrackingInterruptionReason = "Tracking unavailable"
+            }
             normalTrackingFrames = 0
             motionPose = nil; motionTimestamp = nil
             return
@@ -681,6 +788,7 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                 } else {
                     speed = Double(poseDistance(previous, pose)) / dt
                     angularSpeed = poseAngle(previous, pose) / dt
+                    lastAngularSpeed = angularSpeed
                     let decision = policy.decide(elapsed: now - lastTimestamp,
                         translation: lastPose.map { Double(poseDistance($0, pose)) } ?? 0,
                         rotation: lastPose.map { poseAngle($0, pose) } ?? 0,
@@ -785,6 +893,21 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
                             if let preview = saved.coveragePreview {
                                 self.displayThrottle.latest.coveragePreview = preview
                             }
+                            self.cachedIncompleteTargets = saved.incompleteTargets
+                            self.cachedLocalStats = saved.localStats
+                            let T_cam = pose
+                            let camPosNBV = SIMD3<Double>(Double(T_cam.columns.3.x), Double(T_cam.columns.3.y), Double(T_cam.columns.3.z))
+                            let camFwd = SIMD3<Double>(Double(-T_cam.columns.2.x), Double(-T_cam.columns.2.y), Double(-T_cam.columns.2.z))
+                            let camUp = SIMD3<Double>(Double(T_cam.columns.1.x), Double(T_cam.columns.1.y), Double(T_cam.columns.1.z))
+                            self.displayThrottle.latest.localNextBestView = NextBestViewAdvisor.recommend(
+                                cameraPosition: camPosNBV,
+                                cameraForward: camFwd,
+                                cameraUp: camUp,
+                                targets: saved.incompleteTargets,
+                                unreadyMarkers: self.unreadyMarkerTargets(from: self.displayThrottle.latest.liveTagOverlays),
+                                optimalDistanceRangeM: self.optimalDistanceRange(for: self.activeProfile.preset),
+                                excessiveAngularMotion: angularSpeed > 40.0
+                            )
                         } else {
                             self.displayThrottle.latest.blurredFrames += 1
                             self.displayThrottle.latest.guidance = "Low image detail / possible blur"
@@ -811,7 +934,13 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    func sessionWasInterrupted(_ session: ARSession) { stop(reason: "AR interruption") }
+    func sessionWasInterrupted(_ session: ARSession) {
+        trackingInterruptionCount += 1
+        lastTrackingInterruptionReason = "AR session interrupted"
+        if !pausedForReview {
+            stop(reason: "AR interruption")
+        }
+    }
     func session(_ session: ARSession, didFailWithError error: Error) {
         stop(reason: "error: " + error.localizedDescription)
     }
@@ -885,9 +1014,32 @@ final class CaptureController: NSObject, ObservableObject, ARSessionDelegate {
         // Same-volume directory rename is the frame commit boundary.
         try fm.moveItem(at: staging, to: target)
         let camera = SIMD3(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-        let preview = coverage.record(observedSurfaceSamples(frame, settings: captureSettings.lidar), camera: camera, frameIndex: index)
+        let details = observedSurfaceSampleDetails(frame, settings: captureSettings.lidar)
+        let preview = coverage.record(
+            details: details,
+            camera: camera,
+            sharpness: sharpness,
+            photographicFrame: true,
+            frameIndex: index
+        )
+        let incomplete = coverage.incompleteCells(limit: 48).map { (pt, m) in
+            NextBestViewAdvisor.SurfaceTarget(
+                center: SIMD3<Double>(pt),
+                normal: nil,
+                observationCount: m.observationCount,
+                isExpectedMissing: false,
+                viewingAngleDiversityDeg: m.viewingAngleDiversityDeg,
+                targetLabel: "observed region"
+            )
+        }
         let obs = buildMarkerObservations(from: tags, frame: frame)
-        return CaptureResult(ids: Array(Set(tags.detections.map(\.id))).sorted(), observations: obs, coveragePreview: preview)
+        return CaptureResult(
+            ids: Array(Set(tags.detections.map(\.id))).sorted(),
+            observations: obs,
+            coveragePreview: preview,
+            incompleteTargets: incomplete,
+            localStats: coverage.summaryStats
+        )
     }
 
     static func writeRaster(_ pixel: CVPixelBuffer, expected: OSType,
@@ -953,4 +1105,6 @@ private struct CaptureResult {
     let ids: [Int]
     let observations: [TagReadinessTracker.MarkerObservation]
     let coveragePreview: CoverageProgress.Preview?
+    let incompleteTargets: [NextBestViewAdvisor.SurfaceTarget]
+    let localStats: SpatialCoverageStats
 }

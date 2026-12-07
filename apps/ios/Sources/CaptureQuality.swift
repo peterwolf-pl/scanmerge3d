@@ -29,28 +29,38 @@ func imageSharpness(_ image: CVPixelBuffer) throws -> Double {
 /// Sparse samples of actual depth, in 10 cm session cells, for derived live guidance.
 /// These are observed surface locations, not complete coverage or a mesh; raw saved rasters stay unmodified.
 func observedSurfaceSamples(_ frame: ARFrame, settings: LiDARCaptureSettings = .default) -> [SurfaceCell: SIMD3<Float>] {
+    var result: [SurfaceCell: SIMD3<Float>] = [:]
+    for item in observedSurfaceSampleDetails(frame, settings: settings) {
+        result[item.cell] = item.point
+    }
+    return result
+}
+
+func observedSurfaceSampleDetails(_ frame: ARFrame, settings: LiDARCaptureSettings = .default) -> [SurfaceSampleDetail] {
     let depthData = settings.recordRawDepth ? (frame.sceneDepth ?? frame.smoothedSceneDepth) : (frame.smoothedSceneDepth ?? frame.sceneDepth)
-    guard let depth = depthData, let confidence = depth.confidenceMap else { return [:] }
+    guard let depth = depthData, let confidence = depth.confidenceMap else { return [] }
     let d = depth.depthMap
     guard CVPixelBufferGetPixelFormatType(d) == kCVPixelFormatType_DepthFloat32,
           CVPixelBufferGetPixelFormatType(confidence) == kCVPixelFormatType_OneComponent8,
-          CVPixelBufferLockBaseAddress(d, .readOnly) == kCVReturnSuccess else { return [:] }
+          CVPixelBufferLockBaseAddress(d, .readOnly) == kCVReturnSuccess else { return [] }
     defer { CVPixelBufferUnlockBaseAddress(d, .readOnly) }
-    guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return [:] }
+    guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return [] }
     defer { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
     let w = CVPixelBufferGetWidth(d), h = CVPixelBufferGetHeight(d)
     guard w>0,h>0, CVPixelBufferGetWidth(confidence)==w, CVPixelBufferGetHeight(confidence)==h,
-          let db = CVPixelBufferGetBaseAddress(d), let cb = CVPixelBufferGetBaseAddress(confidence) else { return [:] }
+          let db = CVPixelBufferGetBaseAddress(d), let cb = CVPixelBufferGetBaseAddress(confidence) else { return [] }
     let ds = CVPixelBufferGetBytesPerRow(d), cs = CVPixelBufferGetBytesPerRow(confidence)
     let rw = CVPixelBufferGetWidth(frame.capturedImage), rh = CVPixelBufferGetHeight(frame.capturedImage)
     let k = frame.camera.intrinsics, T = frame.camera.transform
+    let camPos = SIMD3<Float>(T.columns.3.x, T.columns.3.y, T.columns.3.z)
     let fx = k[0][0], fy = k[1][1], cx = k[2][0], cy = k[2][1]
-    guard fx>0,fy>0 else { return [:] }
+    guard fx>0,fy>0 else { return [] }
     let minConf = UInt8(max(0, min(2, settings.minimumConfidence)))
     let minZ = Float(settings.minimumDepthM)
     let maxZ = Float(settings.maximumDepthM)
     let rejectDiscontinuity = settings.depthDiscontinuityRejection
-    var result: [SurfaceCell: SIMD3<Float>] = [:]
+    var seen: Set<SurfaceCell> = []
+    var result: [SurfaceSampleDetail] = []
     // Round up the strides to bound each committed frame to 40 × 32 sample sites.
     let xStep = (w + 39) / 40, yStep = (h + 31) / 32
     for y in stride(from: 0, to: h, by: yStep) {
@@ -74,7 +84,14 @@ func observedSurfaceSamples(_ frame: ARFrame, settings: LiDARCaptureSettings = .
             guard p.x.isFinite,p.y.isFinite,p.z.isFinite,
                   abs(p.x)<10000,abs(p.y)<10000,abs(p.z)<10000 else { continue }
             let cell = SurfaceCell(sample: p)
-            if result[cell] == nil { result[cell] = p }
+            if seen.insert(cell).inserted {
+                result.append(SurfaceSampleDetail(
+                    cell: cell,
+                    point: p,
+                    confidence: cr[x],
+                    cameraDistanceM: simd_distance(camPos, p)
+                ))
+            }
         }
     }
     return result

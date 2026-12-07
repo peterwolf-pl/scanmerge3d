@@ -13,6 +13,8 @@ struct ScanMergeCaptureApp: App {
 private enum CoveragePalette {
     static let amber = UIColor(red: 1, green: 0.72, blue: 0.14, alpha: 1)
     static let green = UIColor.systemGreen
+    static let blue = UIColor.systemBlue
+    static let gray = UIColor(white: 0.60, alpha: 0.65)
 }
 
 struct CameraPreview: UIViewRepresentable {
@@ -28,12 +30,16 @@ struct CameraPreview: UIViewRepresentable {
     final class Coordinator: NSObject {
         let weakNode = SCNNode()
         let observedNode = SCNNode()
+        let currentNode = SCNNode()
+        let unknownNode = SCNNode()
         let sessionPinsNode = SCNNode()
         let roomRootNode = SCNNode()
         let roomWireNode = SCNNode()
         let roomRedNode = SCNNode()
         let roomYellowNode = SCNNode()
         let roomGreenNode = SCNNode()
+        let roomBlueNode = SCNNode()
+        let roomGrayNode = SCNNode()
         let roomMarkersNode = SCNNode()
         var displayedPreview: UUID?
         var lastGeometryKey: String?
@@ -69,10 +75,14 @@ struct CameraPreview: UIViewRepresentable {
         c.onTapARPoint = onTapARPoint
         view.scene.rootNode.addChildNode(c.weakNode)
         view.scene.rootNode.addChildNode(c.observedNode)
+        view.scene.rootNode.addChildNode(c.currentNode)
+        view.scene.rootNode.addChildNode(c.unknownNode)
         view.scene.rootNode.addChildNode(c.sessionPinsNode)
         c.roomRootNode.addChildNode(c.roomRedNode)
         c.roomRootNode.addChildNode(c.roomYellowNode)
         c.roomRootNode.addChildNode(c.roomGreenNode)
+        c.roomRootNode.addChildNode(c.roomBlueNode)
+        c.roomRootNode.addChildNode(c.roomGrayNode)
         c.roomRootNode.addChildNode(c.roomWireNode)
         c.roomRootNode.addChildNode(c.roomMarkersNode)
         c.roomRootNode.isHidden = true
@@ -99,6 +109,8 @@ struct CameraPreview: UIViewRepresentable {
         if let guide, guide.isCalibrated, let cal = guide.calibration, let cov = guide.coverage {
             coordinator.weakNode.isHidden = true
             coordinator.observedNode.isHidden = true
+            coordinator.currentNode.isHidden = true
+            coordinator.unknownNode.isHidden = true
             coordinator.roomRootNode.isHidden = false
             coordinator.roomRootNode.simdTransform = RoomSceneBuilder.float4x4(from: cal.T_session_plan)
 
@@ -113,10 +125,17 @@ struct CameraPreview: UIViewRepresentable {
             let rev = guide.coverageSummary.revision
             if rev != coordinator.lastRoomRevision {
                 coordinator.lastRoomRevision = rev
-                let buckets = RoomSceneBuilder.buildPatchBuckets(patches: cov.patches, alpha: 0.44, doubleSided: false)
+                let buckets = RoomSceneBuilder.buildPatchBuckets(
+                    patches: cov.patches,
+                    unknownRegions: cov.unknownRegions,
+                    alpha: 0.44,
+                    doubleSided: false
+                )
                 coordinator.roomRedNode.geometry = buckets.red
                 coordinator.roomYellowNode.geometry = buckets.yellow
                 coordinator.roomGreenNode.geometry = buckets.green
+                coordinator.roomBlueNode.geometry = buckets.blue
+                coordinator.roomGrayNode.geometry = buckets.gray
             }
 
             if guide.annotations.count != coordinator.lastAnnotationsCount {
@@ -131,10 +150,14 @@ struct CameraPreview: UIViewRepresentable {
             coordinator.roomRootNode.isHidden = true
             coordinator.weakNode.isHidden = false
             coordinator.observedNode.isHidden = false
+            coordinator.currentNode.isHidden = false
+            coordinator.unknownNode.isHidden = false
             if coordinator.displayedPreview != coverage.id {
                 coordinator.displayedPreview = coverage.id
                 coordinator.weakNode.geometry = Self.makeCoverageGeometry(coverage.amber, color: CoveragePalette.amber)
                 coordinator.observedNode.geometry = Self.makeCoverageGeometry(coverage.green, color: CoveragePalette.green)
+                coordinator.currentNode.geometry = Self.makeCoverageGeometry(coverage.blue, color: CoveragePalette.blue)
+                coordinator.unknownNode.geometry = Self.makeCoverageGeometry(coverage.gray, color: CoveragePalette.gray)
             }
         }
     }
@@ -172,6 +195,7 @@ struct CaptureView: View {
     @State private var showOptions = false
     @State private var showTransfer = false
     @State private var showRoomPicker = false
+    @State private var completionReport: CaptureCompletionReport?
     @State private var mismatchDraft: MismatchDraft?
     @Environment(\.scenePhase) private var scenePhase
 
@@ -185,7 +209,12 @@ struct CaptureView: View {
                 .disabled(capture.active || capture.finishing || roomPlan.active || object.active || object.busy)
             switch subject {
             case .room: roomView
-            case .quickPlan: RoomPlanCaptureView(model: roomPlan, transfer: transfer)
+            case .quickPlan:
+                RoomPlanCaptureView(model: roomPlan, transfer: transfer) { geom in
+                    roomGuide.applyLoadedGeometry(geom)
+                    subject = .room
+                    capture.preparePreviewIfNeeded()
+                }
             case .object: ObjectPhotoView(capture: object)
             }
         }
@@ -262,13 +291,40 @@ struct CaptureView: View {
         .sheet(item: $mismatchDraft) { draft in
             MismatchAnnotationSheet(draft: draft, guide: roomGuide, transfer: transfer, sessionID: capture.sessionIDString)
         }
+        .sheet(isPresented: Binding(
+            get: { completionReport != nil },
+            set: { shown in if !shown { completionReport = nil } }
+        )) {
+            if let report = completionReport {
+                CaptureCompletionReviewSheet(
+                    report: report,
+                    onResume: {
+                        completionReport = nil
+                        capture.resumeFromCompletionReview()
+                    },
+                    onFinalize: {
+                        completionReport = nil
+                        capture.finalizeReviewedSession(reason: "operator")
+                    }
+                )
+            }
+        }
         .preferredColorScheme(.dark)
         .onAppear {
             capture.onSessionCompleted = { url in
                 transfer.enqueueCompletedSession(at: url)
             }
-            capture.onGuidanceFrame = { samples, pose, idx in
-                roomGuide.recordLiDARFrame(samples: samples, cameraPoseSession: pose, frameIndex: idx)
+            capture.onGuidanceFrame = { details, pose, unreadyMarkers, range, angularSpeed, idx in
+                roomGuide.recordLiDARFrame(
+                    sampleDetails: details,
+                    cameraPoseSession: pose,
+                    sharpness: nil,
+                    photographicFrame: capture.active,
+                    unreadyMarkers: unreadyMarkers,
+                    optimalDistanceRangeM: range,
+                    angularSpeedDegPerSec: angularSpeed,
+                    frameIndex: idx
+                )
             }
             if transfer.isConfigured { transfer.startDiscovery(); transfer.syncPendingIfReady() }
         }
@@ -581,6 +637,16 @@ struct CaptureView: View {
                     .foregroundStyle(.orange)
                     .lineLimit(1)
             }
+            if let nbv = (roomGuide.isCalibrated ? roomGuide.nextBestView : nil) ?? (capture.active ? capture.localNextBestView : nil) {
+                HStack(spacing: 6) {
+                    Image(systemName: "location.north.line.fill")
+                        .foregroundStyle(.cyan)
+                    Text("NBV: \(nbv.headline) — \(nbv.reason)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.cyan)
+                        .lineLimit(2)
+                }
+            }
             if transfer.isSyncing || !transfer.pendingFolders.isEmpty || transfer.isConfigured {
                 Text("LAN sync: \(transfer.status)")
                     .font(.caption2)
@@ -593,10 +659,14 @@ struct CaptureView: View {
                 }
                 if roomGuide.isCalibrated {
                     let s = roomGuide.coverageSummary
-                    HStack(spacing: 8) {
-                        legendItem("Scanned \(s.greenPct)%", color: RoomPalette.green, name: "Green")
-                        legendItem("Angle \(s.yellowPct)%", color: RoomPalette.yellow, name: "Yellow")
-                        legendItem("Missing \(s.redPct)%", color: RoomPalette.red, name: "Red")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            legendItem("Green \(s.greenPct)%", color: RoomPalette.green, name: "Sufficient")
+                            legendItem("Yellow \(s.yellowPct)%", color: RoomPalette.yellow, name: "Weak")
+                            legendItem("Red \(s.redPct)%", color: RoomPalette.red, name: "Missing")
+                            legendItem("Blue \(s.blueCount)", color: RoomPalette.blue, name: "Current")
+                            legendItem("Gray \(s.grayCount)", color: RoomPalette.gray, name: "Unknown")
+                        }
                     }
                     HStack(spacing: 6) {
                         Button("Snap Walls") { roomGuide.snapToWallsAndFurniture() }
@@ -611,17 +681,15 @@ struct CaptureView: View {
                     }
                 }
             } else if capture.lidarAvailable {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        legendItem("Try another angle", color: CoveragePalette.amber, name: "Amber")
-                        legendItem("Well observed", color: CoveragePalette.green, name: "Green")
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        legendItem("Try another angle", color: CoveragePalette.amber, name: "Amber")
-                        legendItem("Well observed", color: CoveragePalette.green, name: "Green")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        legendItem("Green \(capture.coveragePreview.stats.greenCount)", color: CoveragePalette.green, name: "Sufficient")
+                        legendItem("Yellow \(capture.coveragePreview.stats.yellowCount)", color: CoveragePalette.amber, name: "Weak")
+                        legendItem("Blue \(capture.coveragePreview.stats.blueCount)", color: CoveragePalette.blue, name: "Current")
+                        legendItem("Gray \(capture.coveragePreview.stats.grayCount)", color: CoveragePalette.gray, name: "Unknown")
                     }
                 }
-                Text(capture.coveragePreview.capped ? "Guide limit reached • No mark: unknown" : "No mark: unobserved by this guide")
+                Text(capture.coveragePreview.capped ? "Guide limit reached • No mark: unknown" : "Gray: unclassified frontier • Red: missing expected geometry")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }
@@ -639,10 +707,16 @@ struct CaptureView: View {
     private var actionBar: some View {
         HStack(spacing: 8) {
             Button {
-                if capture.active { capture.stop(reason: "operator") }
-                else { capture.start(label: label, preserveWorldTracking: roomGuide.isCalibrated) }
+                if capture.active {
+                    capture.pauseForCompletionReview()
+                    completionReport = capture.buildCompletionReport(
+                        roomCoverage: roomGuide.isCalibrated ? roomGuide.coverageSummary : nil
+                    )
+                } else {
+                    capture.start(label: label, preserveWorldTracking: roomGuide.isCalibrated)
+                }
             } label: {
-                Text(capture.active ? "Finish" : capture.finishing ? "Saving…" : "Start room scan")
+                Text(capture.active ? "Review & Finish" : capture.finishing ? "Saving…" : "Start room scan")
                     .lineLimit(1).minimumScaleFactor(0.65)
                     .frame(maxWidth: .infinity, minHeight: 34)
             }
@@ -669,6 +743,78 @@ struct CaptureView: View {
 
     private var options: some View {
         CaptureSettingsView(capture: capture, label: $label)
+    }
+}
+
+private struct CaptureCompletionReviewSheet: View {
+    let report: CaptureCompletionReport
+    let onResume: () -> Void
+    let onFinalize: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Coverage & Overlap") {
+                    LabeledContent("Observed coverage", value: report.observedCoverageSummaryText)
+                    if let exp = report.expectedCoveragePct {
+                        LabeledContent("Expected coverage", value: "\(exp)% green (\(report.expectedMissingPatches)/\(report.expectedTotalPatches) missing)")
+                    } else {
+                        LabeledContent("Expected coverage", value: "No reference / RoomPlan guide loaded")
+                    }
+                    LabeledContent("Estimated overlap", value: "\(report.estimatedOverlapPct)%")
+                }
+
+                Section("AprilTags & Tracking") {
+                    LabeledContent("Ready markers", value: report.readyMarkersCount > 0 ? "\(report.readyMarkersCount) (\(report.readyMarkerIDs.map { "#\($0)" }.joined(separator: ", ")))" : "0")
+                    LabeledContent("Weak marker observations", value: report.weakMarkerIDs.isEmpty ? "None" : report.weakMarkerIDs.map { "#\($0)" }.joined(separator: ", "))
+                    LabeledContent("Tracking interruptions", value: report.lastTrackingInterruption.map { "\(report.trackingInterruptionsCount) (\($0))" } ?? "\(report.trackingInterruptionsCount)")
+                }
+
+                if !report.missingSurfaceRegions.isEmpty {
+                    Section("Missing / Weak Surface Regions") {
+                        ForEach(report.missingSurfaceRegions) { region in
+                            HStack {
+                                Text(region.targetKey).font(.caption)
+                                Spacer()
+                                Text("\(region.missingPatchCount) patch(es)").font(.caption.monospacedDigit()).foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+
+                Section("Storage & Quality Summary") {
+                    LabeledContent("Session storage used", value: String(format: "%.1f MiB", report.sessionStorageMiB))
+                    if let free = report.availableStorageMiB {
+                        LabeledContent("Device free space", value: "\(free) MiB")
+                    }
+                    Text(report.qualitySummaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label("Resume Scanning (Keep All Data)", systemImage: "play.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+
+                    Button(role: report.hasRecommendedGaps ? .destructive : .none) {
+                        onFinalize()
+                    } label: {
+                        Label("Finalize & Save Scan", systemImage: "checkmark.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .navigationTitle("Completion Review")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled()
+        }
     }
 }
 

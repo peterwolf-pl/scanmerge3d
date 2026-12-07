@@ -426,3 +426,159 @@ precondition(qualityTracker.statuses[10] == .readyForRegistration)
 precondition(qualityTracker.states[10]!.viewpointSpreadDeg > 20.0)
 precondition(qualityTracker.states[10]!.qualityScore > weakScore)
 print("Phase 3 checks passed: AdaptiveAprilTagController, MarkerStatus & enriched MarkerObservation")
+
+// Phase 4: Intelligent capture guidance (4.1 spatial coverage, 4.2 NBV, 4.3 completion assistant)
+// 4.1 Confidence gating & 7 metrics + Blue/Gray classification in CoverageProgress
+var richCov = CoverageProgress()
+let pTest = SIMD3<Float>(0, 0, -1.5)
+let lowConfCell = SurfaceCell(sample: pTest)
+let lowPrev1 = richCov.record(
+    details: [SurfaceSampleDetail(cell: lowConfCell, point: pTest, confidence: 0, cameraDistanceM: 1.5)],
+    camera: SIMD3<Float>(0, 0, 0), sharpness: 8.0, photographicFrame: true, frameIndex: 0
+)!
+precondition(lowPrev1.stats.blueCount == 1 && lowPrev1.stats.grayCount >= 1)
+// Second wide-baseline view with confidence 0 must NOT promote to green (point count alone isn't completeness)
+let lowPrev2 = richCov.record(
+    details: [SurfaceSampleDetail(cell: lowConfCell, point: pTest, confidence: 0, cameraDistanceM: 1.6)],
+    camera: SIMD3<Float>(0.6, 0, 0), sharpness: 14.0, photographicFrame: true, frameIndex: 1
+)
+precondition(richCov.summaryStats.greenCount == 0)
+precondition(richCov.summaryStats.meanSharpness > 10.0)
+precondition(richCov.summaryStats.meanGeometricUncertaintyM > 0)
+_ = lowPrev2
+
+// High-confidence cell promotes cleanly with >=12 deg & >=12 cm
+let hiPt = SIMD3<Float>(0.8, 0.2, -1.5)
+let hiCell = SurfaceCell(sample: hiPt)
+_ = richCov.record(
+    details: [SurfaceSampleDetail(cell: hiCell, point: hiPt, confidence: 2, cameraDistanceM: 1.5)],
+    camera: SIMD3<Float>(0.8, 0.2, 0.0), sharpness: 18.0, photographicFrame: true, frameIndex: 2
+)
+let hiProm = richCov.record(
+    details: [SurfaceSampleDetail(cell: hiCell, point: hiPt, confidence: 2, cameraDistanceM: 1.6)],
+    camera: SIMD3<Float>(1.4, 0.2, 0.0), sharpness: 22.0, photographicFrame: true, frameIndex: 3
+)!
+precondition(hiProm.stats.greenCount == 1 && hiProm.stats.photographicRegionCount == 2)
+
+// RoomSurfaceCoverage with door opening -> gray unknown vs red expected missing
+let doorRoom = RoomGeometryModel(
+    name: "doorroom.json", stem: "doorroom", kind: "roomplan", units: "m", coordinate_status: "metric_roomplan",
+    walls: [RoomGeometryModel.Wall(id: "wD", start: [0, 0], end: [4, 0], thickness: 0.14, height: 2.6, story: 0)],
+    doors: [RoomGeometryModel.Opening(id: "d1", wall_id: "wD", position: 0.5, width: 1.0, height: 2.1, sill_height: 0.0)],
+    windows: [], openings: [], objects: [], bounds: [-0.5, -0.5, 4.5, 1.5],
+    metadata: RoomGeometryModel.Metadata(floor_y_m: 0.0), apriltags: [], annotations: []
+)
+let doorCov = RoomSurfaceCoverage(geometry: doorRoom, patchStep: 0.4)
+let ds0 = doorCov.summary
+precondition(ds0.redCount > 0 && ds0.grayCount > 0 && ds0.blueCount == 0)
+let sampleWall = doorCov.patches.first { $0.normal.z > 0.5 }!
+let offModelSample = SurfaceSampleDetail(
+    cell: SurfaceCell(sample: SIMD3<Float>(2.0, 1.0, 2.5)),
+    point: SIMD3<Float>(2.0, 1.0, 2.5),
+    confidence: 2,
+    cameraDistanceM: 1.5
+)
+let onWallDetail = SurfaceSampleDetail(
+    cell: SurfaceCell(sample: sampleWall.center),
+    point: sampleWall.center,
+    confidence: 2,
+    cameraDistanceM: 1.2
+)
+precondition(doorCov.record(
+    sampleDetails: [onWallDetail, offModelSample],
+    cameraSession: sampleWall.center + sampleWall.normal * 1.2,
+    T_plan_session: matrix_identity_double4x4,
+    sharpness: 16.5,
+    photographicFrame: true,
+    frameIndex: 0
+))
+let ds1 = doorCov.summary
+precondition(ds1.blueCount >= 1 && ds1.grayCount > ds0.grayCount && ds1.meanSharpness > 16.0)
+
+// 4.2 Next Best View geometry-driven recommendations
+precondition(NextBestViewAdvisor.Action.allCases.count == 10)
+precondition(NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1), targets: [], unreadyMarkers: []
+) == nil) // Never generates arbitrary directions when nothing is missing/unready
+
+let nbvLeft = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(-1.0, 1.5, -1.5), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:W1")]
+)!
+precondition(nbvLeft.action == .moveLeft)
+
+let nbvRight = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(1.0, 1.5, -1.5), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:W2")]
+)!
+precondition(nbvRight.action == .moveRight)
+
+let nbvCloser = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 1.5, -4.0), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:W3")],
+    optimalDistanceRangeM: 0.5...2.5
+)!
+precondition(nbvCloser.action == .moveCloser)
+
+let nbvFarther = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 1.5, -0.25), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "detail:D1")],
+    optimalDistanceRangeM: 0.5...2.5
+)!
+precondition(nbvFarther.action == .moveFartherAway)
+
+let nbvUpper = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.2, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 2.3, -1.5), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:top")]
+)!
+precondition(nbvUpper.action == .scanUpperSurfaces)
+
+let nbvLower = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 0.4, -1.5), normal: SIMD3(0, 0, 1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:base")]
+)!
+precondition(nbvLower.action == .scanLowerSurfaces)
+
+let nbvOpp = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 1.5, -1.5), normal: SIMD3(0, 0, -1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "object:Press")]
+)!
+precondition(nbvOpp.action == .captureOppositeSide)
+
+let nbvRotate = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 1.5, 2.0), normal: SIMD3(0, 0, -1), observationCount: 0, isExpectedMissing: true, viewingAngleDiversityDeg: 0, targetLabel: "wall:rear")]
+)!
+precondition(nbvRotate.action == .rotateSlowly)
+
+let nbvTag = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [],
+    unreadyMarkers: [NextBestViewAdvisor.MarkerTarget(id: 14, position: SIMD3(0, 1.5, -1.2), status: .weakGeometry, qualityScore: 32.0)]
+)!
+precondition(nbvTag.action == .revisitAprilTag)
+
+let nbvWeak = NextBestViewAdvisor.recommend(
+    cameraPosition: SIMD3(0, 1.5, 0), cameraForward: SIMD3(0, 0, -1),
+    targets: [NextBestViewAdvisor.SurfaceTarget(center: SIMD3(0, 1.5, -1.5), normal: SIMD3(0, 0, 1), observationCount: 2, isExpectedMissing: false, viewingAngleDiversityDeg: 10.0, targetLabel: "wall:patch")]
+)!
+precondition(nbvWeak.action == .captureInsufficientArea)
+
+// 4.3 Capture Completion Assistant report builder
+let completionRep = CaptureCompletionSummaryBuilder.build(
+    spatialStats: richCov.summaryStats,
+    roomCoverage: ds1,
+    tagStatuses: [10: .readyForRegistration, 14: .weakGeometry],
+    trackingInterruptionsCount: 1,
+    lastTrackingInterruption: "insufficientFeatures",
+    sessionStorageBytes: 42 * 1024 * 1024,
+    availableStorageBytes: 2_048 * 1024 * 1024,
+    savedFramesCount: 120,
+    skippedFramesCount: 6,
+    warnings: ["Exposure shift"],
+    activeTagProfileName: "High accuracy"
+)
+precondition(completionRep.readyMarkersCount == 1 && completionRep.weakMarkerIDs == [14])
+precondition(completionRep.trackingInterruptionsCount == 1 && completionRep.savedFramesCount == 120)
+precondition(completionRep.sessionStorageMiB > 41.9 && !completionRep.missingSurfaceRegions.isEmpty)
+print("Phase 4 checks passed: spatial coverage (5 colors/7 metrics), all 10 NBV actions & completion report")

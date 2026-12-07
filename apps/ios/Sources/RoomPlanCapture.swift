@@ -110,6 +110,7 @@ final class RoomPlanSessionModel: ObservableObject {
     @Published private(set) var rooms: [CapturedRoom] = []
     @Published private(set) var counts = MultiRoomController.Counts()
     @Published var label = "Apartment"
+    @Published private(set) var generatedGuideModel: RoomGeometryModel?
     private var lastSavedURL: URL?
     private var lastSessionID: UUID?
     let controller = MultiRoomController()
@@ -120,6 +121,7 @@ final class RoomPlanSessionModel: ObservableObject {
         controller.onRoomCaptured = { [weak self] room in
             guard let self else { return }
             self.rooms.append(room)
+            self.generatedGuideModel = Self.buildRoomGeometryModel(from: [room], label: self.label)
             self.phase = .reviewing
         }
         controller.onFailure = { [weak self] msg in
@@ -162,7 +164,134 @@ final class RoomPlanSessionModel: ObservableObject {
         controller.stopAll()
         rooms = []
         counts = MultiRoomController.Counts()
+        generatedGuideModel = nil
         phase = MultiRoomController.isSupported ? .idle : .unsupported
+    }
+
+    /// Converts captured RoomPlan surfaces & furniture into a local `RoomGeometryModel` for immediate expected-surface guidance.
+    func refreshGuideGeometry() async -> RoomGeometryModel? {
+        guard !rooms.isEmpty else { return nil }
+        if rooms.count > 1, let structure = try? await StructureBuilder(options: [.beautifyObjects]).capturedStructure(from: rooms) {
+            let model = Self.buildRoomGeometryModel(
+                walls: structure.walls,
+                doors: structure.doors,
+                windows: structure.windows,
+                openings: structure.openings,
+                objects: structure.objects,
+                label: label
+            )
+            generatedGuideModel = model
+            return model
+        }
+        let model = Self.buildRoomGeometryModel(from: rooms, label: label)
+        generatedGuideModel = model
+        return model
+    }
+
+    static func buildRoomGeometryModel(from rooms: [CapturedRoom], label: String) -> RoomGeometryModel {
+        let walls = rooms.flatMap(\.walls)
+        let doors = rooms.flatMap(\.doors)
+        let windows = rooms.flatMap(\.windows)
+        let openings = rooms.flatMap(\.openings)
+        let objects = rooms.flatMap(\.objects)
+        return buildRoomGeometryModel(walls: walls, doors: doors, windows: windows, openings: openings, objects: objects, label: label)
+    }
+
+    private static func buildRoomGeometryModel(
+        walls: [CapturedRoom.Surface],
+        doors: [CapturedRoom.Surface],
+        windows: [CapturedRoom.Surface],
+        openings: [CapturedRoom.Surface],
+        objects: [CapturedRoom.Object],
+        label: String
+    ) -> RoomGeometryModel {
+        var wallModels: [RoomGeometryModel.Wall] = []
+        var wallLookup: [UUID: CapturedRoom.Surface] = [:]
+        var minX = Double.infinity, maxX = -Double.infinity
+        var minZ = Double.infinity, maxZ = -Double.infinity
+        var minY = Double.infinity
+
+        for w in walls {
+            wallLookup[w.identifier] = w
+            let c = SIMD3<Double>(Double(w.transform.columns.3.x), Double(w.transform.columns.3.y), Double(w.transform.columns.3.z))
+            let xAxis = SIMD3<Double>(Double(w.transform.columns.0.x), 0, Double(w.transform.columns.0.z))
+            let xNorm = simd_length(xAxis) > 1e-5 ? simd_normalize(xAxis) : SIMD3<Double>(1, 0, 0)
+            let halfL = 0.5 * Double(max(0.1, w.dimensions.x))
+            let start = c - xNorm * halfL
+            let end = c + xNorm * halfL
+            let h = Double(max(0.5, w.dimensions.y))
+            let thick = Double(max(0.05, w.dimensions.z))
+            minY = min(minY, c.y - 0.5 * h)
+            minX = min(minX, min(start.x, end.x)); maxX = max(maxX, max(start.x, end.x))
+            minZ = min(minZ, min(start.z, end.z)); maxZ = max(maxZ, max(start.z, end.z))
+            wallModels.append(RoomGeometryModel.Wall(
+                id: w.identifier.uuidString,
+                start: [start.x, start.z],
+                end: [end.x, end.z],
+                thickness: thick,
+                height: h,
+                story: 0
+            ))
+        }
+
+        func convertOpenings(_ list: [CapturedRoom.Surface]) -> [RoomGeometryModel.Opening] {
+            list.compactMap { op in
+                guard let pid = op.parentIdentifier, let parent = wallLookup[pid] else { return nil }
+                let pc = SIMD3<Double>(Double(parent.transform.columns.3.x), Double(parent.transform.columns.3.y), Double(parent.transform.columns.3.z))
+                let oc = SIMD3<Double>(Double(op.transform.columns.3.x), Double(op.transform.columns.3.y), Double(op.transform.columns.3.z))
+                let xAxis = SIMD3<Double>(Double(parent.transform.columns.0.x), 0, Double(parent.transform.columns.0.z))
+                let xNorm = simd_length(xAxis) > 1e-5 ? simd_normalize(xAxis) : SIMD3<Double>(1, 0, 0)
+                let parentLen = Double(max(0.1, parent.dimensions.x))
+                let wallStart = pc - xNorm * (0.5 * parentLen)
+                let alongFrac = max(0.0, min(1.0, simd_dot(oc - wallStart, xNorm) / parentLen))
+                let sill = max(0.0, (oc.y - 0.5 * Double(op.dimensions.y)) - (pc.y - 0.5 * Double(parent.dimensions.y)))
+                return RoomGeometryModel.Opening(
+                    id: op.identifier.uuidString,
+                    wall_id: pid.uuidString,
+                    position: alongFrac,
+                    width: Double(max(0.1, op.dimensions.x)),
+                    height: Double(max(0.1, op.dimensions.y)),
+                    sill_height: sill
+                )
+            }
+        }
+
+        let objModels: [RoomGeometryModel.ObjectBox] = objects.map { obj in
+            let c = SIMD3<Double>(Double(obj.transform.columns.3.x), Double(obj.transform.columns.3.y), Double(obj.transform.columns.3.z))
+            let yaw = atan2(Double(obj.transform.columns.0.z), Double(obj.transform.columns.0.x))
+            let h = Double(max(0.05, obj.dimensions.y))
+            let elev = max(0.0, (c.y - 0.5 * h) - (minY.isFinite ? minY : 0.0))
+            return RoomGeometryModel.ObjectBox(
+                id: obj.identifier.uuidString,
+                category: String(describing: obj.category),
+                center: [c.x, c.z],
+                corners: nil,
+                size: [Double(obj.dimensions.x), Double(obj.dimensions.z), h],
+                yaw_rad: yaw,
+                elevation_m: elev,
+                story: 0
+            )
+        }
+
+        let slug = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stem = slug.isEmpty ? "roomplan-live" : slug
+        let bounds = minX.isFinite ? [minX, minZ, maxX, maxZ] : [-3.0, -3.0, 3.0, 3.0]
+        return RoomGeometryModel(
+            name: "\(stem).roomplan.json",
+            stem: stem,
+            kind: "roomplan",
+            units: "m",
+            coordinate_status: "roomplan_local",
+            walls: wallModels,
+            doors: convertOpenings(doors),
+            windows: convertOpenings(windows),
+            openings: convertOpenings(openings),
+            objects: objModels,
+            bounds: bounds,
+            metadata: RoomGeometryModel.Metadata(floor_y_m: minY.isFinite ? minY : 0.0),
+            apriltags: nil,
+            annotations: []
+        )
     }
 
     func saveAndSync(transfer: AutoTransferManager) async {
@@ -228,6 +357,7 @@ final class RoomPlanSessionModel: ObservableObject {
 struct RoomPlanCaptureView: View {
     @ObservedObject var model: RoomPlanSessionModel
     @ObservedObject var transfer: AutoTransferManager
+    var onUseAsGuide: ((RoomGeometryModel) -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 8) {
@@ -312,25 +442,59 @@ struct RoomPlanCaptureView: View {
             ProgressView("Processing room geometry...")
                 .frame(maxWidth: .infinity, minHeight: 38)
         case .reviewing:
-            HStack(spacing: 8) {
-                Button("Reset") { model.reset() }
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Button("Reset") { model.reset() }
+                        .buttonStyle(.bordered)
+                        .frame(minHeight: 36)
+                    Button("Add Next Room") { model.scanNextRoom() }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                    Button("Save & Sync") { Task { await model.saveAndSync(transfer: transfer) } }
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                if let onUseAsGuide {
+                    Button {
+                        Task {
+                            if let geom = await model.refreshGuideGeometry() {
+                                onUseAsGuide(geom)
+                            }
+                        }
+                    } label: {
+                        Label("Use as Capture Guide (Red/Yellow/Green/Blue/Gray)", systemImage: "cube.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
                     .buttonStyle(.bordered)
-                    .frame(minHeight: 38)
-                Button("Add Next Room") { model.scanNextRoom() }
-                    .buttonStyle(.bordered)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                Button("Save & Sync Plan") { Task { await model.saveAndSync(transfer: transfer) } }
-                    .buttonStyle(.borderedProminent)
-                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .tint(.cyan)
+                }
             }
         case .saving:
             ProgressView("Merging & syncing floor plan...")
                 .frame(maxWidth: .infinity, minHeight: 38)
         case .saved(let msg):
-            HStack {
-                Text(msg).font(.caption).foregroundStyle(.green)
-                Spacer()
-                Button("New Plan") { model.reset() }.buttonStyle(.borderedProminent)
+            VStack(spacing: 6) {
+                HStack {
+                    Text(msg).font(.caption).foregroundStyle(.green)
+                    Spacer()
+                    Button("New Plan") { model.reset() }.buttonStyle(.borderedProminent)
+                }
+                if let onUseAsGuide {
+                    Button {
+                        Task {
+                            if let geom = await model.refreshGuideGeometry() {
+                                onUseAsGuide(geom)
+                            }
+                        }
+                    } label: {
+                        Label("Use Saved Plan as Capture Guide", systemImage: "cube.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                }
             }
         case .failed(let msg):
             HStack {
@@ -357,6 +521,7 @@ final class RoomPlanSessionModel: ObservableObject {
 struct RoomPlanCaptureView: View {
     @ObservedObject var model: RoomPlanSessionModel
     @ObservedObject var transfer: AutoTransferManager
+    var onUseAsGuide: ((RoomGeometryModel) -> Void)? = nil
 
     var body: some View {
         ContentUnavailableView(

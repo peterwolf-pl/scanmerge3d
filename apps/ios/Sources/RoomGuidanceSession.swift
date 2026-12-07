@@ -19,6 +19,7 @@ final class RoomGuidanceSession: ObservableObject {
     @Published private(set) var calibrationPairs: [CalibrationPair] = []
     @Published private(set) var calibration: RoomCalibrationResult?
     @Published private(set) var coverageSummary = RoomCoverageSummary(totalCount: 0, redCount: 0, yellowCount: 0, greenCount: 0, revision: 0)
+    @Published private(set) var nextBestView: NextBestViewAdvisor.Recommendation?
     @Published private(set) var annotations: [RoomGeometryModel.Annotation] = []
     @Published var viewMode: RoomViewMode = .room3D
     @Published var isPickingCalibration = true
@@ -97,6 +98,7 @@ final class RoomGuidanceSession: ObservableObject {
         annotations = model.annotations ?? []
         isPickingCalibration = true
         viewMode = .room3D
+        nextBestView = nil
         let cov = RoomSurfaceCoverage(geometry: model, patchStep: 0.25)
         coverage = cov
         coverageSummary = cov.summary
@@ -114,6 +116,7 @@ final class RoomGuidanceSession: ObservableObject {
         annotations = []
         isPickingCalibration = true
         coverageSummary = RoomCoverageSummary(totalCount: 0, redCount: 0, yellowCount: 0, greenCount: 0, revision: 0)
+        nextBestView = nil
         statusNote = nil
     }
 
@@ -125,6 +128,7 @@ final class RoomGuidanceSession: ObservableObject {
         cameraPosePlan = nil
         isPickingCalibration = true
         viewMode = .room3D
+        nextBestView = nil
         coverage?.resetStates()
         if let cov = coverage { coverageSummary = cov.summary }
         statusNote = "Zaznacz punkt na modelu 3D, a następnie wskaż go w AR."
@@ -181,7 +185,10 @@ final class RoomGuidanceSession: ObservableObject {
             calibration = result
             isPickingCalibration = false
             coverage?.resetStates()
-            if let cov = coverage { coverageSummary = cov.summary }
+            if let cov = coverage {
+                coverageSummary = cov.summary
+                updateNextBestView(unreadyMarkers: [], optimalDistanceRangeM: 0.5...2.5, angularSpeedDegPerSec: 0)
+            }
             let cm = Int(round(result.pairRmseM * 100.0))
             statusNote = "Skalibrowano (\(calibrationPairs.count) pkt, błąd ~\(cm) cm). Zielony/Żółty/Czerwony aktywne!"
         } catch {
@@ -209,11 +216,37 @@ final class RoomGuidanceSession: ObservableObject {
     }
 
     func recordLiDARFrame(samples: [SIMD3<Float>], cameraPoseSession: simd_float4x4, frameIndex: Int) {
-        if !samples.isEmpty {
-            let appendBudget = min(samples.count, 160)
-            let step = max(1, samples.count / max(1, appendBudget))
-            for i in stride(from: 0, to: samples.count, by: step) {
-                recentCloudRing.append(SIMD3<Double>(samples[i]))
+        let camPos = SIMD3<Float>(cameraPoseSession.columns.3.x, cameraPoseSession.columns.3.y, cameraPoseSession.columns.3.z)
+        let details = samples.map { pt in
+            SurfaceSampleDetail(cell: SurfaceCell(sample: pt), point: pt, confidence: 2, cameraDistanceM: simd_distance(camPos, pt))
+        }
+        recordLiDARFrame(
+            sampleDetails: details,
+            cameraPoseSession: cameraPoseSession,
+            sharpness: nil,
+            photographicFrame: true,
+            unreadyMarkers: [],
+            optimalDistanceRangeM: 0.5...2.5,
+            angularSpeedDegPerSec: 0,
+            frameIndex: frameIndex
+        )
+    }
+
+    func recordLiDARFrame(
+        sampleDetails: [SurfaceSampleDetail],
+        cameraPoseSession: simd_float4x4,
+        sharpness: Double?,
+        photographicFrame: Bool,
+        unreadyMarkers: [NextBestViewAdvisor.MarkerTarget],
+        optimalDistanceRangeM: ClosedRange<Double>,
+        angularSpeedDegPerSec: Double,
+        frameIndex: Int
+    ) {
+        if !sampleDetails.isEmpty {
+            let appendBudget = min(sampleDetails.count, 160)
+            let step = max(1, sampleDetails.count / max(1, appendBudget))
+            for i in stride(from: 0, to: sampleDetails.count, by: step) {
+                recentCloudRing.append(SIMD3<Double>(sampleDetails[i].point))
             }
             if recentCloudRing.count > Self.cloudRingCapacity {
                 recentCloudRing.removeFirst(recentCloudRing.count - Self.cloudRingCapacity)
@@ -230,9 +263,45 @@ final class RoomGuidanceSession: ObservableObject {
         )
         cameraPosePlan = T_plan_session * poseD
         let camSess = SIMD3<Float>(cameraPoseSession.columns.3.x, cameraPoseSession.columns.3.y, cameraPoseSession.columns.3.z)
-        if cov.record(sessionSamples: samples, cameraSession: camSess, T_plan_session: T_plan_session, frameIndex: frameIndex) {
+        if cov.record(
+            sampleDetails: sampleDetails,
+            cameraSession: camSess,
+            T_plan_session: T_plan_session,
+            sharpness: sharpness,
+            photographicFrame: photographicFrame,
+            frameIndex: frameIndex
+        ) {
             coverageSummary = cov.summary
         }
+        updateNextBestView(
+            unreadyMarkers: unreadyMarkers,
+            optimalDistanceRangeM: optimalDistanceRangeM,
+            angularSpeedDegPerSec: angularSpeedDegPerSec
+        )
+    }
+
+    private func updateNextBestView(
+        unreadyMarkers: [NextBestViewAdvisor.MarkerTarget],
+        optimalDistanceRangeM: ClosedRange<Double>,
+        angularSpeedDegPerSec: Double
+    ) {
+        guard let cov = coverage, let pose = cameraPosePlan else {
+            nextBestView = nil
+            return
+        }
+        let camPos = SIMD3<Double>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+        let camFwd = SIMD3<Double>(-pose.columns.2.x, -pose.columns.2.y, -pose.columns.2.z)
+        let camUp = SIMD3<Double>(pose.columns.1.x, pose.columns.1.y, pose.columns.1.z)
+        let targets = cov.nextBestViewTargets(near: camPos, limit: 96)
+        nextBestView = NextBestViewAdvisor.recommend(
+            cameraPosition: camPos,
+            cameraForward: camFwd,
+            cameraUp: camUp,
+            targets: targets,
+            unreadyMarkers: unreadyMarkers,
+            optimalDistanceRangeM: optimalDistanceRangeM,
+            excessiveAngularMotion: angularSpeedDegPerSec > 40.0
+        )
     }
 
     func computePlanHit(rayOriginSession: SIMD3<Double>, rayDirSession: SIMD3<Double>) -> (kind: String, targetID: String?, pointPlan: SIMD3<Double>)? {

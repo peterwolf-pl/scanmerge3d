@@ -30,6 +30,14 @@ Status: implemented; host-side Swift (`bash apps/ios/test-policy.sh`), iOS Simul
 
 Status: implemented and tested via `bash apps/ios/test-policy.sh` and `tests/test_apriltag_intelligence.py`; physical field validation remains pending.
 
+## Intelligent Capture Guidance, Next Best View & Completion Review (Phase 4)
+
+- **Real Spatial Coverage (4.1 — `CoverageProgress.swift`, `CaptureQuality.swift`, `RoomGuidance.swift`, `RoomOverlayView.swift`, `RoomPlanCapture.swift`):** Each surface region tracks observation count, depth confidence, viewing-angle diversity, camera distance, image sharpness, photographic frame count, and analytical geometric uncertainty (`geometricUncertaintyM`). Completeness requires multi-viewpoint parallax (`>= 12°`, baseline `>= 12–15 cm`) and acceptable depth confidence (`meanConfidence >= 1.0`), never point counts alone. Distinguishes five visualization states: **Green** (sufficiently observed), **Yellow** (weak/incomplete), **Red** (expected RoomPlan/reference surface missing geometry), **Blue** (current active capture region), and **Gray** (unknown/unclassified region such as doorway openings or off-model frontier observations). `RoomPlanSessionModel` also converts captured `CapturedRoom` / `CapturedStructure` scans directly into a local `RoomGeometryModel` (`Use as Capture Guide`).
+- **Geometry-Driven Next Best View (4.2 — `NextBestViewAdvisor.swift`, `RoomGuidanceSession.swift`, `CaptureController.swift`):** Recommends `Move left`, `Move right`, `Move closer`, `Move farther away`, `Rotate slowly`, `Scan upper surfaces`, `Scan lower surfaces`, `Capture opposite side`, `Revisit AprilTag #X`, or `Capture insufficiently observed area` strictly from camera pose, surface normals, elevation/distance deficits, observation parallax, and unready marker status (returning `nil` rather than arbitrary directions when complete).
+- **Capture Completion Assistant (4.3 — `CaptureCompletionAssistant.swift`, `CaptureController.swift`, `ScanMergeCaptureApp.swift`):** Tapping **Review & Finish** pauses capture into a non-destructive completion sheet showing observed coverage, expected coverage (where loaded), ready and weak markers, estimated multi-view overlap, tracking interruptions, missing surface regions, exact session storage consumption + device free space, and quality summary. Operators can **Resume Scanning (Keep All Data)** — resuming `ARSession` without resetting tracking or discarding committed frames/segments — or **Finalize & Save Scan**.
+
+Status: implemented and verified via `bash apps/ios/test-policy.sh` and Xcode builds; physical LiDAR iPhone field evaluation remains pending.
+
 ## Live 3D coverage guide
 
 The large live camera view replaces the top-down coverage tiles. Start/Finish stays visible, with capture settings and detailed diagnostics in Scan options. The controls sit beside the preview in short, wide layouts.
