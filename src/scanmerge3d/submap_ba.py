@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
 from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from .calibration import (
     depth_intrinsics,
@@ -49,39 +49,148 @@ def _pivot_apply(vec6: np.ndarray, center: np.ndarray, pts: np.ndarray) -> np.nd
     return (pts - center) @ R.T + center + t
 
 
-def partition_submaps(capture_root: Path, frames_per_submap: int = 25) -> list[dict]:
-    """Split a capture chronologically into drift-free submaps respecting segment resets."""
+def _submap_from_folders(session_name: str, submap_idx: int, seg: str, grp: list[Path]) -> dict:
+    return {
+        "session": session_name,
+        "submap_idx": submap_idx,
+        "segment": seg,
+        "start_frame": grp[0].name,
+        "end_frame": grp[-1].name,
+        "index_lo": int(FRAME.fullmatch(grp[0].name)[1]),
+        "index_hi": int(FRAME.fullmatch(grp[-1].name)[1]),
+        "folders": grp,
+    }
+
+
+def partition_submaps(
+    capture_root: Path,
+    frames_per_submap: int = 25,
+    adaptive: bool = False,
+    min_submap_frames: int = 6,
+    max_submap_frames: int | None = None,
+    motion_threshold_m: float = 1.2,
+    rotation_threshold_deg: float = 35.0,
+) -> list[dict]:
+    """Split a capture chronologically into drift-free submaps respecting segment resets.
+
+    When `adaptive=True`, dynamically triggers submap cuts on significant cumulative camera
+    translation/rotation within `[min_submap_frames, max_submap_frames]`.
+    """
     root = Path(capture_root)
     manifest = json.loads((root / "manifest.json").read_text())
     folders = frame_directories(root, manifest)
     if not folders:
         return []
-    submaps = []
-    cur = []
-    cur_seg = None
+    max_cap = max(min_submap_frames, int(max_submap_frames or max(frames_per_submap, min_submap_frames)))
+    submaps: list[tuple[str, list[Path]]] = []
+    cur: list[Path] = []
+    cur_seg: str | None = None
+    prev_T: np.ndarray | None = None
+    cum_trans = 0.0
+    cum_rot_deg = 0.0
+
     for f in folders:
         seg = f.parent.name if manifest.get("schema_version") == 2 else ""
-        if cur and (seg != cur_seg or len(cur) >= frames_per_submap):
+        cut = False
+        if cur and seg != cur_seg:
+            cut = True
+        elif cur and not adaptive and len(cur) >= frames_per_submap:
+            cut = True
+        elif cur and adaptive:
+            try:
+                fmeta = json.loads((f / "frame.json").read_text())
+                T = np.asarray(fmeta["T_arkit_camera"], dtype=float)
+                if prev_T is not None and T.shape == (4, 4):
+                    cum_trans += float(np.linalg.norm(T[:3, 3] - prev_T[:3, 3]))
+                    rel_R = prev_T[:3, :3].T @ T[:3, :3]
+                    tr = np.clip((float(np.trace(rel_R)) - 1.0) * 0.5, -1.0, 1.0)
+                    cum_rot_deg += float(np.degrees(np.arccos(tr)))
+                prev_T = T
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            if len(cur) >= max_cap or (
+                len(cur) >= min_submap_frames
+                and (cum_trans >= motion_threshold_m or cum_rot_deg >= rotation_threshold_deg)
+            ):
+                cut = True
+
+        if cut and cur_seg is not None:
             submaps.append((cur_seg, cur))
             cur = []
+            cum_trans = 0.0
+            cum_rot_deg = 0.0
+            if adaptive and prev_T is not None:
+                pass
+        elif not cur and adaptive:
+            try:
+                prev_T = np.asarray(json.loads((f / "frame.json").read_text())["T_arkit_camera"], dtype=float)
+            except (OSError, ValueError, KeyError, TypeError):
+                prev_T = None
+
         cur_seg = seg
         cur.append(f)
-    if cur:
+
+    if cur and cur_seg is not None:
         submaps.append((cur_seg, cur))
 
-    out = []
-    for k, (seg, grp) in enumerate(submaps):
-        out.append({
-            "session": root.name,
-            "submap_idx": k,
-            "segment": seg,
-            "start_frame": grp[0].name,
-            "end_frame": grp[-1].name,
-            "index_lo": int(FRAME.fullmatch(grp[0].name)[1]),
-            "index_hi": int(FRAME.fullmatch(grp[-1].name)[1]),
-            "folders": grp,
-        })
-    return out
+    return [_submap_from_folders(root.name, k, seg, grp) for k, (seg, grp) in enumerate(submaps)]
+
+
+def interpolate_submap_correction(
+    entries: list[dict],
+    segment: str,
+    frame_index: int,
+    transition_frames: int = 3,
+) -> np.ndarray | None:
+    """Smoothly blend SE(3) corrections across adjacent submaps in a continuous segment via SLERP."""
+    if not entries:
+        return None
+    seg_entries = sorted(
+        [e for e in entries if (not e.get("segment") or e.get("segment") == segment)],
+        key=lambda e: int(e["index_lo"]),
+    )
+    match_idx = None
+    for idx, entry in enumerate(seg_entries):
+        if int(entry["index_lo"]) <= frame_index <= int(entry["index_hi"]):
+            match_idx = idx
+            break
+    if match_idx is None:
+        return None
+
+    cur = seg_entries[match_idx]
+    M_cur = metric_pose(cur["M"])
+    tw = max(1, int(transition_frames))
+
+    # Blend near upper boundary with next contiguous submap, or near lower boundary with previous.
+    lo_cur, hi_cur = int(cur["index_lo"]), int(cur["index_hi"])
+    if match_idx + 1 < len(seg_entries) and hi_cur - frame_index < tw:
+        nxt = seg_entries[match_idx + 1]
+        if int(nxt["index_lo"]) <= hi_cur + 2:
+            gap = max(1, int(nxt["index_lo"]) - hi_cur)
+            span = float(gap + 2 * tw)
+            alpha = float(np.clip((frame_index - (hi_cur - tw)) / span, 0.0, 0.5))
+            return _blend_se3(M_cur, metric_pose(nxt["M"]), alpha)
+    if match_idx > 0 and frame_index - lo_cur < tw:
+        prv = seg_entries[match_idx - 1]
+        if int(prv["index_hi"]) >= lo_cur - 2:
+            gap = max(1, lo_cur - int(prv["index_hi"]))
+            span = float(gap + 2 * tw)
+            alpha = float(np.clip(((lo_cur + tw) - frame_index) / span, 0.0, 0.5))
+            return _blend_se3(M_cur, metric_pose(prv["M"]), alpha)
+
+    return None if np.allclose(M_cur, np.eye(4), atol=1e-9) else M_cur
+
+
+def _blend_se3(T0: np.ndarray, T1: np.ndarray, alpha: float) -> np.ndarray | None:
+    if alpha <= 1e-6:
+        return None if np.allclose(T0, np.eye(4), atol=1e-9) else T0
+    rots = Rotation.from_matrix([T0[:3, :3], T1[:3, :3]])
+    R_blend = Slerp([0.0, 1.0], rots)([alpha]).as_matrix()[0]
+    t_blend = (1.0 - alpha) * T0[:3, 3] + alpha * T1[:3, 3]
+    out = np.eye(4, dtype=float)
+    out[:3, :3] = R_blend
+    out[:3, 3] = t_blend
+    return None if np.allclose(out, np.eye(4), atol=1e-9) else out
 
 
 def _sample_submap_cloud(sm: dict, A: np.ndarray, cal: dict | None, limit: int = 240) -> np.ndarray:
@@ -219,6 +328,12 @@ def optimize_submaps(
     frames_per_submap: int = 25,
     max_nfev: int = 80,
     progress=None,
+    adaptive_partition: bool = False,
+    loss: str = "soft_l1",
+    f_scale: float = 1.5,
+    robust_tag_weight: float = 1.0,
+    robust_icp_weight: float = 1.0,
+    level: str = "session",
 ) -> dict:
     """Jointly optimize submap SE(3) corrections, tag corners, and overlap geometry."""
     if reference not in session_paths or set(initial_poses) != set(session_paths):
@@ -241,11 +356,11 @@ def optimize_submaps(
         root = Path(session_paths[name])
         A = metric_pose(initial_poses[name])
         existing_map = {}
-        if name in fixed and existing_corrections and name in existing_corrections:
+        if existing_corrections and name in existing_corrections:
             for entry in existing_corrections[name]:
                 existing_map[(entry["segment"], int(entry["index_lo"]), int(entry["index_hi"]))] = metric_pose(entry["M"])
         cal = load_calibration(root)
-        sms = partition_submaps(root, frames_per_submap=frames_per_submap)
+        sms = partition_submaps(root, frames_per_submap=frames_per_submap, adaptive=adaptive_partition)
         submaps_by_session[name] = []
         ranges = {(s['segment'], s['index_lo'], s['index_hi']) for s in sms}
         if set(existing_map) - ranges:
@@ -352,8 +467,9 @@ def optimize_submaps(
             break
         reached.update(added)
 
-    # Collect non-adjacent overlapping submap point-to-plane constraints
+    # Collect non-adjacent overlapping submap point-to-plane & loop-closure constraints
     overlap_constraints = []
+    loop_closure_links = []
     trees = {}
     for sm in all_submaps:
         if len(sm["cloud"]) >= 16:
@@ -389,6 +505,9 @@ def optimize_submaps(
         if len(ok) > 48:
             ok = ok[np.linspace(0, len(ok) - 1, 48, dtype=int)]
         overlap_constraints.append((a["global_idx"], b["global_idx"], a["cloud"][ok], pts_b[nn[ok]], nrm_b[nn[ok]]))
+        is_loop = (a["session"] != b["session"]) or abs(a["submap_idx"] - b["submap_idx"]) >= 3
+        if is_loop:
+            loop_closure_links.append({"a": f"{a['session']}:{a['submap_idx']}", "b": f"{b['session']}:{b['submap_idx']}", "inliers": int(len(ok))})
 
     # Adjacent intra-segment continuity constraints
     adj_constraints = []
@@ -473,6 +592,8 @@ def optimize_submaps(
         vecs = [x[6 * free_idx[g]:6 * free_idx[g] + 6] if g in free_idx else zero_vec for g in range(len(all_submaps))]
         r_idx = 0
 
+        tag_w_sqrt = np.sqrt(max(0.05, float(robust_tag_weight)))
+        icp_w_sqrt = np.sqrt(max(0.05, float(robust_icp_weight)))
         for gidx, t_idx, P_init, pts in tag_observations:
             tc = 6 * n_f + 12 * t_idx
             corners = x[tc:tc + 12].reshape(4, 3)
@@ -480,7 +601,7 @@ def optimize_submaps(
             q = loc @ P_init[:, :3].T + P_init[:, 3]
             z = np.where(q[:, 2] > 0.05, q[:, 2], 0.05)
             pred = q[:, :2] / z[:, None]
-            err = (pred - pts).ravel() / 1.5
+            err = tag_w_sqrt * (pred - pts).ravel() / 1.5
             out[r_idx:r_idx + 8] = err
             r_idx += 8
 
@@ -502,7 +623,7 @@ def optimize_submaps(
             pb_w = _pivot_apply(vecs[g2], pivots[g2], pb)
             R2 = Rotation.from_rotvec(vecs[g2][:3]).as_matrix()
             nb_w = nb @ R2.T
-            p2p = np.sum((pa_w - pb_w) * nb_w, axis=1) / 0.015
+            p2p = icp_w_sqrt * np.sum((pa_w - pb_w) * nb_w, axis=1) / 0.015
             nr = len(pa)
             out[r_idx:r_idx + nr] = p2p
             r_idx += nr
@@ -533,15 +654,17 @@ def optimize_submaps(
         progress(1, 2, f"Bundle adjusting {len(free_submaps)} submaps & {len(tag_list)} tags")
     opt = least_squares(
         _residual, x0, jac_sparsity=sparsity.tocsr(),
-        loss="soft_l1", f_scale=1.5, max_nfev=max_nfev,
+        loss=loss, f_scale=float(f_scale), max_nfev=max_nfev,
         ftol=1e-7, xtol=1e-7, gtol=1e-7,
     )
     rf = opt.x
 
     def _eval_errors(r_vec: np.ndarray) -> tuple[float | None, float | None]:
-        reproj = (r_vec[:n_reproj] * 1.5) if n_reproj else np.empty(0)
+        tws = np.sqrt(max(0.05, float(robust_tag_weight)))
+        iws = np.sqrt(max(0.05, float(robust_icp_weight)))
+        reproj = (r_vec[:n_reproj] * 1.5 / tws) if n_reproj else np.empty(0)
         icp_start = n_reproj + n_metric
-        icp_r = (r_vec[icp_start:icp_start + n_icp] * 0.015) if n_icp else np.empty(0)
+        icp_r = (r_vec[icp_start:icp_start + n_icp] * 0.015 / iws) if n_icp else np.empty(0)
         rep = float(np.sqrt(np.mean(np.sum(reproj.reshape(-1, 2) ** 2, axis=1)))) if len(reproj) else None
         icp_val = float(np.sqrt(np.mean(icp_r ** 2))) if len(icp_r) else None
         return rep, icp_val
@@ -578,18 +701,67 @@ def optimize_submaps(
         tc = 6 * n_f + 12 * t_idx
         landmarks[str(tinfo["tag_id"])] = rf[tc:tc + 12].reshape(4, 3).tolist()
 
+    # Phase 6.1: Geometric uncertainty estimation & Hessian degeneracy check from opt.jac
+    degeneracy_reasons = []
+    if seen.keys() - reached:
+        degeneracy_reasons.append("Unsupported submap(s) without non-collinear shared tag support")
+    condition_number = None
+    submap_uncertainties = []
+    mean_trans_sigma_m = None
+    mean_rot_sigma_deg = None
+    if getattr(opt, "jac", None) is not None and n_vars <= 800 and n_f > 0:
+        J = opt.jac.toarray() if hasattr(opt.jac, "toarray") else np.asarray(opt.jac, float)
+        H = J.T @ J
+        H_sub = H[: 6 * n_f, : 6 * n_f]
+        eigvals = np.linalg.eigvalsh(H_sub)
+        sv_min = float(np.min(eigvals))
+        sv_max = float(np.max(eigvals))
+        condition_number = float(sv_max / max(sv_min, 1e-12))
+        if sv_min < 1e-8 or condition_number > 1e10:
+            degeneracy_reasons.append(f"Ill-conditioned pose Hessian (cond={condition_number:.2e}, eig_min={sv_min:.2e})")
+        dof = max(1, len(opt.fun) - n_vars)
+        sigma2 = float(np.sum(opt.fun ** 2) / dof)
+        cov_diag = np.diag(np.linalg.pinv(H_sub + 1e-9 * np.eye(6 * n_f))) * max(1e-6, sigma2)
+        t_sigmas = []
+        r_sigmas = []
+        for fi, sm in enumerate(free_submaps):
+            b6 = np.maximum(0.0, cov_diag[6 * fi : 6 * fi + 6])
+            r_deg = float(np.degrees(np.linalg.norm(np.sqrt(b6[:3]))))
+            t_m = float(np.linalg.norm(np.sqrt(b6[3:])))
+            r_sigmas.append(r_deg)
+            t_sigmas.append(t_m)
+            submap_uncertainties.append({
+                "session": sm["session"],
+                "segment": sm["segment"],
+                "submap_idx": sm["submap_idx"],
+                "translation_sigma_m": round(t_m, 5),
+                "rotation_sigma_deg": round(r_deg, 4),
+            })
+        mean_trans_sigma_m = round(float(np.mean(t_sigmas)), 5) if t_sigmas else None
+        mean_rot_sigma_deg = round(float(np.mean(r_sigmas)), 4) if r_sigmas else None
+
     return {
         "submap_corrections": corrections,
         "landmarks": landmarks,
         "metrics": {
+            "level": level,
+            "adaptive_partition": bool(adaptive_partition),
+            "frames_per_submap": int(frames_per_submap),
             "submaps": len(all_submaps),
             "free_submaps": len(free_submaps),
             "active_tags": len(tag_list),
             "tag_observations": len(tag_observations),
             "overlap_pairs": len(overlap_constraints),
+            "loop_closure_links": len(loop_closure_links),
             "adjacent_links": len(adj_constraints),
             "unsupported_submaps": sorted(seen.keys() - reached),
             "positive_depth": positive_depth,
+            "degenerate": bool(degeneracy_reasons),
+            "degeneracy_reasons": degeneracy_reasons,
+            "condition_number": round(condition_number, 3) if condition_number is not None else None,
+            "mean_translation_sigma_m": mean_trans_sigma_m,
+            "mean_rotation_sigma_deg": mean_rot_sigma_deg,
+            "submap_uncertainties": submap_uncertainties,
             "initial_reproj_rmse_px": init_rep,
             "final_reproj_rmse_px": fin_rep,
             "initial_icp_rmse_m": init_icp,
@@ -598,3 +770,99 @@ def optimize_submaps(
             "evaluations": int(opt.nfev),
         },
     }
+
+
+def hierarchical_optimize_submaps(
+    session_paths: dict[str, Path],
+    initial_poses: dict[str, np.ndarray],
+    registry: dict,
+    reference: str,
+    level: str = "building",
+    hierarchy_metadata: dict[str, dict] | None = None,
+    frames_per_submap: int = 25,
+    adaptive_partition: bool = False,
+    max_nfev: int = 80,
+) -> dict:
+    """Hierarchical bundle adjustment across submap, session, room, floor, and building levels."""
+    valid_levels = ("submap", "session", "room", "floor", "building")
+    if level not in valid_levels:
+        raise ValueError(f"Unknown BA hierarchy level {level!r}; expected one of {valid_levels}")
+
+    meta = hierarchy_metadata or {}
+    stages: list[dict] = []
+    seed_corrections: dict | None = None
+
+    if level in ("submap", "session"):
+        res = optimize_submaps(
+            session_paths, initial_poses, registry, reference,
+            frames_per_submap=frames_per_submap, adaptive_partition=adaptive_partition,
+            max_nfev=max_nfev, level=level,
+        )
+        stages.append({"stage": level, "groups": [sorted(session_paths)], "metrics": res["metrics"]})
+        res["metrics"]["hierarchy_stages"] = stages
+        res["metrics"]["hierarchy_levels_executed"] = [level]
+        return res
+
+    executed: list[str] = []
+    # Stage 1 (room): optimize multi-session or per-room clusters independently when >=1 room tag exists
+    if level in ("room", "floor", "building"):
+        room_groups: dict[str, list[str]] = {}
+        for s in sorted(session_paths):
+            rm = str(meta.get(s, {}).get("room") or "default_room")
+            room_groups.setdefault(rm, []).append(s)
+        acc_corr: dict = {}
+        for rname, members in room_groups.items():
+            grp_ref = reference if reference in members else members[0]
+            sub_paths = {m: session_paths[m] for m in members}
+            sub_poses = {m: initial_poses[m] for m in members}
+            r_res = optimize_submaps(
+                sub_paths, sub_poses, registry, grp_ref,
+                frames_per_submap=frames_per_submap, adaptive_partition=adaptive_partition,
+                max_nfev=max_nfev, level="room",
+            )
+            acc_corr.update(r_res["submap_corrections"])
+            stages.append({"stage": f"room:{rname}", "groups": [members], "metrics": r_res["metrics"]})
+        seed_corrections = acc_corr
+        executed.append("room")
+
+    # Stage 2 (floor): consolidate rooms within each floor
+    if level in ("floor", "building"):
+        floor_groups: dict[str, list[str]] = {}
+        for s in sorted(session_paths):
+            fl = str(meta.get(s, {}).get("floor") or "default_floor")
+            floor_groups.setdefault(fl, []).append(s)
+        acc_corr2: dict = {}
+        for fname, members in floor_groups.items():
+            grp_ref = reference if reference in members else members[0]
+            sub_paths = {m: session_paths[m] for m in members}
+            sub_poses = {m: initial_poses[m] for m in members}
+            f_res = optimize_submaps(
+                sub_paths, sub_poses, registry, grp_ref,
+                existing_corrections=seed_corrections,
+                frames_per_submap=frames_per_submap, adaptive_partition=adaptive_partition,
+                max_nfev=max_nfev, level="floor",
+            )
+            acc_corr2.update(f_res["submap_corrections"])
+            stages.append({"stage": f"floor:{fname}", "groups": [members], "metrics": f_res["metrics"]})
+        seed_corrections = acc_corr2
+        executed.append("floor")
+
+    # Final consolidation across selected level
+    final_res = optimize_submaps(
+        session_paths, initial_poses, registry, reference,
+        existing_corrections=seed_corrections,
+        frames_per_submap=frames_per_submap, adaptive_partition=adaptive_partition,
+        max_nfev=max_nfev, level=level,
+    )
+    final_metrics_snapshot = dict(final_res["metrics"])
+    executed.append(level)
+    stages.append({"stage": f"consolidate:{level}", "groups": [sorted(session_paths)], "metrics": final_metrics_snapshot})
+    raw_reps = [s["metrics"].get("initial_reproj_rmse_px") for s in stages if s["metrics"].get("initial_reproj_rmse_px") is not None]
+    raw_icps = [s["metrics"].get("initial_icp_rmse_m") for s in stages if s["metrics"].get("initial_icp_rmse_m") is not None]
+    if raw_reps:
+        final_res["metrics"]["initial_reproj_rmse_px"] = float(max(raw_reps))
+    if raw_icps:
+        final_res["metrics"]["initial_icp_rmse_m"] = float(max(raw_icps))
+    final_res["metrics"]["hierarchy_stages"] = stages
+    final_res["metrics"]["hierarchy_levels_executed"] = executed
+    return final_res

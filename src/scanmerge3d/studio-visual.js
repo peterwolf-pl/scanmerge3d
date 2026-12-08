@@ -3,25 +3,56 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const pc=$("planCanvas"),ctx=pc.getContext("2d");
-let plan=null, markers=[], layers=new Set(), scale=1, center=[0,0], drag=null;
+let plan=null, markers=[], layers=new Set(), comparison=null, cmpVisible=new Set(["cad_original","lidar_derived","roomplan","registered_reconstruction"]), scale=1, center=[0,0], drag=null;
+const cmpColors={cad_original:"#56b6c2",lidar_derived:"#46d8ad",roomplan:"#e5c07b",registered_reconstruction:"#c678dd"};
 function size(c){const d=Math.min(devicePixelRatio||1,2),w=Math.max(1,Math.round(c.clientWidth*d)),h=Math.max(1,Math.round(c.clientHeight*d));if(c.width!==w||c.height!==h){c.width=w;c.height=h}return [w,h]}
 function screen(x,y){return [(x-center[0])*scale+pc.width/2,(center[1]-y)*scale+pc.height/2]}
 function world(x,y){return [(x-pc.width/2)/scale+center[0],center[1]-(y-pc.height/2)/scale]}
 function pointer(c,e){const r=c.getBoundingClientRect();return [(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]}
-function drawPlan(){size(pc);ctx.clearRect(0,0,pc.width,pc.height);if(!plan){ctx.fillStyle="#6e7681";ctx.font="14px system-ui";ctx.textAlign="center";ctx.fillText("No DXF floor plan loaded",pc.width/2,pc.height/2);ctx.textAlign="left";return}
-ctx.strokeStyle="#a5a9ae";ctx.lineWidth=1.2;
-for(const p of plan.polylines){if(!layers.has(p.layer))continue;ctx.beginPath();p.points.forEach(([x,y],i)=>{const s=screen(x,y);if(i===0)ctx.moveTo(...s);else ctx.lineTo(...s)});ctx.stroke()}
-for(const m of markers){if(m.floor!==plan.floor||m.x_m===null||m.y_m===null)continue;const [x,y]=screen(m.x_m,m.y_m);ctx.fillStyle="#46d8ad";ctx.fillRect(x-5,y-5,10,10);ctx.font="12px system-ui";ctx.fillText(String(m.tag_id).padStart(3,"0"),x+8,y-7)}
+function comparisonBounds(){
+ if(!comparison||!comparison.layers)return null;
+ let loX=Infinity,loY=Infinity,hiX=-Infinity,hiY=-Infinity;
+ for(const [key,layer] of Object.entries(comparison.layers)){
+  if(!cmpVisible.has(key)||!layer)continue;
+  for(const poly of layer.polylines||[]){
+   for(const [x,y] of (poly.points_xz||poly)){loX=Math.min(loX,x);loY=Math.min(loY,y);hiX=Math.max(hiX,x);hiY=Math.max(hiY,y)}
+  }
+  for(const pt of layer.points||[]){loX=Math.min(loX,pt[0]);loY=Math.min(loY,pt[1]);hiX=Math.max(hiX,pt[0]);hiY=Math.max(hiY,pt[1])}
+ }
+ return Number.isFinite(loX)?[loX,loY,hiX,hiY]:null;
 }
-function fitPlan(){if(!plan)return;size(pc);const [x,y,X,Y]=plan.bounds;center=[(x+X)/2,(y+Y)/2];scale=.85*Math.min(pc.width/Math.max(X-x,.1),pc.height/Math.max(Y-y,.1));drawPlan()}
+function drawPlan(){size(pc);ctx.clearRect(0,0,pc.width,pc.height);if(!plan&&!comparison){ctx.fillStyle="#6e7681";ctx.font="14px system-ui";ctx.textAlign="center";ctx.fillText("No DXF floor plan loaded",pc.width/2,pc.height/2);ctx.textAlign="left";return}
+if(plan){
+ ctx.strokeStyle="#a5a9ae";ctx.lineWidth=1.2;
+ for(const p of plan.polylines){if(!layers.has(p.layer))continue;ctx.beginPath();p.points.forEach(([x,y],i)=>{const s=screen(x,y);if(i===0)ctx.moveTo(...s);else ctx.lineTo(...s)});ctx.stroke()}
+}
+if(comparison&&comparison.layers){
+ for(const [key,layer] of Object.entries(comparison.layers)){
+  if(!cmpVisible.has(key)||!layer)continue;
+  const col=cmpColors[key]||"#e6edf3";
+  ctx.strokeStyle=col;ctx.fillStyle=col;ctx.lineWidth=key==="cad_original"?1.6:2.0;
+  for(const poly of layer.polylines||[]){
+   const pts=poly.points_xz||poly;
+   if(pts.length<2)continue;
+   ctx.beginPath();
+   pts.forEach(([x,y],i)=>{const s=screen(x,y);if(i===0)ctx.moveTo(...s);else ctx.lineTo(...s)});
+   ctx.stroke();
+  }
+  for(const pt of layer.points||[]){const [x,y]=screen(pt[0],pt[1]);ctx.fillRect(x-1.5,y-1.5,3,3)}
+ }
+}
+for(const m of markers){if(plan&&m.floor!==plan.floor)continue;if(m.x_m===null||m.y_m===null)continue;const [x,y]=screen(m.x_m,m.y_m);ctx.fillStyle="#46d8ad";ctx.fillRect(x-5,y-5,10,10);ctx.font="12px system-ui";ctx.fillText(String(m.tag_id).padStart(3,"0"),x+8,y-7)}
+}
+function fitPlan(){const b=plan?plan.bounds:comparisonBounds();if(!b)return;size(pc);const [x,y,X,Y]=b;center=[(x+X)/2,(y+Y)/2];scale=.85*Math.min(pc.width/Math.max(X-x,.1),pc.height/Math.max(Y-y,.1));drawPlan()}
 window.setPlanMarkers=m=>{markers=m;drawPlan()};
+window.setPlanComparison=cmp=>{comparison=cmp;const box=$("cadCmpLayers");if(box&&cmp&&cmp.layers){box.replaceChildren();for(const [k,l] of Object.entries(cmp.layers)){const avail=Boolean((l.polylines&&l.polylines.length)||(l.points&&l.points.length));const lbl=document.createElement("label"),c=document.createElement("input");c.type="checkbox";c.checked=cmpVisible.has(k);c.disabled=!avail;c.onchange=()=>{if(c.checked)cmpVisible.add(k);else cmpVisible.delete(k);drawPlan()};lbl.style.color=cmpColors[k]||"#e6edf3";lbl.append(c,document.createTextNode(" "+(l.label||k)+(avail?"":" (empty)")));box.append(lbl)}}if(!plan)fitPlan();else drawPlan()};
 async function listPlans(){try{const r=await request("/api/plans");$("planSelect").replaceChildren(...r.map(n=>new Option(n,n)));$("planInfo").textContent=r.length?"Choose a DXF":"No DXF in workspace plans directory."}catch(e){$("planInfo").textContent=e.message}}
 $("planRefresh").onclick=listPlans;$("planFit").onclick=fitPlan;
 $("planLoad").onclick=async()=>{try{const n=$("planSelect").value;if(!n)throw Error("Select DXF");const s=$("planScale").value;plan=await request("/api/plans/"+encodeURIComponent(n)+(s?"?meters_per_unit="+encodeURIComponent(s):""));layers=new Set(plan.layers);$("layerList").replaceChildren();for(const name of plan.layers){const label=document.createElement("label"),c=document.createElement("input");c.type="checkbox";c.checked=true;c.onchange=()=>{if(c.checked)layers.add(name);else layers.delete(name);drawPlan()};label.append(c,document.createTextNode(" "+name));$("layerList").append(label)}$("planInfo").textContent=plan.floor+" | "+plan.vertices+" vertices | "+plan.meters_per_unit+" m/unit | Skipped: "+JSON.stringify(plan.skipped);fitPlan()}catch(e){$("planInfo").textContent=e.message}};
-pc.onpointerdown=e=>{if(!plan)return;const [x,y]=pointer(pc,e);drag={x,y,center:[...center],moved:false};pc.setPointerCapture(e.pointerId)};
+pc.onpointerdown=e=>{if(!plan&&!comparison)return;const [x,y]=pointer(pc,e);drag={x,y,center:[...center],moved:false};pc.setPointerCapture(e.pointerId)};
 pc.onpointermove=e=>{if(!drag)return;const [x,y]=pointer(pc,e);if(Math.hypot(x-drag.x,y-drag.y)>4)drag.moved=true;if(drag.moved){center=[drag.center[0]-(x-drag.x)/scale,drag.center[1]+(y-drag.y)/scale];drawPlan()}};
 pc.onpointerup=e=>{if(!drag)return;const [x,y]=pointer(pc,e);if(!drag.moved&&$("placeMode").checked&&plan){const [wx,wy]=world(x,y);$("mx").value=wx.toFixed(4);$("my").value=wy.toFixed(4);$("floor").value=plan.floor;$("planInfo").textContent="Selected X "+wx.toFixed(3)+" m / Y "+wy.toFixed(3)+" m. Fill marker ID, measured width and height, then save."}drag=null};pc.onpointercancel=()=>{drag=null};
-pc.addEventListener("wheel",e=>{if(!plan)return;e.preventDefault();const p=pointer(pc,e),before=world(...p);scale=Math.max(1e-8,Math.min(1e8,scale*Math.exp(-e.deltaY*.001)));const after=world(...p);center[0]+=before[0]-after[0];center[1]+=before[1]-after[1];drawPlan()},{passive:false});
+pc.addEventListener("wheel",e=>{if(!plan&&!comparison)return;e.preventDefault();const p=pointer(pc,e),before=world(...p);scale=Math.max(1e-8,Math.min(1e8,scale*Math.exp(-e.deltaY*.001)));const after=world(...p);center[0]+=before[0]-after[0];center[1]+=before[1]-after[1];drawPlan()},{passive:false});
 $("tagID").addEventListener("change",()=>{const m=markers.find(t=>t.tag_id===Number($("tagID").value));if(!m)return;for(const [id,value] of Object.entries({tagSize:m.measured_size_m*1000,floor:m.floor,room:m.room,mx:m.x_m,my:m.y_m,mz:m.z_m,yaw:m.yaw_deg,markerNote:m.note}))$(id).value=value??""});
 new ResizeObserver(drawPlan).observe(pc);
 listPlans();

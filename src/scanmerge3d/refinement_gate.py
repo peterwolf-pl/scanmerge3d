@@ -125,6 +125,9 @@ def apply_submap_proposal(network, proposal, *, fixed_sessions=(), checkpoints=(
                 raise ValueError(f'Missing or insufficient {key}')
         if m.get('unsupported_submaps') != [] or m.get('positive_depth') is not True:
             raise ValueError('Degenerate/disconnected tag support or non-positive depth')
+        if m.get('degenerate') is True:
+            reasons = '; '.join(m.get('degeneracy_reasons') or []) or 'Degenerate Hessian conditioning'
+            raise ValueError(reasons)
         b, a = (_finite_rmse(m, k + '_reproj_rmse_px') for k in ('initial', 'final'))
         if a > min(b + 1e-8, MAX_REPROJECTION_PX):
             raise ValueError('Reprojection worsened or exceeds pixel bound')

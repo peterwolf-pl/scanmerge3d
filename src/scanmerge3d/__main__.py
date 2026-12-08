@@ -9,6 +9,7 @@ from .reconstruction_profiles import OPERATION_MODES, resolve_reconstruction_pro
 from .refinement_gate import validate_saved_network
 from .registration import align_tags
 from .tiles import run as run_tiles
+from .validation_workspace import generate_validation_report
 
 
 def main():
@@ -46,7 +47,28 @@ def main():
             r.add_argument('--tiles-dir', type=Path, required=True)
             r.add_argument('--scene-dir', type=Path, default=None)
 
+    val_p = sub.add_parser('validate', help='Generate an independent measurement accuracy report')
+    val_p.add_argument('measurements', type=Path)
+    val_p.add_argument('--network', type=Path, default=None)
+
     args = parser.parse_args()
+    if args.command == 'validate':
+        ms = json.loads(args.measurements.read_text())
+        items = ms.get('measurements', ms) if isinstance(ms, dict) else ms
+        fitted = {}
+        uncertainty = {}
+        if args.network:
+            net = json.loads(args.network.read_text())
+            sm = net.get('submap_metrics') or {}
+            fitted['submap_reproj_rmse_px'] = sm.get('final_reproj_rmse_px')
+            fitted['submap_icp_rmse_m'] = sm.get('final_icp_rmse_m')
+            uncertainty = {
+                'ba_condition_number': sm.get('condition_number'),
+                'mean_translation_sigma_m': sm.get('mean_translation_sigma_m'),
+                'mean_rotation_sigma_deg': sm.get('mean_rotation_sigma_deg'),
+            }
+        print(json.dumps(generate_validation_report(items, fitted_residuals=fitted, uncertainty_indicators=uncertainty), indent=2))
+        return
     if args.command == 'markers':
         if not 1 <= args.count <= 587:
             parser.error('count must be 1..587')

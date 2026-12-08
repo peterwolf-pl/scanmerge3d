@@ -36,6 +36,7 @@ from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, res
 from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
+from .cad_registration import build_cad_visual_comparison, register_cad_to_scan
 from .floorplan import (
     align_rooms_by_door,
     export_dxf,
@@ -57,8 +58,9 @@ from .preview import estimate_bounds, sample_capture, sample_capture_vertices, s
 from .refine import check_tags, refine
 from .quality import inspect_capture
 from .scenes import NAME as SCENE_NAME, mount_scenes
-from .submap_ba import optimize_submaps
+from .submap_ba import hierarchical_optimize_submaps, optimize_submaps
 from .tiles import extend_tiles, run as run_tiles, sha as file_sha
+from .validation_workspace import ValidationWorkspace, generate_validation_report
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -69,6 +71,35 @@ class NetworkRequest(BaseModel):
     bundle_adjust: bool = True
     base_job: str | None = None
     checkpoints: list[dict] = []
+    ba_level: Literal["submap", "session", "room", "floor", "building"] = "session"
+    adaptive_submaps: bool = False
+    frames_per_submap: int = Field(default=25, ge=5, le=120)
+    interpolate_submaps: bool = False
+
+
+class CADRegisterRequest(BaseModel):
+    plan_name: str | None = None
+    meters_per_unit: float | None = None
+    controls: list[dict]
+    checkpoints: list[dict] = []
+    planar_2d: bool = True
+    allow_similarity: bool = False
+    uncalibrated_drawing: bool = False
+    threshold_mm: float = 50.0
+
+
+class CADCompareRequest(BaseModel):
+    plan_name: str | None = None
+    meters_per_unit: float | None = None
+    T_scan_cad: list[list[float]] | None = None
+    lidar_floorplan_stem: str | None = None
+    roomplan_name: str | None = None
+    scene_name: str | None = None
+
+
+class ValidationReportRequest(BaseModel):
+    network_job: str | None = None
+    cad_registration: dict | None = None
 
 PreviewIndex = Annotated[int, Field(strict=True, ge=0, lt=100_000)]
 
@@ -273,6 +304,7 @@ def create_app(workspace, objectcapture_worker=None):
     executor = ThreadPoolExecutor(max_workers=1)
     jobs = {}
     registry_db = Registry(root / "markers.sqlite3")
+    validation_db = ValidationWorkspace(root / "validation_measurements.json")
 
     def load_registry():
         markers = registry_db.as_capture_registry()
@@ -1432,7 +1464,8 @@ def create_app(workspace, objectcapture_worker=None):
         return assisted_edges
 
     def _compute_network(folder, job, sessions, reference, allow_assisted=False, bundle_adjust=True,
-                         strict_merge=False, checkpoints=()):
+                         strict_merge=False, checkpoints=(), ba_level="session", adaptive_submaps=False,
+                         frames_per_submap=25, interpolate_submaps=False):
         registry = load_registry()
         observations, extracted = {}, {}
         for i, name in enumerate(sessions):
@@ -1467,13 +1500,34 @@ def create_app(workspace, objectcapture_worker=None):
                 network["ready_for_export"] = True
         if network["ready_for_export"] and bundle_adjust:
             update(job, stage="Checking submap refinement" if strict_merge else
-                   "Running submap pose-graph & bundle adjustment (removing ARKit drift)")
-            ba = optimize_submaps(
-                {s: scan(s) for s in network["T_reference_session"]},
-                {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()},
-                registry,
-                reference,
-            )
+                   f"Running {ba_level}-level submap pose-graph & bundle adjustment")
+            s_paths = {s: scan(s) for s in network["T_reference_session"]}
+            s_poses = {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()}
+            if ba_level in ("room", "floor", "building"):
+                hier_meta = {}
+                reg_rows = registry_db.list()
+                for s in s_paths:
+                    m_info = json.loads((s_paths[s] / "manifest.json").read_text())
+                    tags = set(extracted.get(s, {}).get("corners", {}).keys())
+                    match_m = next((r for r in reg_rows if str(r["tag_id"]) in tags and (r.get("room") or r.get("floor"))), None)
+                    hier_meta[s] = {
+                        "room": (match_m or {}).get("room") or m_info.get("label") or s,
+                        "floor": (match_m or {}).get("floor") or "default_floor",
+                        "building": "default_building",
+                    }
+                ba = hierarchical_optimize_submaps(
+                    s_paths, s_poses, registry, reference,
+                    level=ba_level, hierarchy_metadata=hier_meta,
+                    frames_per_submap=frames_per_submap, adaptive_partition=adaptive_submaps,
+                )
+            else:
+                ba = optimize_submaps(
+                    s_paths, s_poses, registry, reference,
+                    frames_per_submap=frames_per_submap, adaptive_partition=adaptive_submaps,
+                    level=ba_level,
+                )
+            if interpolate_submaps:
+                network["interpolate_submaps"] = True
             if not apply_submap_proposal(network, ba, checkpoints=checkpoints):
                 reason = network["submap_validation"].get("reason") or "Submap refinement rejected"
                 if strict_merge:
@@ -1815,7 +1869,11 @@ def create_app(workspace, objectcapture_worker=None):
                 return
             network = _compute_network(folder, job, request.sessions, request.reference,
                                        allow_assisted=request.allow_assisted, bundle_adjust=request.bundle_adjust,
-                                       checkpoints=request.checkpoints)
+                                       checkpoints=request.checkpoints,
+                                       ba_level=request.ba_level,
+                                       adaptive_submaps=request.adaptive_submaps,
+                                       frames_per_submap=request.frames_per_submap,
+                                       interpolate_submaps=request.interpolate_submaps)
             update(job,network=network)
             if not network["ready_for_export"]:
                 update(job,state="failed",stage="Network rejected; inspect diagnostics",
@@ -2232,6 +2290,115 @@ def create_app(workspace, objectcapture_worker=None):
             jobs[job] = {"id": job, "state": "queued", "stage": "Queued", "scene_name": req.scene_name}
         executor.submit(run_reconstruct, job, req, network, base_info, cfg, op_mode, app_mode)
         return {"id": job, "profile": cfg["profile_id"], "operation_mode": op_mode}
+
+    @app.post("/api/cad/register")
+    def register_cad_plan(req: CADRegisterRequest):
+        try:
+            res = register_cad_to_scan(
+                req.controls,
+                req.checkpoints,
+                planar_2d=req.planar_2d,
+                allow_similarity=req.allow_similarity,
+                uncalibrated_drawing=req.uncalibrated_drawing,
+                threshold_m=req.threshold_mm / 1000.0,
+            )
+            res["plan_name"] = req.plan_name
+            (root / "cad_registration.json").write_text(json.dumps(res, indent=2, allow_nan=False))
+            return res
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/cad/compare")
+    def compare_cad_layers(req: CADCompareRequest):
+        try:
+            cad_path = None
+            cad_data = None
+            if req.plan_name:
+                cp = plans / req.plan_name
+                if Path(req.plan_name).name != req.plan_name or not req.plan_name.endswith(".dxf") or cp.is_symlink() or not cp.is_file():
+                    raise ValueError("Invalid CAD plan name")
+                cad_path = cp
+                cad_data = read_plan(cp, req.meters_per_unit)
+
+            T_sc = req.T_scan_cad
+            if T_sc is None and (root / "cad_registration.json").is_file():
+                T_sc = json.loads((root / "cad_registration.json").read_text()).get("T_scan_cad")
+
+            lidar_fp = None
+            if req.lidar_floorplan_stem:
+                fp_file = plans / f"{_safe_plan_stem(req.lidar_floorplan_stem, 'floorplan')}.plan.json"
+                if fp_file.is_file() and not fp_file.is_symlink():
+                    lidar_fp = json.loads(fp_file.read_text())
+
+            rp_model = None
+            if req.roomplan_name:
+                rp_file = plans / req.roomplan_name
+                if Path(req.roomplan_name).name != req.roomplan_name or rp_file.is_symlink() or not rp_file.is_file():
+                    raise ValueError("Invalid RoomPlan name")
+                rp_raw = json.loads(rp_file.read_text())
+                rp_model = parse_roomplan(rp_raw) if isinstance(rp_raw.get("walls"), list) and rp_raw["walls"] and "dimensions" in rp_raw["walls"][0] else rp_raw
+
+            rec_scene = None
+            if req.scene_name and SCENE_NAME.fullmatch(req.scene_name):
+                sc_file = root / "scenes" / req.scene_name / "scene.json"
+                if sc_file.is_file():
+                    rec_scene = json.loads(sc_file.read_text())
+
+            return build_cad_visual_comparison(
+                cad_path,
+                cad_data=cad_data,
+                T_scan_cad=T_sc,
+                lidar_floorplan=lidar_fp,
+                roomplan_model=rp_model,
+                reconstruction_scene=rec_scene,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/validation/measurements")
+    def list_validation_measurements():
+        return validation_db.list()
+
+    @app.post("/api/validation/measurements")
+    def add_validation_measurement(item: dict):
+        try:
+            return validation_db.add(item)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.delete("/api/validation/measurements/{item_id}")
+    def delete_validation_measurement(item_id: str):
+        if not validation_db.remove(item_id):
+            raise HTTPException(404, "Measurement not found")
+        return {"ok": True}
+
+    @app.post("/api/validation/report")
+    def build_validation_report_route(req: ValidationReportRequest):
+        try:
+            fitted = {}
+            uncertainty = {}
+            if req.network_job:
+                if not JOB_ID.fullmatch(req.network_job):
+                    raise ValueError("Invalid network job ID")
+                net = _load_alignment_as_network(req.network_job)
+                sm_m = net.get("submap_metrics") or {}
+                fitted["network_edges_rmse_m"] = [e.get("global_rmse_m") for e in net.get("edges", []) if e.get("consistent")]
+                fitted["submap_reproj_rmse_px"] = sm_m.get("final_reproj_rmse_px")
+                fitted["submap_icp_rmse_m"] = sm_m.get("final_icp_rmse_m")
+                uncertainty = {
+                    "ba_condition_number": sm_m.get("condition_number"),
+                    "mean_translation_sigma_m": sm_m.get("mean_translation_sigma_m"),
+                    "mean_rotation_sigma_deg": sm_m.get("mean_rotation_sigma_deg"),
+                }
+            if req.cad_registration:
+                fitted["cad_fitted_control_rmse_m"] = (req.cad_registration.get("fitted_control_residuals") or {}).get("rmse_m")
+            return generate_validation_report(
+                validation_db.list(),
+                fitted_residuals=fitted,
+                uncertainty_indicators=uncertainty,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
 
     @app.get("/api/jobs/{job}")
     def status(job: str):

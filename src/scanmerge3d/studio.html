@@ -127,6 +127,15 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <div class="row">
     <label class="inline"><input id="netAssisted" checked type="checkbox"> Allow 1–2 tag + ICP fallback links</label>
     <label class="inline"><input id="netBundleAdjust" checked type="checkbox"> Submap bundle adjustment (remove ARKit drift)</label>
+    <label>Hierarchy <select id="netBaLevel">
+      <option value="submap" selected>Submap</option>
+      <option value="session">Session</option>
+      <option value="room">Room</option>
+      <option value="floor">Floor</option>
+      <option value="building">Building</option>
+    </select></label>
+    <label class="inline"><input id="netAdaptiveSubmaps" type="checkbox"> Adaptive partitioning</label>
+    <label class="inline"><input id="netInterpolateSubmaps" type="checkbox"> SLERP submap interpolation</label>
     <button id="runNetwork">Optimize and export network</button>
     <button id="refreshNetGraph" type="button">Inspect tag connectivity graph</button>
   </div>
@@ -255,8 +264,8 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 </section>
 
 <section>
-  <h2>CAD floor plan</h2>
-  <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID.</p>
+  <h2>CAD floor plan, calibration &amp; multi-layer comparison</h2>
+  <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID. DXF coordinates remain uncertain priors until calibrated with surveyed control points (similarity scale is disabled unless explicitly marked uncalibrated).</p>
   <div class="row">
     <select id="planSelect"></select>
     <button id="planRefresh">Refresh</button>
@@ -266,9 +275,67 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <p id="planInfo"></p>
   <div id="planBox" class="viewport-box">
     <div id="layerList"></div>
+    <div id="cadCmpLayers" class="row" style="margin-bottom:6px"></div>
     <canvas id="planCanvas"></canvas>
     <p><button id="planFit">Fit plan</button> <button type="button" class="fs-btn" data-fs="planBox">Fullscreen</button> <label class="inline"><input id="placeMode" type="checkbox"> Click to place marker (fills form above)</label><small>Drag to pan, scroll to zoom. Coordinates remain CAD priors.</small></p>
   </div>
+  <div class="grid2" style="margin-top:10px">
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>CAD-to-Scan calibration (metric SE(2) default)</h3>
+      <label>Control points JSON (min 3 pairs: [{"cad":[x,y], "scan":[x,y,z]}])
+        <textarea id="cadControlsJson" rows="3" style="width:100%" placeholder='[{"cad":[0,0],"scan":[0,0,0]},{"cad":[4,0],"scan":[4,0,0]},{"cad":[0,3],"scan":[0,0,3]}]'></textarea>
+      </label>
+      <label>Withheld checkpoints JSON (optional, never fitted)
+        <textarea id="cadCheckpointsJson" rows="2" style="width:100%" placeholder='[]'></textarea>
+      </label>
+      <div class="row">
+        <label class="inline"><input id="cadUncalibrated" type="checkbox"> Drawing is uncalibrated (unknown paper scale)</label>
+        <label class="inline"><input id="cadAllowSimilarity" type="checkbox"> Allow uniform similarity scaling</label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="cadRegisterBtn" type="button">Calibrate CAD transform</button>
+      </div>
+      <pre id="cadRegResult">No CAD calibration computed yet.</pre>
+    </div>
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>4-layer visual comparison</h3>
+      <div class="row">
+        <label>LiDAR floorplan <select id="cadCompareLidar"><option value="">(None)</option></select></label>
+        <label>RoomPlan <select id="cadCompareRoomplan"><option value="">(None)</option></select></label>
+        <label>Reconstruction scene <select id="cadCompareScene"><option value="">(None)</option></select></label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="cadCompareBtn" type="button">Compare CAD / LiDAR / RoomPlan / Reconstruction</button>
+      </div>
+      <pre id="cadCmpStats">Overlay CAD plan with extracted LiDAR walls, RoomPlan geometry, and registered reconstruction.</pre>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Independent measurement validation workspace</h2>
+  <p>Record independent physical ground-truth measurements (laser disto, calibrated scale bar, total-station / surveyed marker, machine dimension, or floor elevation). Internal optimization residuals are reported separately and never conflated with independent physical accuracy.</p>
+  <div class="row">
+    <label>Type <select id="valType">
+      <option value="laser_distance">Laser distance</option>
+      <option value="scale_bar">Scale bar</option>
+      <option value="surveyed_marker">Surveyed marker</option>
+      <option value="independent_checkpoint">Independent checkpoint</option>
+      <option value="machine_dimension">Known machine dimension</option>
+      <option value="floor_elevation">Floor elevation reference</option>
+    </select></label>
+    <label>Label <input id="valLabel" placeholder="e.g. Press frame width" style="width:180px"></label>
+    <label>Reference value / XYZ (m) <input id="valRefInput" placeholder="e.g. 2.500 or 1.0,0.0,2.0" style="width:190px"></label>
+    <label>Reconstructed value / XYZ (m) <input id="valObsInput" placeholder="e.g. 2.503 or 1.002,0.001,1.999" style="width:200px"></label>
+    <button id="valAddBtn" type="button">Add measurement</button>
+  </div>
+  <div class="row" style="margin-top:6px">
+    <label>Compare alongside network job <select id="valNetworkJob"><option value="">(Optional network job)</option></select></label>
+    <button id="valReportBtn" type="button">Generate independent accuracy report</button>
+    <button id="valRefreshBtn" type="button">Refresh measurements</button>
+  </div>
+  <pre id="valMeasurements">No independent validation measurements saved.</pre>
+  <pre id="valReportOut">Generate a validation report to inspect MAE, RMSE, median, max, P95, and systematic bias.</pre>
 </section>
 
 <div class="grid2">
@@ -358,6 +425,12 @@ async function refreshResults(){
         nb.append(new Option(lbl,item.id));
       }
     }
+    const vnj=el('valNetworkJob'), curVnj=vnj?.value;
+    if(vnj){
+      vnj.replaceChildren(new Option('(Optional network job)',''));
+      for(const item of savedResults)if(item.kind==='network')vnj.append(new Option(item.id.slice(0,8)+' ('+item.clouds.length+' scans)',item.id));
+      if(curVnj&&vnj.querySelector(`option[value="${curVnj}"]`))vnj.value=curVnj;
+    }
     if(curRn&&rn.querySelector(`option[value="${curRn}"]`))rn.value=curRn;
     if(curNb&&nb.querySelector(`option[value="${curNb}"]`))nb.value=curNb;
     const oj=el('pubJob');
@@ -368,13 +441,17 @@ async function refreshResults(){
       if(curO)oj.value=curO;
     }
     const scenes=await request('/api/scenes').catch(()=>[]);
-    const rbs=el('recBaseScene'), cbs=el('compBaseScene');
+    const rbs=el('recBaseScene'), cbs=el('compBaseScene'), ccs=el('cadCompareScene');
+    const curCcs=ccs?.value;
     rbs.replaceChildren(new Option('New scene from scratch',''));
     if(cbs)cbs.replaceChildren();
+    if(ccs)ccs.replaceChildren(new Option('(None)',''));
     for(const sc of scenes){
       if(sc.extendable)rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
       if(cbs)cbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+      if(ccs)ccs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
     }
+    if(curCcs&&ccs?.querySelector(`option[value="${curCcs}"]`))ccs.value=curCcs;
   }catch(e){el('status').textContent=e.message}
 }
 el('resultLoad').onclick=()=>{
@@ -617,7 +694,7 @@ el('runNetwork').onclick=async()=>{
   el('runNetwork').disabled=true;el('run').disabled=true;el('files').replaceChildren();
   const baseJob=el('netBaseJob').value||null;
   try{
-    const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:baseJob?null:el('target').value,base_job:baseJob,sessions:Array.from(el('network').selectedOptions,o=>o.value),allow_assisted:el('netAssisted').checked,bundle_adjust:el('netBundleAdjust').checked})});
+    const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:baseJob?null:el('target').value,base_job:baseJob,sessions:Array.from(el('network').selectedOptions,o=>o.value),allow_assisted:el('netAssisted').checked,bundle_adjust:el('netBundleAdjust').checked,ba_level:el('netBaLevel')?.value||'submap',adaptive_submaps:Boolean(el('netAdaptiveSubmaps')?.checked),interpolate_submaps:Boolean(el('netInterpolateSubmaps')?.checked)})});
     await pollJob(j.id,async s=>{
       window.setCloudJob?.(j.id,(s.files||[]).filter(n=>n.endsWith('.ply')));
       for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}
@@ -770,6 +847,9 @@ async function fpRefresh(){
     const savedSel=el('fpSavedSelect'), curSaved=savedSel.value;
     savedSel.replaceChildren(...(fp.generated||[]).map(g=>new Option(g.stem+' ('+(g.metrics?.object_count??0)+' obj'+(g.annotation_count?', '+g.annotation_count+' flagged':'')+')', g.stem)));
     if(curSaved)savedSel.value=curSaved;
+    const cl=el('cadCompareLidar'), cr=el('cadCompareRoomplan');
+    if(cl){const curCl=cl.value;cl.replaceChildren(new Option('(None)',''),...(fp.generated||[]).map(g=>new Option(g.stem,g.stem)));if(curCl)cl.value=curCl;}
+    if(cr){const curCr=cr.value;cr.replaceChildren(new Option('(None)',''),...(fp.roomplans||[]).map(n=>new Option(n,n)));if(curCr)cr.value=curCr;}
     if(fp.generated&&fp.generated.length){
       const active=fp.generated.find(g=>g.stem===savedSel.value)||fp.generated[fp.generated.length-1];
       renderFpDownloads(active.stem, active.metrics, active.scene_name, active.annotation_count||0);
@@ -970,6 +1050,77 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();refreshTransferStatus();
+let lastCadReg=null;
+if(el('cadRegisterBtn'))el('cadRegisterBtn').onclick=async()=>{
+  try{
+    const controls=JSON.parse(el('cadControlsJson').value||'[]');
+    const checkpoints=JSON.parse(el('cadCheckpointsJson').value||'[]');
+    const r=await request('/api/cad/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      plan_name:el('planSelect')?.value||null,
+      controls,checkpoints,
+      planar_2d:true,
+      allow_similarity:el('cadAllowSimilarity').checked,
+      uncalibrated_drawing:el('cadUncalibrated').checked,
+    })});
+    lastCadReg=r;
+    el('cadRegResult').textContent=JSON.stringify(r,null,2);
+  }catch(e){el('cadRegResult').textContent=e.message;}
+};
+if(el('cadCompareBtn'))el('cadCompareBtn').onclick=async()=>{
+  try{
+    const cmp=await request('/api/cad/compare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      plan_name:el('planSelect')?.value||null,
+      meters_per_unit:el('planScale')?.value?Number(el('planScale').value):null,
+      T_scan_cad:lastCadReg?.T_scan_cad||null,
+      lidar_floorplan_stem:el('cadCompareLidar')?.value||null,
+      roomplan_name:el('cadCompareRoomplan')?.value||null,
+      scene_name:el('cadCompareScene')?.value||null,
+    })});
+    window.setPlanComparison?.(cmp);
+    el('cadCmpStats').textContent=JSON.stringify(cmp.cad_to_lidar_vertex_discrepancy??cmp.layers,null,2);
+  }catch(e){el('cadCmpStats').textContent=e.message;}
+};
+async function valRefresh(){
+  try{
+    const items=await request('/api/validation/measurements');
+    el('valMeasurements').textContent=items.length?JSON.stringify(items,null,2):'No independent validation measurements saved.';
+  }catch(e){if(el('valMeasurements'))el('valMeasurements').textContent=e.message;}
+}
+if(el('valRefreshBtn'))el('valRefreshBtn').onclick=valRefresh;
+if(el('valAddBtn'))el('valAddBtn').onclick=async()=>{
+  try{
+    const t=el('valType').value, lbl=el('valLabel').value.trim(), refRaw=el('valRefInput').value.trim(), obsRaw=el('valObsInput').value.trim();
+    const body={type:t,label:lbl||t};
+    if(t==='surveyed_marker'||t==='independent_checkpoint'){
+      body.reference_xyz_m=refRaw.split(',').map(Number);
+      body.observed_xyz_m=obsRaw.split(',').map(Number);
+    }else if(t==='floor_elevation'){
+      body.reference_elevation_m=Number(refRaw);
+      body.observed_elevation_m=Number(obsRaw);
+    }else if(t==='laser_distance'){
+      body.measured_distance_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }else if(t==='scale_bar'){
+      body.reference_length_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }else{
+      body.measured_dimension_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }
+    await request('/api/validation/measurements',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    await valRefresh();
+  }catch(e){el('valReportOut').textContent=e.message;}
+};
+if(el('valReportBtn'))el('valReportBtn').onclick=async()=>{
+  try{
+    const rep=await request('/api/validation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      network_job:el('valNetworkJob')?.value||null,
+      cad_registration:lastCadReg,
+    })});
+    el('valReportOut').textContent=JSON.stringify(rep,null,2);
+  }catch(e){el('valReportOut').textContent=e.message;}
+};
+
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();refreshTransferStatus();
 setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();}},4000);
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

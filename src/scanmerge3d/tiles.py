@@ -28,6 +28,7 @@ from .pointcloud import _raster
 from .refinement_gate import metric_pose, validate_saved_network
 from .sparse_tsdf import SparseVolume
 from .spatial_index import index_frames_to_aabbs
+from .submap_ba import interpolate_submap_correction
 from .tile_integrity import (
     FINGERPRINT_VERSION,
     check_boundary_consistency,
@@ -95,9 +96,11 @@ def atomic_json(path, data):
     finally: temp.unlink(missing_ok=True)
 
 
-def _submap_matrix(entries, segment, frame_index):
+def _submap_matrix(entries, segment, frame_index, interpolate=False):
     if not entries:
         return None
+    if interpolate:
+        return interpolate_submap_correction(entries, segment, frame_index)
     for entry in entries:
         seg = entry.get('segment', '')
         if (not seg or seg == segment) and int(entry['index_lo']) <= frame_index <= int(entry['index_hi']):
@@ -146,7 +149,7 @@ def index_frames(captures,network,frame_step):
             if not m.get('depth') or not m.get('confidence'): continue
             seg=folder.parent.name if manifest.get('schema_version')==2 else ''
             f_idx=int(m['index']) if 'index' in m else int(FRAME.fullmatch(folder.name)[1])
-            M_sm=_submap_matrix(raw_submaps,seg,f_idx)
+            M_sm=_submap_matrix(raw_submaps,seg,f_idx,interpolate=bool(network and network.get('interpolate_submaps')))
             T_base=A@np.asarray(m['T_arkit_camera'],float)
             T=T_base if M_sm is None else M_sm@T_base
             K=np.asarray(m['intrinsics'],float)
