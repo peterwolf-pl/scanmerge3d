@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from .appearance import export as export_scene
 from .estimator import estimate_reconstruction_workload
+from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
+from .gaussian_splats import build_experimental_splats
 from .lod import export_lod
 from .markers import write_sheet
 from .reconstruction_profiles import OPERATION_MODES, resolve_reconstruction_profile
@@ -56,7 +58,44 @@ def main():
     val_p.add_argument('measurements', type=Path)
     val_p.add_argument('--network', type=Path, default=None)
 
+    exp_p = sub.add_parser('export', help='Export validated archival and visualization scene formats')
+    exp_p.add_argument('scene_dir', type=Path)
+    exp_p.add_argument('output_dir', type=Path)
+    exp_p.add_argument('--formats', nargs='+', default=list(ALL_EXPORT_FORMATS))
+    exp_p.add_argument('--section-axis', choices=['x', 'y', 'z'], default='y')
+    exp_p.add_argument('--section-coord-m', type=float, default=0.0)
+
+    sp_p = sub.add_parser('splats', help='Build experimental photorealistic Gaussian Splats (non-metric)')
+    sp_p.add_argument('output_dir', type=Path)
+    sp_p.add_argument('captures', nargs='+', type=Path)
+    sp_p.add_argument('--network', type=Path, default=None)
+    sp_p.add_argument('--frame-step', type=int, default=2)
+    sp_p.add_argument('--max-gaussians', type=int, default=120000)
+
     args = parser.parse_args()
+    if args.command == 'export':
+        res = export_scene_bundle(
+            args.scene_dir,
+            args.output_dir,
+            args.formats,
+            section_axis=args.section_axis,
+            section_coord_m=args.section_coord_m,
+        )
+        print(json.dumps(res, indent=2))
+        return
+    if args.command == 'splats':
+        net = json.loads(args.network.read_text()) if args.network else None
+        if net is not None:
+            validate_saved_network(net)
+        res = build_experimental_splats(
+            args.captures,
+            args.output_dir,
+            network=net,
+            frame_step=args.frame_step,
+            max_gaussians=args.max_gaussians,
+        )
+        print(json.dumps(res, indent=2))
+        return
     if args.command == 'validate':
         ms = json.loads(args.measurements.read_text())
         items = ms.get('measurements', ms) if isinstance(ms, dict) else ms

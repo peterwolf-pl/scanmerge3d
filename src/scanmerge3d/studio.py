@@ -24,7 +24,9 @@ from .capture import extract
 from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
 from .estimator import estimate_reconstruction_workload
+from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
 from .fusion_metal import find_objectcapture_worker, metal_capability
+from .gaussian_splats import build_experimental_splats, load_splat_preview_bytes
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
 from .inventory_baza import ReadOnlyInventoryAdapter
 from .job_store import JobCancelledError, JobPausedError, PersistentJobStore
@@ -34,6 +36,7 @@ from .marker_network import build_connectivity_graph
 from .museum_hierarchy import MuseumHierarchyStore, compose_hybrid_room_scene
 from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
+from .streaming_planner import SpatialSceneStreamer
 from .network import register_network
 from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, resolve_reconstruction_profile
 from .uv_texture import BakingCancelledError, evaluate_metal_texturing, normalize_tag_mask_mode
@@ -271,6 +274,33 @@ class HierarchyStreamRequest(BaseModel):
     layers: list[str] | None = None
     bounds_m: list[float] | None = None
     visible_only: bool = True
+
+
+class SceneExportRequest(BaseModel):
+    formats: list[str] | None = None
+    output_name: str | None = None
+    section_axis: Literal["x", "y", "z"] = "y"
+    section_coord_m: float = 0.0
+
+
+class StreamPlanRequest(BaseModel):
+    eye: list[float]
+    target: list[float]
+    viewport_height: int = 720
+    aspect: float = 16.0 / 9.0
+    fov_deg: float = 60.0
+    max_sse_px: float = 2.5
+    memory_budget_bytes: int = 384 * 1024 * 1024
+    max_assets: int = 48
+
+
+class ExperimentalSplatsRequest(BaseModel):
+    name: str
+    sessions: list[str] = []
+    network_job: str | None = None
+    frame_step: int = 2
+    max_gaussians: int = 120_000
+    min_confidence: int = 2
 
 class MarkerInput(BaseModel):
     tag_id: int
@@ -2753,6 +2783,114 @@ def create_app(workspace, objectcapture_worker=None):
     @app.post("/api/imports/scan")
     def scan_watched_imports():
         return import_manager.scan_watched_directories()
+
+    @app.post("/api/scenes/{scene_name}/export")
+    def export_scene_formats(scene_name: str, req: SceneExportRequest):
+        if not SCENE_NAME.fullmatch(scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        sc_dir = root / "scenes" / scene_name
+        if sc_dir.is_symlink() or not (sc_dir / "scene.json").is_file():
+            raise HTTPException(404, "Scene not found")
+        raw_out = (req.output_name or scene_name).strip()
+        clean_out = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_out).strip(".-") or scene_name
+        if not SCENE_NAME.fullmatch(clean_out):
+            raise HTTPException(400, "Invalid export output name")
+        out_dir = root / "exports" / clean_out
+        if out_dir.is_symlink():
+            raise HTTPException(409, "Invalid export directory symlink")
+        formats = req.formats or list(ALL_EXPORT_FORMATS)
+        try:
+            report = export_scene_bundle(
+                sc_dir,
+                out_dir,
+                formats,
+                section_axis=req.section_axis,
+                section_coord_m=req.section_coord_m,
+            )
+            return report
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/scenes/{scene_name}/stream-plan")
+    def plan_scene_streaming(scene_name: str, req: StreamPlanRequest):
+        if not SCENE_NAME.fullmatch(scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        sc_dir = root / "scenes" / scene_name
+        if sc_dir.is_symlink() or not (sc_dir / "scene.json").is_file():
+            raise HTTPException(404, "Scene not found")
+        try:
+            streamer = SpatialSceneStreamer.from_scene_dir(sc_dir)
+            return streamer.plan_frame(
+                req.eye,
+                req.target,
+                viewport_height=req.viewport_height,
+                aspect=req.aspect,
+                fov_deg=req.fov_deg,
+                max_sse_px=req.max_sse_px,
+                memory_budget_bytes=req.memory_budget_bytes,
+                max_assets=req.max_assets,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/experimental/splats")
+    def list_experimental_splats():
+        splat_root = root / "experimental_splats"
+        items = []
+        if splat_root.is_dir():
+            for d in sorted(splat_root.iterdir()):
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                mf = d / "splat-manifest.json"
+                if mf.is_file():
+                    try:
+                        data = json.loads(mf.read_text(encoding="utf-8"))
+                        items.append({"name": d.name, **data})
+                    except Exception:
+                        continue
+        return {"splats": items}
+
+    @app.post("/api/experimental/splats")
+    def create_experimental_splats(req: ExperimentalSplatsRequest):
+        if not SCENE_NAME.fullmatch(req.name):
+            raise HTTPException(400, "Invalid splat dataset name")
+        splat_dir = root / "experimental_splats" / req.name
+        if splat_dir.is_symlink():
+            raise HTTPException(409, "Invalid splat directory symlink")
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid alignment job ID")
+            net = _load_alignment_as_network(req.network_job)
+            sess_names = req.sessions or list((net.get("T_reference_session") or {}).keys())
+        else:
+            sess_names = req.sessions
+        if not sess_names:
+            raise HTTPException(400, "Provide sessions or network_job for experimental splats")
+        caps = [scan(name) for name in sess_names]
+        try:
+            return build_experimental_splats(
+                caps,
+                splat_dir,
+                network=net,
+                frame_step=req.frame_step,
+                max_gaussians=req.max_gaussians,
+                min_confidence=req.min_confidence,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/experimental/splats/{name}/preview")
+    def get_experimental_splat_preview(name: str):
+        if not SCENE_NAME.fullmatch(name):
+            raise HTTPException(400, "Invalid splat dataset name")
+        splat_dir = root / "experimental_splats" / name
+        if splat_dir.is_symlink() or not (splat_dir / "splats.ply").is_file():
+            raise HTTPException(404, "Experimental splat dataset not found")
+        try:
+            return Response(content=load_splat_preview_bytes(splat_dir), media_type="application/octet-stream")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
 
     @app.get("/api/diagnostics")
     def studio_diagnostics():

@@ -106,7 +106,25 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
     <canvas id="sceneCanvas"></canvas>
     <p id="sceneInfo">No scene selected</p>
   </div>
-  <small>Bounded preview, not archival measurement. Invisible tiles are unloaded.</small>
+  <div class="row" style="margin-top:6px">
+    <label class="inline">SSE px <input id="streamSsePx" type="number" min="0.5" max="20" step="0.5" value="2.5" style="width:64px"></label>
+    <label class="inline">Budget MiB <input id="streamBudgetMiB" type="number" min="64" max="4096" step="64" value="384" style="width:76px"></label>
+    <label class="inline">Mode <select id="presentationMode">
+      <option value="metric" selected>Metric reconstruction</option>
+      <option value="splats">Photorealistic visualization (experimental splats)</option>
+    </select></label>
+  </div>
+  <div class="row" style="margin-top:4px">
+    <select id="sceneExportFormats" style="flex:1">
+      <option value="all" selected>All archival + viz (GLB, PLY, OBJ, STL, LAS, E57, 3D Tiles, DXF, IFC)</option>
+      <option value="archival">Archival metric (E57, LAS, PLY, OBJ, STL)</option>
+      <option value="visualization">Visualization (GLB, USDZ, OGC 3D Tiles, DXF, IFC)</option>
+    </select>
+    <button id="sceneExportBtn" type="button">Export bundle</button>
+    <button id="splatRefreshBtn" type="button">Experimental splats</button>
+  </div>
+  <pre id="scenePhase11Out" style="display:none;max-height:180px;overflow:auto"></pre>
+  <small>Bounded preview, not archival measurement. Experimental Gaussian Splats are presentation-only and never substitute for metric geometry.</small>
 </section>
 </div>
 
@@ -1231,6 +1249,38 @@ if(el('watchedScanBtn'))el('watchedScanBtn').onclick=async()=>{
   try{
     out.textContent=JSON.stringify(await request('/api/imports/scan',{method:'POST'}),null,2);
     await refresh();
+  }catch(e){out.textContent=e.message;}
+};
+
+if(el('streamSsePx'))el('streamSsePx').onchange=()=>{if(window.setStreamSsePx)window.setStreamSsePx(el('streamSsePx').value);};
+if(el('streamBudgetMiB'))el('streamBudgetMiB').onchange=()=>{if(window.setStreamStreamingBudgetMiB)window.setStreamStreamingBudgetMiB(el('streamBudgetMiB').value);};
+if(el('presentationMode'))el('presentationMode').onchange=()=>{
+  const mode=el('presentationMode').value;
+  const out=el('scenePhase11Out');
+  if(out){out.style.display='block';out.textContent=mode==='splats'
+    ?'Presentation mode: Photorealistic visualization (experimental splats). Not metric ground truth — switch back to Metric reconstruction for measurements.'
+    :'Presentation mode: Metric reconstruction (archival SE(3) double-precision geometry).';}
+};
+if(el('sceneExportBtn'))el('sceneExportBtn').onclick=async()=>{
+  const out=el('scenePhase11Out');if(out)out.style.display='block';
+  try{
+    const sc=el('sceneSelect')?.value;
+    if(!sc)throw Error('Select a scene first');
+    const preset=el('sceneExportFormats')?.value||'all';
+    const formats=preset==='archival'?['e57','las','ply','obj','stl']
+      :preset==='visualization'?['glb','usdz','ogc_3dtiles','dxf_section','ifc']
+      :null;
+    const res=await request('/api/scenes/'+encodeURIComponent(sc)+'/export',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({formats})
+    });
+    out.textContent=JSON.stringify(res,null,2);
+  }catch(e){out.textContent=e.message;}
+};
+if(el('splatRefreshBtn'))el('splatRefreshBtn').onclick=async()=>{
+  const out=el('scenePhase11Out');if(out)out.style.display='block';
+  try{
+    out.textContent=JSON.stringify(await request('/api/experimental/splats'),null,2);
   }catch(e){out.textContent=e.message;}
 };
 

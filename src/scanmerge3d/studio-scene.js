@@ -3,7 +3,8 @@
 "use strict";
 const $=id=>document.getElementById(id);
 const canvas=$("sceneCanvas"),gl=canvas.getContext("webgl2",{antialias:false});
-const info=$("sceneInfo"),BUDGET=384*1024*1024,MAX_TILE=96*1024*1024,MAX_ITEMS=48;
+const info=$("sceneInfo"),MAX_TILE=96*1024*1024,MAX_ITEMS=48;
+let BUDGET=384*1024*1024,sseThresholdPx=2.5,prefetchTimer=null;
 const IDENT=new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
 let manifest=null,name="",generation=0,cache=new Map(),resident=0,pending=null;
 let focus=[0,0,0],orbit=[.7,.3],distance=5,extent=10,program=null,U={},A=-1,C=-1,T_UV=-1,drag=null,gridBuf=null,gridCount=0;
@@ -80,14 +81,19 @@ function inFrustum(bounds,c){
 }
 function choose(c){
  if(!manifest)return [];
- const wanted=[];
+ const wanted=[],prefetch=[];
  for(const t of manifest.tiles||[]){
-  const f=inFrustum(t.bounds_m,c);if(!f)continue;
-  const target=f.pixels<80?3:f.pixels<180?2:f.pixels<400?1:0;
-  let candidates=t.levels.filter(l=>l.bytes<=MAX_TILE).sort((a,b)=>a.level-b.level);
+  const f=inFrustum(t.bounds_m,c);
+  const candidates=t.levels.filter(l=>l.bytes<=MAX_TILE).sort((a,b)=>a.level-b.level);
   if(!candidates.length)continue;
-  const level=candidates.find(l=>l.level>=target)||candidates[candidates.length-1];
-  wanted.push({kind:"tile",level,z:f.z,pixels:f.pixels,matrix:IDENT});
+  if(!f){prefetch.push({uri:candidates[candidates.length-1].uri,bytes:candidates[candidates.length-1].bytes});continue;}
+  let picked=candidates[0];
+  for(let i=candidates.length-1;i>=0;i--){
+   const lv=candidates[i],gErr=lv.geometric_error_m!=null?lv.geometric_error_m:(0.005*Math.pow(2,lv.level));
+   const ssePx=(canvas.height*1.732*gErr)/Math.max(c.near,f.z-f.r);
+   if(ssePx<=sseThresholdPx){picked=lv;break;}
+  }
+  wanted.push({kind:"tile",level:picked,z:f.z,pixels:f.pixels,matrix:IDENT});
  }
  const showObjs=$("sceneShowObjects")?$("sceneShowObjects").checked:true;
  if(showObjs){
@@ -98,7 +104,10 @@ function choose(c){
   }
  }
  wanted.sort((a,b)=>b.pixels-a.pixels);
- let used=0;return wanted.filter(w=>{if(used+w.level.bytes>BUDGET)return false;used+=w.level.bytes;return true}).slice(0,MAX_ITEMS);
+ let used=0;
+ const selected=wanted.filter(w=>{if(used+w.level.bytes>BUDGET)return false;used+=w.level.bytes;return true}).slice(0,MAX_ITEMS);
+ wanted._prefetch=prefetch.slice(0,2);
+ return selected;
 }
 function decode(buffer){
  const dv=new DataView(buffer);
@@ -242,8 +251,15 @@ function draw(){
   const objTxt=objTotal?(" | "+objLoaded+"/"+objTotal+" Object Capture models"):"";
   info.textContent=cache.size+" / "+wanted.length+" assets"+objTxt+" | "+triangles.toLocaleString()+" triangles | "+(resident/1048576).toFixed(1)+" MiB GPU"+(failed.size?" | Failed: "+failed.size:"");
  }
- const next=wanted.find(w=>!cache.has(w.level.uri)&&!failed.has(w.level.uri));if(next&&!pending)load(next,generation);
+ const next=wanted.find(w=>!cache.has(w.level.uri)&&!failed.has(w.level.uri));
+ if(next&&!pending){load(next,generation);}
+ else if(!next&&!pending&&wanted._prefetch&&wanted._prefetch.length&&!prefetchTimer){
+  const bg=wanted._prefetch.find(p=>!cache.has(p.uri)&&!failed.has(p.uri));
+  if(bg){prefetchTimer=setTimeout(()=>{prefetchTimer=null;if(!pending&&manifest)fetch("/api/scenes/"+encodeURIComponent(name)+"/asset/"+encodeURIComponent(bg.uri)).catch(()=>{});},350);}
+ }
 }
+window.setStreamStreamingBudgetMiB=mib=>{BUDGET=Math.max(32,Number(mib)||384)*1024*1024;schedule();};
+window.setStreamSsePx=px=>{sseThresholdPx=Math.max(0.5,Number(px)||2.5);schedule();};
 async function refresh(){try{const rows=await request("/api/scenes");const sel=$("sceneSelect");if(!rows.length){sel.replaceChildren(new Option("No TSDF scenes built yet — reconstruct below",""));if(!manifest)info.textContent="No TSDF 3D scenes yet. Use 'Surface reconstruction & streaming' below to build one.";return}sel.replaceChildren(...rows.map(s=>new Option(([s.scene.building,s.scene.floor,s.scene.room,s.name].filter(Boolean).join(" / "))+(s.objects?` (+${s.objects} obj)`:""),s.name)));if(!manifest&&!name)await loadScene(rows[0].name)}catch(e){info.textContent=e.message}}
 function fit(){
  if(!manifest)return;
