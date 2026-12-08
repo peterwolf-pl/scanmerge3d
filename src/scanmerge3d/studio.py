@@ -25,6 +25,7 @@ from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
 from .estimator import estimate_reconstruction_workload
 from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
+from .field_validation import create_two_room_protocol_template, evaluate_two_room_validation
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .gaussian_splats import build_experimental_splats, load_splat_preview_bytes
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
@@ -2750,6 +2751,17 @@ def create_app(workspace, objectcapture_worker=None):
                 uncertainty_indicators=uncertainty,
             )
         except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/validation/two-room/template")
+    def get_two_room_validation_template():
+        return create_two_room_protocol_template()
+
+    @app.post("/api/validation/two-room")
+    def evaluate_two_room_validation_route(body: dict):
+        try:
+            return evaluate_two_room_validation(body)
+        except (ValueError, TypeError) as exc:
             raise HTTPException(400, str(exc))
 
     @app.post("/api/imports/inspect")

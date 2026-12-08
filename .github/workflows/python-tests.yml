@@ -22,9 +22,38 @@ jobs:
           cache-dependency-path: pyproject.toml
       - run: python -m pip install -e '.[test,studio,fusion]'
       - run: python -m pip check
+      - name: Check Studio frontend JavaScript syntax
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node --check src/scanmerge3d/studio-scene.js
+            node --check src/scanmerge3d/studio-visual.js
+          fi
       - if: runner.os == 'macOS'
         run: bash apps/macos-tsdf/build.sh
       - run: python -m pytest -q -rs
+
+  benchmark:
+    name: Synthetic Benchmark / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e '.[test,studio,fusion]'
+      - name: Run synthetic 100/1000-frame benchmark suite (compute/RAM only)
+        run: python -m scanmerge3d benchmark --scales 100 1000 --output benchmark-${{ matrix.os }}.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: benchmark-${{ matrix.os }}
+          path: benchmark-${{ matrix.os }}.json
 
   native:
     name: Native compile and host-side policy checks (not field validation)

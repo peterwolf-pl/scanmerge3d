@@ -2,8 +2,10 @@ import argparse
 import json
 from pathlib import Path
 from .appearance import export as export_scene
+from .benchmarks import run_benchmark_suite
 from .estimator import estimate_reconstruction_workload
 from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
+from .field_validation import create_two_room_protocol_template, evaluate_two_room_validation
 from .gaussian_splats import build_experimental_splats
 from .lod import export_lod
 from .markers import write_sheet
@@ -72,7 +74,29 @@ def main():
     sp_p.add_argument('--frame-step', type=int, default=2)
     sp_p.add_argument('--max-gaussians', type=int, default=120000)
 
+    bm_p = sub.add_parser('benchmark', help='Run reproducible multi-scale synthetic scaling benchmarks')
+    bm_p.add_argument('--scales', nargs='+', type=int, default=[100, 1000])
+    bm_p.add_argument('--output', type=Path, default=None)
+
+    fv_p = sub.add_parser('field-validate', help='Evaluate two-room physical museum field validation protocol')
+    fv_p.add_argument('survey_json', nargs='?', type=Path, default=None)
+    fv_p.add_argument('--template', action='store_true')
+
     args = parser.parse_args()
+    if args.command == 'benchmark':
+        res = run_benchmark_suite(tuple(args.scales), output_json=args.output)
+        print(json.dumps(res, indent=2))
+        return
+    if args.command == 'field-validate':
+        if args.template or args.survey_json is None:
+            print(json.dumps(create_two_room_protocol_template(), indent=2))
+            return
+        payload = json.loads(args.survey_json.read_text(encoding='utf-8'))
+        res = evaluate_two_room_validation(payload)
+        print(json.dumps(res, indent=2))
+        if not res['field_validation_passed']:
+            raise SystemExit(2)
+        return
     if args.command == 'export':
         res = export_scene_bundle(
             args.scene_dir,
