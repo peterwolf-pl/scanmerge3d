@@ -25,6 +25,12 @@ from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
 from .estimator import estimate_reconstruction_workload
 from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
+from .external_camera_textures import (
+    DATASET_NAME_RE,
+    bake_external_photos_onto_scene,
+    import_external_camera_photos,
+    redetect_external_dataset_tags,
+)
 from .field_validation import create_two_room_protocol_template, evaluate_two_room_validation
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .gaussian_splats import build_experimental_splats, load_splat_preview_bytes
@@ -302,6 +308,34 @@ class ExperimentalSplatsRequest(BaseModel):
     frame_step: int = 2
     max_gaussians: int = 120_000
     min_confidence: int = 2
+
+
+class ExternalPhotosImportRequest(BaseModel):
+    dataset_name: str
+    paths: list[str]
+    reference_session: str | None = None
+    network_job: str | None = None
+    fov_deg: float = 60.0
+    max_reproj_rmse_px: float = 8.0
+
+
+class ExternalPhotosDetectRequest(BaseModel):
+    reference_session: str | None = None
+    network_job: str | None = None
+    max_reproj_rmse_px: float = 8.0
+
+
+class ExternalPhotosBakeRequest(BaseModel):
+    target_scene: str
+    output_scene: str
+    atlas_size: int = 2048
+    block_size: int = 256
+    tag_mask_mode: Literal["archival", "prefer_clean", "strict_clean"] = "prefer_clean"
+    white_balance: bool = True
+    harmonize: bool = True
+    multi_band: bool = False
+    compress_ktx2: bool = False
+    depth_tolerance_m: float = 0.08
 
 class MarkerInput(BaseModel):
     tag_id: int
@@ -2901,6 +2935,84 @@ def create_app(workspace, objectcapture_worker=None):
             raise HTTPException(404, "Experimental splat dataset not found")
         try:
             return Response(content=load_splat_preview_bytes(splat_dir), media_type="application/octet-stream")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/external-photos")
+    def list_external_photo_datasets():
+        ext_root = root / "external_photos"
+        datasets = []
+        if ext_root.is_dir():
+            for d in sorted(ext_root.iterdir()):
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                mf = d / "dataset.json"
+                if mf.is_file():
+                    try:
+                        datasets.append(json.loads(mf.read_text(encoding="utf-8")))
+                    except Exception:
+                        continue
+        return {"datasets": datasets}
+
+    @app.post("/api/external-photos/import")
+    def import_external_photos_route(req: ExternalPhotosImportRequest):
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid network job ID")
+            net = _load_alignment_as_network(req.network_job)
+        try:
+            return import_external_camera_photos(
+                root,
+                req.paths,
+                req.dataset_name,
+                reference_session=req.reference_session,
+                network=net,
+                fov_deg=req.fov_deg,
+                max_reproj_rmse_px=req.max_reproj_rmse_px,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/external-photos/{dataset}/detect-tags")
+    def redetect_external_photos_route(dataset: str, req: ExternalPhotosDetectRequest):
+        if not DATASET_NAME_RE.fullmatch(dataset):
+            raise HTTPException(400, "Invalid dataset name")
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid network job ID")
+            net = _load_alignment_as_network(req.network_job)
+        try:
+            return redetect_external_dataset_tags(
+                root,
+                dataset,
+                reference_session=req.reference_session,
+                network=net,
+                max_reproj_rmse_px=req.max_reproj_rmse_px,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/external-photos/{dataset}/bake-texture")
+    def bake_external_photos_route(dataset: str, req: ExternalPhotosBakeRequest):
+        if not DATASET_NAME_RE.fullmatch(dataset):
+            raise HTTPException(400, "Invalid dataset name")
+        try:
+            return bake_external_photos_onto_scene(
+                root,
+                dataset,
+                req.target_scene,
+                req.output_scene,
+                atlas_size=req.atlas_size,
+                block_size=req.block_size,
+                tag_mask_mode=req.tag_mask_mode,
+                white_balance=req.white_balance,
+                harmonize=req.harmonize,
+                multi_band=req.multi_band,
+                compress_ktx2=req.compress_ktx2,
+                depth_tolerance_m=req.depth_tolerance_m,
+            )
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc))
 

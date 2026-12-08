@@ -190,14 +190,229 @@ struct TexturesAndCompositionSectionView: View {
     @ObservedObject var client: StudioBackendClient
     @ObservedObject var mac: MacStudioModel
 
+    @State private var datasetName: String = "cam-set-1"
+    @State private var referenceSession: String = ""
+    @State private var fallbackFovDeg: Double = 60.0
+    @State private var selectedDataset: String = ""
+    @State private var targetScene: String = ""
+    @State private var outputScene: String = ""
+    @State private var atlasSize: Int = 2048
+    @State private var tagMaskMode: String = "prefer_clean"
+    @State private var whiteBalance: Bool = true
+    @State private var harmonize: Bool = true
+    @State private var multiBand: Bool = true
+
+    private func pickExternalPhotos() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.jpeg, .png, .tiff, .heic, .folder]
+        panel.message = "Select photos or folders from DSLR / mirrorless / external cameras (AprilTag 36h11 markers detected automatically)"
+        if panel.runModal() == .OK {
+            let name = datasetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "cam-\(Int(Date().timeIntervalSince1970))"
+                : datasetName.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task {
+                await client.importExternalPhotos(
+                    urls: panel.urls,
+                    datasetName: name,
+                    referenceSession: referenceSession.isEmpty ? nil : referenceSession,
+                    fovDeg: fallbackFovDeg
+                )
+                selectedDataset = name
+            }
+        }
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Text(title).font(.title3.bold())
                     Spacer()
-                    Button("Refresh Scenes") { Task { await client.refreshWorkspaceCatalog() } }
+                    if client.externalPhotoBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Refresh") {
+                        Task {
+                            await client.refreshWorkspaceCatalog()
+                            await client.refreshExternalPhotoDatasets()
+                        }
+                    }
                 }
+
+                if title == "Textures" {
+                    GroupBox("External Camera Photos -> AprilTag 36h11 -> High-Quality UV Textures") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Import photos from DSLR, mirrorless, or other cameras. EXIF focal length is extracted automatically, AprilTag 36h11 markers align camera poses in metric 3D space, and Z-buffer occlusion-checked UV atlases preserve sharp details without altering original photos.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            HStack {
+                                TextField("Dataset name", text: $datasetName).frame(maxWidth: 180)
+                                Picker("Reference scan", selection: $referenceSession) {
+                                    Text("Workspace tag registry only").tag("")
+                                    ForEach(client.scans) { s in
+                                        Text(s.label ?? s.name).tag(s.name)
+                                    }
+                                }
+                                .frame(maxWidth: 260)
+                                Stepper("Fallback FOV: \(Int(fallbackFovDeg))°", value: $fallbackFovDeg, in: 20...110, step: 5)
+                                    .frame(maxWidth: 190)
+                                Button("Add Photos / Folder...") { pickExternalPhotos() }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(client.externalPhotoBusy)
+                            }
+
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6]))
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                                Text("Drag & drop JPG, PNG, TIFF, or HEIC photos / folders here")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(10)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                                var urls: [URL] = []
+                                let group = DispatchGroup()
+                                for item in providers {
+                                    group.enter()
+                                    item.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { raw, _ in
+                                        if let data = raw as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) {
+                                            urls.append(u)
+                                        }
+                                        group.leave()
+                                    }
+                                }
+                                group.notify(queue: .main) {
+                                    let name = datasetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? "cam-\(Int(Date().timeIntervalSince1970))"
+                                        : datasetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    Task {
+                                        await client.importExternalPhotos(
+                                            urls: urls,
+                                            datasetName: name,
+                                            referenceSession: referenceSession.isEmpty ? nil : referenceSession,
+                                            fovDeg: fallbackFovDeg
+                                        )
+                                        selectedDataset = name
+                                    }
+                                }
+                                return true
+                            }
+
+                            if !client.externalPhotoStatus.isEmpty {
+                                Text(client.externalPhotoStatus)
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.blue)
+                            }
+
+                            if !client.externalPhotoDatasets.isEmpty {
+                                Divider()
+                                ForEach(client.externalPhotoDatasets) { ds in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(ds.dataset).font(.headline)
+                                            Text("Photos: \(ds.photo_count) | Posed: \(ds.posed_count) | Tag36h11 IDs: \(ds.detected_tag_ids.map(String.init).joined(separator: ", ").isEmpty ? "none" : ds.detected_tag_ids.map(String.init).joined(separator: ", "))")
+                                                .font(.caption)
+                                            Spacer()
+                                            Button("Re-detect Tags & Poses") {
+                                                Task {
+                                                    await client.redetectExternalTags(
+                                                        dataset: ds.dataset,
+                                                        referenceSession: referenceSession.isEmpty ? ds.reference_session : referenceSession
+                                                    )
+                                                }
+                                            }
+                                            .disabled(client.externalPhotoBusy)
+                                            Button("Select") { selectedDataset = ds.dataset }
+                                        }
+                                        if let photos = ds.photos {
+                                            ForEach(photos.prefix(6)) { ph in
+                                                HStack(spacing: 10) {
+                                                    Text(ph.original_file).lineLimit(1)
+                                                    Text("\(ph.rgb_width)×\(ph.rgb_height)")
+                                                    Text("Tags: \(ph.detected_tag_ids.map(String.init).joined(separator: ","))")
+                                                    if ph.pose_solved {
+                                                        Text(ph.reproj_rmse_px.map { String(format: "Posed (%.2f px)", $0) } ?? "Posed")
+                                                            .foregroundStyle(.green)
+                                                    } else {
+                                                        Text(ph.reason ?? "Unposed").foregroundStyle(.orange)
+                                                    }
+                                                }
+                                                .font(.caption2.monospacedDigit())
+                                            }
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+
+                                Divider()
+                                Text("Bake High-Quality UV Texture onto Scene Copy").font(.subheadline.bold())
+                                HStack {
+                                    Picker("Photo Dataset", selection: $selectedDataset) {
+                                        Text("Choose dataset...").tag("")
+                                        ForEach(client.externalPhotoDatasets) { ds in
+                                            Text("\(ds.dataset) (\(ds.posed_count)/\(ds.photo_count) posed)").tag(ds.dataset)
+                                        }
+                                    }
+                                    Picker("Target Scene", selection: $targetScene) {
+                                        Text("Choose scene...").tag("")
+                                        ForEach(client.scenes) { sc in
+                                            Text(sc.name).tag(sc.name)
+                                        }
+                                    }
+                                    TextField("Output Scene (e.g. room-hires)", text: $outputScene)
+                                        .frame(maxWidth: 200)
+                                }
+                                HStack {
+                                    Picker("Atlas", selection: $atlasSize) {
+                                        Text("1024×1024").tag(1024)
+                                        Text("2048×2048").tag(2048)
+                                        Text("4096×4096").tag(4096)
+                                    }
+                                    .frame(maxWidth: 160)
+                                    Picker("AprilTags", selection: $tagMaskMode) {
+                                        Text("Prefer Clean").tag("prefer_clean")
+                                        Text("Strict Clean").tag("strict_clean")
+                                        Text("Archival").tag("archival")
+                                    }
+                                    .frame(maxWidth: 180)
+                                    Toggle("White Balance", isOn: $whiteBalance)
+                                    Toggle("Harmonize", isOn: $harmonize)
+                                    Toggle("Multi-band", isOn: $multiBand)
+                                    Spacer()
+                                    Button("Bake High-Quality Textures") {
+                                        let dsUse = selectedDataset.isEmpty ? (client.externalPhotoDatasets.first?.dataset ?? "") : selectedDataset
+                                        let tgtUse = targetScene.isEmpty ? (client.scenes.first?.name ?? "") : targetScene
+                                        let outUse = outputScene.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            ? "\(tgtUse)-\(dsUse)-uv"
+                                            : outputScene.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        Task {
+                                            await client.bakeExternalPhotoTextures(
+                                                dataset: dsUse,
+                                                targetScene: tgtUse,
+                                                outputScene: outUse,
+                                                atlasSize: atlasSize,
+                                                tagMaskMode: tagMaskMode,
+                                                whiteBalance: whiteBalance,
+                                                harmonize: harmonize,
+                                                multiBand: multiBand
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(client.externalPhotoBusy || client.externalPhotoDatasets.isEmpty || client.scenes.isEmpty)
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+
                 ForEach(client.scenes) { sc in
                     GroupBox(sc.name) {
                         HStack {
@@ -218,7 +433,16 @@ struct TexturesAndCompositionSectionView: View {
             }
             .padding()
         }
-        .task { await client.refreshWorkspaceCatalog() }
+        .task {
+            await client.refreshWorkspaceCatalog()
+            await client.refreshExternalPhotoDatasets()
+            if selectedDataset.isEmpty, let firstDs = client.externalPhotoDatasets.first {
+                selectedDataset = firstDs.dataset
+            }
+            if targetScene.isEmpty, let firstSc = client.scenes.first {
+                targetScene = firstSc.name
+            }
+        }
     }
 }
 

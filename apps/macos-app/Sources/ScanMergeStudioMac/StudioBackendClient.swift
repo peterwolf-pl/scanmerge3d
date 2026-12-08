@@ -153,6 +153,32 @@ struct StudioSceneEntry: Identifiable, Decodable {
     let appearance_mode: String?
 }
 
+struct ExternalPhotoRecord: Identifiable, Decodable {
+    var id: String { frame }
+    let frame: String
+    let original_file: String
+    let rgb_width: Int
+    let rgb_height: Int
+    let intrinsics_source: String
+    let detected_tag_ids: [Int]
+    let pose_solved: Bool
+    let matched_tag_ids: [Int]?
+    let reproj_rmse_px: Double?
+    let reason: String?
+    let sharpness: Double?
+}
+
+struct ExternalPhotoDataset: Identifiable, Decodable {
+    var id: String { dataset }
+    let dataset: String
+    let reference_session: String?
+    let photo_count: Int
+    let posed_count: Int
+    let detected_tag_ids: [Int]
+    let available_3d_tag_ids: [Int]?
+    let photos: [ExternalPhotoRecord]?
+}
+
 @MainActor
 final class StudioBackendClient: ObservableObject {
     @Published var diagnostics: DiagnosticsPayload?
@@ -176,6 +202,9 @@ final class StudioBackendClient: ObservableObject {
     @Published var draftMeasurementObs: String = ""
     @Published var watchedImportDirs: [String] = []
     @Published var lastImportReport: String = ""
+    @Published var externalPhotoDatasets: [ExternalPhotoDataset] = []
+    @Published var externalPhotoStatus: String = ""
+    @Published var externalPhotoBusy: Bool = false
     @Published var statusMessage: String = ""
 
     private let baseURL = URL(string: "http://127.0.0.1:8765")!
@@ -192,11 +221,11 @@ final class StudioBackendClient: ObservableObject {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func postJSON(_ path: String, body: Any? = nil) async throws -> Data {
+    private func postJSON(_ path: String, body: Any? = nil, timeout: TimeInterval = 15.0) async throws -> Data {
         let url = baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 15.0
+        req.timeoutInterval = timeout
         req.setValue("http://127.0.0.1:8765", forHTTPHeaderField: "Origin")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let body {
@@ -383,6 +412,99 @@ final class StudioBackendClient: ObservableObject {
             await refreshWorkspaceCatalog()
         } catch {
             lastImportReport = error.localizedDescription
+        }
+    }
+
+    func refreshExternalPhotoDatasets() async {
+        struct Reply: Decodable { let datasets: [ExternalPhotoDataset] }
+        do {
+            let rep: Reply = try await getJSON("api/external-photos")
+            externalPhotoDatasets = rep.datasets
+        } catch {
+            externalPhotoStatus = error.localizedDescription
+        }
+    }
+
+    func importExternalPhotos(
+        urls: [URL],
+        datasetName: String,
+        referenceSession: String?,
+        fovDeg: Double
+    ) async {
+        let paths = urls.map { $0.path }
+        guard !paths.isEmpty else { return }
+        externalPhotoBusy = true
+        defer { externalPhotoBusy = false }
+        do {
+            var body: [String: Any] = [
+                "dataset_name": datasetName,
+                "paths": paths,
+                "fov_deg": fovDeg,
+            ]
+            if let ref = referenceSession, !ref.isEmpty {
+                body["reference_session"] = ref
+            }
+            let data = try await postJSON("api/external-photos/import", body: body, timeout: 180.0)
+            let ds = try JSONDecoder().decode(ExternalPhotoDataset.self, from: data)
+            externalPhotoStatus = "Imported \(ds.photo_count) photos ('\(ds.dataset)'): detected tag36h11 IDs \(ds.detected_tag_ids), solved metric poses: \(ds.posed_count)/\(ds.photo_count)."
+            await refreshExternalPhotoDatasets()
+        } catch {
+            externalPhotoStatus = "External photo import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func redetectExternalTags(dataset: String, referenceSession: String?) async {
+        externalPhotoBusy = true
+        defer { externalPhotoBusy = false }
+        do {
+            var body: [String: Any] = [:]
+            if let ref = referenceSession, !ref.isEmpty {
+                body["reference_session"] = ref
+            }
+            let data = try await postJSON("api/external-photos/\(dataset)/detect-tags", body: body, timeout: 120.0)
+            let ds = try JSONDecoder().decode(ExternalPhotoDataset.self, from: data)
+            externalPhotoStatus = "AprilTag 36h11 re-check for '\(ds.dataset)': tags \(ds.detected_tag_ids), posed \(ds.posed_count)/\(ds.photo_count)."
+            await refreshExternalPhotoDatasets()
+        } catch {
+            externalPhotoStatus = "AprilTag detection failed: \(error.localizedDescription)"
+        }
+    }
+
+    func bakeExternalPhotoTextures(
+        dataset: String,
+        targetScene: String,
+        outputScene: String,
+        atlasSize: Int,
+        tagMaskMode: String,
+        whiteBalance: Bool,
+        harmonize: Bool,
+        multiBand: Bool
+    ) async {
+        externalPhotoBusy = true
+        defer { externalPhotoBusy = false }
+        do {
+            let body: [String: Any] = [
+                "target_scene": targetScene,
+                "output_scene": outputScene,
+                "atlas_size": atlasSize,
+                "tag_mask_mode": tagMaskMode,
+                "white_balance": whiteBalance,
+                "harmonize": harmonize,
+                "multi_band": multiBand,
+            ]
+            let data = try await postJSON("api/external-photos/\(dataset)/bake-texture", body: body, timeout: 300.0)
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let cov = obj["texture_coverage_fraction"] as? Double ?? 0.0
+                let tp = obj["texels_per_m2"] as? Double ?? 0.0
+                let used = obj["posed_external_photos"] as? Int ?? 0
+                externalPhotoStatus = String(
+                    format: "Baked scene '%@' from %d posed external photos (coverage %.1f%%, %.0f texels/m²).",
+                    outputScene, used, cov * 100.0, tp
+                )
+            }
+            await refreshWorkspaceCatalog()
+        } catch {
+            externalPhotoStatus = "Texture baking failed: \(error.localizedDescription)"
         }
     }
 
