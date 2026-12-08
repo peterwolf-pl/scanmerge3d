@@ -26,6 +26,7 @@ from .compose_scene import compose_streaming_scene
 from .estimator import estimate_reconstruction_workload
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
+from .job_store import JobCancelledError, JobPausedError, PersistentJobStore
 from .layout import frame_directories
 from .lod import export_lod
 from .marker_network import build_connectivity_graph
@@ -33,11 +34,12 @@ from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
 from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, resolve_reconstruction_profile
-from .uv_texture import evaluate_metal_texturing, normalize_tag_mask_mode
+from .uv_texture import BakingCancelledError, evaluate_metal_texturing, normalize_tag_mask_mode
 from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
 from .cad_registration import build_cad_visual_comparison, register_cad_to_scan
+from .diagnostics import collect_system_diagnostics
 from .floorplan import (
     align_rooms_by_door,
     export_dxf,
@@ -310,9 +312,19 @@ def create_app(workspace, objectcapture_worker=None):
     worker = Path(objectcapture_worker).expanduser().resolve() if objectcapture_worker else None
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     executor = ThreadPoolExecutor(max_workers=1)
+    job_store = PersistentJobStore(output / "jobs.db")
+    job_store.recover_interrupted_jobs()
     jobs = {}
+    job_events = {}
     registry_db = Registry(root / "markers.sqlite3")
     validation_db = ValidationWorkspace(root / "validation_measurements.json")
+
+    def _sync_create_job(job_id: str, *, kind: str, payload: dict | None = None, **extra):
+        rec = job_store.create_job(job_id, kind=kind, state=extra.get("state", "queued"), stage=extra.get("stage", "Queued"), payload=payload, meta=extra)
+        jobs[job_id] = rec
+        from threading import Event
+        job_events[job_id] = {"cancel": Event(), "pause": Event()}
+        return rec
 
     def load_registry():
         markers = registry_db.as_capture_registry()
@@ -1154,8 +1166,8 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job=uuid4().hex
             (output/job).mkdir()
-            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[],
-                       "folder":spec.folder,"kind":spec.kind,"detail":spec.detail}
+            _sync_create_job(job, kind="objectcapture", files=[],
+                             folder=spec.folder, kind_spec=spec.kind, detail=spec.detail)
         executor.submit(run_photo,job,spec)
         return {"id":job}
 
@@ -1203,7 +1215,13 @@ def create_app(workspace, objectcapture_worker=None):
 
     def update(job, **values):
         with lock:
-            jobs[job].update(values)
+            updated = job_store.update_job(job, **values)
+            if job in jobs:
+                jobs[job].update(values)
+                if updated is not None:
+                    jobs[job] = updated
+            elif updated is not None:
+                jobs[job] = updated
 
     def _assisted_align(source_cap, target_cap, source_tags, target_tags):
         shared = sorted(set(source_tags) & set(target_tags))
@@ -1414,7 +1432,7 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job = uuid4().hex
             (output/job).mkdir()
-            jobs[job] = {"id":job,"state":"queued","stage":"Queued"}
+            _sync_create_job(job, kind="pairwise")
         executor.submit(run,job,pair)
         return {"id":job}
 
@@ -1722,7 +1740,7 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409, "A reconstruction is already active")
             job = uuid4().hex
             (output / job / "merge").mkdir(parents=True)
-            jobs[job] = {"id": job, "state": "queued", "stage": "Queued"}
+            _sync_create_job(job, kind="merge")
         executor.submit(run_merge, job, spec)
         return {"id": job}
 
@@ -1938,7 +1956,7 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job=uuid4().hex
             (output/job).mkdir()
-            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[]}
+            _sync_create_job(job, kind="network", files=[])
         executor.submit(run_network,job,request)
         return {"id":job}
 
@@ -2069,8 +2087,20 @@ def create_app(workspace, objectcapture_worker=None):
 
     def run_reconstruct(job, req, network, base_info=None, resolved=None, op_mode="full", appearance_mode=None):
         folder = output / job
+        tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
+        tex_ckpt_dir = folder / "texture_checkpoints"
+        evs = job_events.get(job)
+
+        def _check_control():
+            if evs is not None:
+                if evs["cancel"].is_set():
+                    raise JobCancelledError("Cancelled by operator")
+                if evs["pause"].is_set():
+                    raise JobPausedError("Paused by operator at checkpoint")
+
         try:
             captures = [scan(name) for name in req.sessions]
+            _check_control()
             if len(req.sessions) > 1 and network is None:
                 update(job, state="running", stage="Aligning sessions before reconstruction")
                 if len(req.sessions) == 2:
@@ -2112,6 +2142,7 @@ def create_app(workspace, objectcapture_worker=None):
                 (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
                 update(job, submap_validation=network["submap_validation"],
                        refinement_warning=network.get("refinement_warning"))
+            _check_control()
             alignments = None if network is None else network["T_reference_session"]
             update(job, state="running", stage="Computing metric bounds")
             bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)
@@ -2119,37 +2150,52 @@ def create_app(workspace, objectcapture_worker=None):
             mode = appearance_mode if appearance_mode is not None else ("none" if not req.colorize else req.appearance_mode)
             scene_dir = root / "scenes" / req.scene_name
             base_scene_dir, base_tiles_dir = base_info if base_info else (None, None)
-            cb = lambda done, total, msg: update(job, stage=msg, progress=round(done / max(1, total), 3))
+
+            def cb(done, total, msg):
+                _check_control()
+                update(job, stage=msg, progress=round(done / max(1, total), 3))
+
+            existing_tileset = tiles_dir / "tileset.json"
+            resumed_completed_tiles = False
             if op_mode == "texture_only" and base_tiles_dir is not None:
                 tiles_dir = base_tiles_dir
                 tiles_res = json.loads((tiles_dir / "tileset.json").read_text())
                 reused_tiles_count = len(tiles_res.get("tiles", []))
                 recomputed_tiles_count = 0
                 update(job, stage=f"Re-baking {mode} textures on existing TSDF tiles")
-            elif base_tiles_dir is not None:
-                tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
-                update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
-                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=cfg["tsdf_backend"])
-                reused_tiles_count = tiles_res.get("reused_tiles")
-                recomputed_tiles_count = tiles_res.get("recomputed_tiles")
-            else:
-                tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
-                update(job, stage=f"Integrating TSDF tiles ({cfg['voxel_mm']:g} mm, {cfg['tsdf_backend']})")
-                tiles_res = run_tiles(
-                    captures, tiles_dir, bounds,
-                    voxel=cfg["voxel_mm"] / 1000.0,
-                    cells=cfg["tile_cells"],
-                    halo=cfg["halo_cells"],
-                    network=network,
-                    confidence=cfg["min_confidence"],
-                    frame_step=cfg["frame_step"],
-                    progress=cb,
-                    backend=cfg["tsdf_backend"],
-                    profile_provenance=cfg,
-                    weld_seams=bool(getattr(req, "weld_seams", False)),
-                )
-                reused_tiles_count = tiles_res.get("reused_tiles")
-                recomputed_tiles_count = tiles_res.get("recomputed_tiles")
+            elif existing_tileset.is_file():
+                cand_ts = json.loads(existing_tileset.read_text())
+                if cand_ts.get("state") == "complete":
+                    tiles_res = cand_ts
+                    reused_tiles_count = len(tiles_res.get("tiles", []))
+                    recomputed_tiles_count = 0
+                    resumed_completed_tiles = True
+                    job_store.append_log(job, f"Reusing completed TSDF tiles checkpoint ({reused_tiles_count} tiles)")
+            if op_mode != "texture_only" and not resumed_completed_tiles:
+                if base_tiles_dir is not None:
+                    update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
+                    tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=cfg["tsdf_backend"])
+                    reused_tiles_count = tiles_res.get("reused_tiles")
+                    recomputed_tiles_count = tiles_res.get("recomputed_tiles")
+                else:
+                    update(job, stage=f"Integrating TSDF tiles ({cfg['voxel_mm']:g} mm, {cfg['tsdf_backend']})")
+                    tiles_res = run_tiles(
+                        captures, tiles_dir, bounds,
+                        voxel=cfg["voxel_mm"] / 1000.0,
+                        cells=cfg["tile_cells"],
+                        halo=cfg["halo_cells"],
+                        network=network,
+                        confidence=cfg["min_confidence"],
+                        frame_step=cfg["frame_step"],
+                        progress=cb,
+                        backend=cfg["tsdf_backend"],
+                        profile_provenance=cfg,
+                        weld_seams=bool(getattr(req, "weld_seams", False)),
+                    )
+                    reused_tiles_count = tiles_res.get("reused_tiles")
+                    recomputed_tiles_count = tiles_res.get("recomputed_tiles")
+            update(job, tile_checkpoints={"completed_tiles": len(tiles_res.get("tiles", [])), "tiles_dir": tiles_dir.name})
+            _check_control()
             if mode in ("uv", "vertex"):
                 msg = ("Baking photographic UV textures & exporting GLB scene"
                        if mode == "uv" else "Projecting photographic vertex colors & exporting GLB scene")
@@ -2167,7 +2213,8 @@ def create_app(workspace, objectcapture_worker=None):
                     white_balance=bool(getattr(req, "white_balance", True)),
                     multi_band=bool(getattr(req, "multi_band", False)),
                     compress_ktx2=bool(getattr(req, "compress_ktx2", False)),
-                    checkpoint_dir=folder / "texture_checkpoints",
+                    checkpoint_dir=tex_ckpt_dir,
+                    cancel_event=lambda: evs is not None and (evs["cancel"].is_set() or evs["pause"].is_set()),
                 )
             else:
                 update(job, stage="Generating LOD GLB streaming scene")
@@ -2175,6 +2222,7 @@ def create_app(workspace, objectcapture_worker=None):
                                        building=req.building, floor=req.floor, room=req.room,
                                        base_scene=base_scene_dir, base_tiles=base_tiles_dir)
             (scene_dir / "studio-tiles.json").write_text(json.dumps({"tiles_dir": tiles_dir.name}))
+            tex_blocks = len(list(tex_ckpt_dir.glob("*/block_*.npz"))) if tex_ckpt_dir.is_dir() else 0
             update(job, state="complete", stage="Finished", progress=1.0,
                    scene_name=req.scene_name,
                    profile=cfg["profile_id"],
@@ -2185,7 +2233,20 @@ def create_app(workspace, objectcapture_worker=None):
                    reused_tiles=reused_tiles_count,
                    recomputed_tiles=recomputed_tiles_count,
                    boundary_consistency=tiles_res.get("boundary_consistency"),
+                   texture_checkpoints={"blocks_cached": tex_blocks},
                    bounds=bounds)
+        except (JobPausedError, JobCancelledError, BakingCancelledError) as ctrl_exc:
+            is_cancel = isinstance(ctrl_exc, JobCancelledError) or (evs is not None and evs["cancel"].is_set())
+            t_meshes = len(list(tiles_dir.glob("tile-*/mesh.ply"))) if tiles_dir.is_dir() else 0
+            tex_blocks = len(list(tex_ckpt_dir.glob("*/block_*.npz"))) if tex_ckpt_dir.is_dir() else 0
+            update(
+                job,
+                state="cancelled" if is_cancel else "paused",
+                stage="Cancelled" if is_cancel else "Paused at checkpoint",
+                error=str(ctrl_exc),
+                tile_checkpoints={"meshes_on_disk": t_meshes, "tiles_dir": tiles_dir.name},
+                texture_checkpoints={"blocks_cached": tex_blocks},
+            )
         except Exception as e:
             update(job, state="failed", stage="Stopped", error=str(e))
 
@@ -2309,7 +2370,15 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409, "A reconstruction is already active")
             job = uuid4().hex
             (output / job).mkdir()
-            jobs[job] = {"id": job, "state": "queued", "stage": "Queued", "scene_name": req.scene_name}
+            payload_data = {
+                "request": req.model_dump(),
+                "network_job": req.network_job,
+                "base_scene": req.base_scene,
+                "resolved": cfg,
+                "op_mode": op_mode,
+                "app_mode": app_mode,
+            }
+            _sync_create_job(job, kind="reconstruct", payload=payload_data, scene_name=req.scene_name)
         executor.submit(run_reconstruct, job, req, network, base_info, cfg, op_mode, app_mode)
         return {"id": job, "profile": cfg["profile_id"], "operation_mode": op_mode}
 
@@ -2422,12 +2491,104 @@ def create_app(workspace, objectcapture_worker=None):
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc))
 
+    @app.get("/api/diagnostics")
+    def studio_diagnostics():
+        return {
+            **collect_system_diagnostics(root, job_store.list_jobs(limit=25)),
+            "resource_limits": job_store.get_resource_limits(),
+        }
+
+    @app.get("/api/settings/resources")
+    def get_resource_settings():
+        return job_store.get_resource_limits()
+
+    @app.post("/api/settings/resources")
+    def update_resource_settings(body: dict):
+        return job_store.set_resource_limits(body)
+
+    @app.get("/api/jobs")
+    def list_all_jobs():
+        return job_store.list_jobs(limit=100)
+
     @app.get("/api/jobs/{job}")
     def status(job: str):
         with lock:
-            if job not in jobs:
+            if job in jobs:
+                return dict(jobs[job])
+        rec = job_store.get_job(job)
+        if rec is None:
+            raise HTTPException(404)
+        return rec
+
+    @app.get("/api/jobs/{job}/logs")
+    def job_logs(job: str):
+        if job_store.get_job(job) is None and job not in jobs:
+            raise HTTPException(404)
+        return job_store.get_logs(job, limit=300)
+
+    @app.post("/api/jobs/{job}/cancel")
+    def cancel_job(job: str):
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
                 raise HTTPException(404)
-            return dict(jobs[job])
+            if job in job_events:
+                job_events[job]["cancel"].set()
+            if rec["state"] in ("queued", "paused"):
+                updated = job_store.update_job(job, state="cancelled", stage="Cancelled")
+                if updated:
+                    jobs[job] = updated
+                return jobs[job]
+            job_store.append_log(job, "Cancellation requested by operator", level="WARN")
+            return rec
+
+    @app.post("/api/jobs/{job}/pause")
+    def pause_job(job: str):
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            if rec["kind"] != "reconstruct":
+                raise HTTPException(400, "Pause is supported for reconstruction jobs cleanly at tile/texture checkpoints")
+            if job in job_events:
+                job_events[job]["pause"].set()
+            if rec["state"] == "queued":
+                updated = job_store.update_job(job, state="paused", stage="Paused before execution")
+                if updated:
+                    jobs[job] = updated
+                return jobs[job]
+            job_store.append_log(job, "Pause requested by operator", level="INFO")
+            return rec
+
+    @app.post("/api/jobs/{job}/resume")
+    def resume_job(job: str):
+        if not JOB_ID.fullmatch(job):
+            raise HTTPException(404)
+        with lock:
+            rec = job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            if rec["kind"] != "reconstruct":
+                raise HTTPException(400, "Only reconstruction jobs support checkpoint resume")
+            if rec["state"] not in ("paused", "failed", "cancelled"):
+                raise HTTPException(409, f"Job state {rec['state']!r} is not resumable")
+            if any(j["state"] in ("queued", "running") for j in jobs.values()):
+                raise HTTPException(409, "Another reconstruction job is active")
+            payload = job_store.get_payload(job)
+            if not payload or "request" not in payload:
+                raise HTTPException(400, "Job has no persisted recovery payload")
+            from threading import Event
+            job_events[job] = {"cancel": Event(), "pause": Event()}
+            updated = job_store.update_job(job, state="queued", stage="Resuming from checkpoints", error=None)
+            jobs[job] = updated
+            req = ReconstructRequest(**payload["request"])
+            net = _load_alignment_as_network(payload["network_job"]) if payload.get("network_job") else None
+            b_info = _find_base_tiles(payload["base_scene"]) if payload.get("base_scene") else None
+            cfg = payload.get("resolved")
+            op_m = payload.get("op_mode", "full")
+            app_m = payload.get("app_mode", "uv")
+        executor.submit(run_reconstruct, job, req, net, b_info, cfg, op_m, app_m)
+        return updated
 
     @app.get("/api/jobs/{job}/files/{name}")
     def download(job: str,name: str):

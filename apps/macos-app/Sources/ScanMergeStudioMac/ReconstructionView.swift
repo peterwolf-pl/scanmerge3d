@@ -52,6 +52,8 @@ final class ReconstructionModel: ObservableObject {
     @Published var appearanceMode: String = "uv"
     @Published var bundleAdjust: Bool = true
     @Published var weldSeams: Bool = false
+    @Published var tagMaskMode: String = "prefer_clean"
+    @Published var blockSize: Int = 256
     @Published var roomFilter: String = ""
     @Published var baseScene: String = ""
     @Published var presets: [String: ReconstructionPresetPayload] = [:]
@@ -103,6 +105,9 @@ final class ReconstructionModel: ObservableObject {
             "colorize": operationMode != "geometry_only" && appearanceMode != "none",
             "appearance_mode": operationMode == "geometry_only" ? "none" : appearanceMode,
             "atlas_size": atlasSize,
+            "tag_mask_mode": tagMaskMode,
+            "mask_tags": tagMaskMode != "archival",
+            "block_size": blockSize,
             "bundle_adjust": bundleAdjust,
             "weld_seams": weldSeams,
             "tsdf_backend": tsdfBackend,
@@ -232,11 +237,22 @@ struct ReconstructionView: View {
                                 Text("2048").tag(2048)
                                 Text("4096").tag(4096)
                             }
+                            Picker("Block", selection: $model.blockSize) {
+                                Text("128").tag(128)
+                                Text("256").tag(256)
+                                Text("512").tag(512)
+                            }
                             Picker("Step", selection: $model.frameStep) {
                                 Text("1").tag(1)
                                 Text("2").tag(2)
                                 Text("4").tag(4)
                             }
+                        }
+
+                        Picker("AprilTag Mask", selection: $model.tagMaskMode) {
+                            Text("Prefer clean").tag("prefer_clean")
+                            Text("Strict clean").tag("strict_clean")
+                            Text("Archival").tag("archival")
                         }
 
                         if model.operationMode == "selected_room" {

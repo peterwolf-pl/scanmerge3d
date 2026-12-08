@@ -296,78 +296,81 @@ final class MacStudioModel: ObservableObject {
 }
 
 struct ContentView: View {
-    private enum PreviewMode: Hashable { case objectCapture, rawLiDAR, mergeCaptures, reconstruct, floorPlan }
-
     @StateObject private var model = MacStudioModel()
+    @StateObject private var backend = StudioBackendClient()
+    @StateObject private var inspector = SceneInspectorModel()
     @StateObject private var objects = ObjectStudioModel()
     @StateObject private var mergeModel = MergeCapturesModel()
     @StateObject private var reconstructModel = ReconstructionModel()
     @StateObject private var floorPlanModel = FloorPlanViewModel()
-    @State private var previewMode = PreviewMode.objectCapture
+    @State private var selectedSection: StudioSection? = .reconstruction
 
     var body: some View {
         NavigationSplitView {
-            List {
-                Section("Apple Silicon Hardware") {
-                    LabeledContent("Metal GPU", value: model.metalDeviceName)
-                    LabeledContent("Object Capture", value: model.objectCaptureSupported ? "Supported" : "Unavailable")
+            List(selection: $selectedSection) {
+                Section("Workspace & Data") {
+                    NavigationLink(value: StudioSection.projects) { Label("Projects", systemImage: "folder") }
+                    NavigationLink(value: StudioSection.captures) { Label("Captures (\(model.captures.count))", systemImage: "camera.viewfinder") }
+                    NavigationLink(value: StudioSection.aprilTagNetwork) { Label("AprilTag network", systemImage: "point.3.connected.trianglepath.dotted") }
+                    NavigationLink(value: StudioSection.floorPlans) { Label("Floor plans", systemImage: "map") }
                 }
-                Section("Workspace") {
-                    Text(model.workspacePath).font(.caption).lineLimit(2)
-                    Button("Choose Folder...") { model.chooseWorkspace() }
-                    Button("Refresh") { model.refreshWorkspace() }
-                    Button(model.studioRunning ? "Open Web Studio (Active :8765)" : "Open Web Studio (127.0.0.1:8765)") {
-                        model.openWebStudio()
-                    }
+                Section("Reconstruction Pipeline") {
+                    NavigationLink(value: StudioSection.registration) { Label("Registration", systemImage: "link") }
+                    NavigationLink(value: StudioSection.reconstruction) { Label("Reconstruction", systemImage: "cube.transparent") }
+                    NavigationLink(value: StudioSection.objects) { Label("Objects", systemImage: "shippingbox") }
+                    NavigationLink(value: StudioSection.textures) { Label("Textures", systemImage: "photo.on.rectangle") }
+                    NavigationLink(value: StudioSection.sceneComposition) { Label("Scene composition", systemImage: "square.stack.3d.up") }
                 }
-                Section("LAN Auto-Transfer (iPhone -> Mac)") {
-                    LabeledContent("Receiver", value: model.transferRunning ? "Active :8766" : "Offline")
-                    if !model.lanEndpoint.isEmpty {
-                        Text(model.lanEndpoint).font(.caption).textSelection(.enabled)
-                    }
-                    if !model.fallbackEndpoint.isEmpty {
-                        Text("IP fallback: \(model.fallbackEndpoint)").font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                    Button("Pair iPhone (QR Code)...") { model.showPairingSheet = true }
-                        .disabled(model.lanEndpoint.isEmpty || model.transferToken.count < 32)
-                    Button("AirDrop CA Cert to iPhone") { model.airDropCACertificate() }
-                        .disabled(model.caCertPath.isEmpty)
-                    Button("Reveal CA Cert in Finder") { model.revealCACertificate() }
-                        .disabled(model.caCertPath.isEmpty)
-                    if !model.transferToken.isEmpty {
-                        Button("Copy Pairing Token") { model.copyToPasteboard(model.transferToken, label: "pairing token") }
-                    }
-                    if !model.transferRunning {
-                        Button("Start LAN Receiver") { model.restartTransferReceiver() }
-                    }
+                Section("Inspection & Quality") {
+                    NavigationLink(value: StudioSection.inspector3D) { Label("3D Inspector", systemImage: "view.3d") }
+                    NavigationLink(value: StudioSection.measurements) { Label("Measurements", systemImage: "ruler") }
+                    NavigationLink(value: StudioSection.diagnostics) { Label("Diagnostics", systemImage: "waveform.path.ecg") }
                 }
-                Section("Captures (\(model.captures.count))") {
-                    ForEach(model.captures, id: \.self) { Text($0).font(.caption) }
+                Section("Output & System") {
+                    NavigationLink(value: StudioSection.exports) { Label("Exports", systemImage: "square.and.arrow.up") }
+                    NavigationLink(value: StudioSection.settings) { Label("Settings", systemImage: "gearshape") }
                 }
-                Section("Scenes (\(model.scenes.count))") {
-                    ForEach(model.scenes, id: \.self) { Text($0).font(.caption) }
+                Section("Hardware Status") {
+                    LabeledContent("Metal GPU", value: model.metalDeviceName).font(.caption2)
+                    LabeledContent("Studio", value: model.studioRunning ? "Active :8765" : "Offline").font(.caption2)
+                    LabeledContent("LAN :8766", value: model.transferRunning ? "Active" : "Offline").font(.caption2)
                 }
             }
-            .frame(minWidth: 260)
+            .frame(minWidth: 250)
         } detail: {
-            VStack(spacing: 12) {
-                Picker("Preview mode", selection: $previewMode) {
-                    Text("Object Photos / USDZ").tag(PreviewMode.objectCapture)
-                    Text("Raw LiDAR").tag(PreviewMode.rawLiDAR)
-                    Text("Merge Captures").tag(PreviewMode.mergeCaptures)
-                    Text("Reconstruct 3D").tag(PreviewMode.reconstruct)
-                    Text("Floor Plan 2D").tag(PreviewMode.floorPlan)
-                }
-                .pickerStyle(.segmented)
-                switch previewMode {
-                case .objectCapture: objectCaptureDetail
-                case .rawLiDAR: RawCapturePreviewView()
-                case .mergeCaptures: MergeCapturesView(model: mergeModel)
-                case .reconstruct: ReconstructionView(model: reconstructModel, workspaceCaptures: model.captures, workspaceScenes: model.scenes)
-                case .floorPlan: FloorPlanView(model: floorPlanModel)
+            Group {
+                switch selectedSection ?? .reconstruction {
+                case .projects:
+                    ProjectsSectionView(mac: model, client: backend)
+                case .captures:
+                    CapturesSectionView(client: backend)
+                case .aprilTagNetwork:
+                    AprilTagNetworkSectionView(client: backend)
+                case .floorPlans:
+                    FloorPlanView(model: floorPlanModel)
+                case .registration:
+                    MergeCapturesView(model: mergeModel)
+                case .reconstruction:
+                    ReconstructionView(model: reconstructModel, workspaceCaptures: model.captures, workspaceScenes: model.scenes)
+                case .objects:
+                    objectCaptureDetail
+                case .textures:
+                    TexturesAndCompositionSectionView(title: "Textures & Block UV Atlases", client: backend, mac: model)
+                case .sceneComposition:
+                    TexturesAndCompositionSectionView(title: "Scene Composition", client: backend, mac: model)
+                case .measurements:
+                    MeasurementsWorkspaceView(client: backend)
+                case .inspector3D:
+                    SceneInspectionView(inspector: inspector, client: backend, workspacePath: model.workspacePath, captures: model.captures, usdzFiles: model.usdzFiles)
+                case .diagnostics:
+                    DiagnosticsAndJobsView(client: backend)
+                case .exports:
+                    ExportsSectionView(mac: model)
+                case .settings:
+                    SettingsSectionView(mac: model, client: backend)
                 }
             }
-            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { model.startBackgroundMonitoring() }
         .sheet(isPresented: $model.showPairingSheet) {
