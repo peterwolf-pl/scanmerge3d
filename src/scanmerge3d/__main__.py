@@ -41,6 +41,11 @@ def main():
         r.add_argument('--atlas-size', type=int, default=None)
         r.add_argument('--backend', choices=['auto', 'metal', 'cpu', 'sparse', 'dense'], default=None)
         r.add_argument('--appearance-mode', choices=['uv', 'vertex', 'none'], default='uv')
+        r.add_argument('--tag-mask-mode', choices=['archival', 'prefer_clean', 'strict_clean'], default='prefer_clean')
+        r.add_argument('--block-size', type=int, choices=[128, 256, 512], default=256)
+        r.add_argument('--no-white-balance', action='store_true')
+        r.add_argument('--multi-band', action='store_true')
+        r.add_argument('--compress-ktx2', action='store_true')
         r.add_argument('--network', type=Path, default=None)
         r.add_argument('--weld-seams', action='store_true')
         if cmd_name == 'reconstruct':
@@ -121,6 +126,11 @@ def main():
                     out['scene'] = export_scene(
                         args.tiles_dir, args.captures, args.scene_dir,
                         mode=app_mode, atlas_size=cfg['atlas_size'],
+                        tag_mask_mode=args.tag_mask_mode,
+                        block_size=args.block_size,
+                        white_balance=not args.no_white_balance,
+                        multi_band=args.multi_band,
+                        compress_ktx2=args.compress_ktx2,
                     )
                 else:
                     out['scene'] = export_lod(args.tiles_dir, args.scene_dir)

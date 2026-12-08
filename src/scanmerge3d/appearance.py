@@ -13,7 +13,14 @@ from .glb_tiles import read_mesh,write_glb,TILE_ID
 from .pointcloud import _raster
 from .spatial_index import index_frames_to_aabbs
 from .tiles import index_frames,visible,atomic_json,sha
-from .uv_texture import build_uv_atlas,bake_atlas
+from .uv_texture import (
+    BoundedFrameCache,
+    build_uv_atlas,
+    bake_atlas,
+    export_ktx2_texture,
+    normalize_tag_mask_mode,
+    schedule_atlas_config,
+)
 
 def linear_rgb(rgb):
     c=np.asarray(rgb,dtype=float)/255.
@@ -58,7 +65,11 @@ def _load_frame_data(folder,m,w,h,snapshots,cache=None,max_cached=48):
     for filename,expected in zip(("depth.f32le","confidence.u8"),snapshots):
         st=(folder/filename).stat()
         if (st.st_size,st.st_mtime_ns)!=expected: raise ValueError("Source depth changed")
-    if cache is not None and folder in cache:
+    if isinstance(cache, BoundedFrameCache):
+        hit = cache.get(folder)
+        if hit is not None:
+            return hit
+    elif cache is not None and folder in cache:
         cache.move_to_end(folder)
         return cache[folder]
     d=_raster(folder,m["depth"],"<f4","depth.f32le")
@@ -72,7 +83,9 @@ def _load_frame_data(folder,m,w,h,snapshots,cache=None,max_cached=48):
         d=undistort_image(d,Kd,dist,_DISTORT_MAPS,cv2.INTER_NEAREST)
         conf=undistort_image(conf,Kd,dist,_DISTORT_MAPS,cv2.INTER_NEAREST)
     rgb=image[:,:,::-1]
-    if cache is not None:
+    if isinstance(cache, BoundedFrameCache):
+        cache.put(folder, (d, conf, rgb))
+    elif cache is not None:
         cache[folder]=(d,conf,rgb)
         if len(cache)>max_cached:
             cache.popitem(last=False)
@@ -111,11 +124,18 @@ def paint(vertices,faces,frames,tolerance,chunk=65536,cache=None):
             colors[ids,:3]=np.rint(np.clip(col[keep],0,1)*255).astype(np.uint8)
     return colors,selected
 
-def export(source,captures,output,tolerance=.03,building="",floor="",room="",base_scene=None,base_tiles=None,progress=None,mode="vertex",atlas_size=1024,mask_tags=True,harmonize=True):
+def export(source,captures,output,tolerance=.03,building="",floor="",room="",base_scene=None,base_tiles=None,progress=None,mode="vertex",atlas_size=1024,mask_tags=True,harmonize=True,*,tag_mask_mode=None,block_size=256,white_balance=True,multi_band=False,compress_ktx2=False,checkpoint_dir=None,cancel_event=None,validated_bounded_baking=False,allow_8192=False):
     if mode not in ("vertex","uv"):
         raise ValueError("Invalid appearance mode; expected 'vertex' or 'uv'")
-    if mode=="uv" and (int(atlas_size)<128 or int(atlas_size)>4096):
-        raise ValueError("Invalid atlas_size")
+    eff_mask_mode = normalize_tag_mask_mode(tag_mask_mode, mask_tags=mask_tags)
+    sched = None
+    if mode=="uv":
+        sched = schedule_atlas_config(
+            int(atlas_size), int(block_size),
+            validated_bounded_baking=validated_bounded_baking, allow_8192=allow_8192,
+        )
+        atlas_size = sched["atlas_size"]
+        block_size = sched["block_size"]
     source,output=Path(source).resolve(),Path(output).resolve()
     captures=[Path(p).resolve() for p in captures]
     if output.exists() or any(output==p or p in output.parents for p in [source,*captures]):
@@ -142,7 +162,11 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
         if s_json.is_file() and t_json.is_file():
             sdata=json.loads(s_json.read_text()); tdata=json.loads(t_json.read_text())
             bfi=sdata.get("frame_index",[])
-            same_mode=(sdata.get("appearance_mode","vertex")==mode and (mode!="uv" or sdata.get("atlas_size")==int(atlas_size)))
+            same_mode=(
+                sdata.get("appearance_mode","vertex")==mode
+                and normalize_tag_mask_mode(sdata.get("tag_mask_mode"), mask_tags=sdata.get("mask_tags", True))==eff_mask_mode
+                and (mode!="uv" or (sdata.get("atlas_size")==int(atlas_size) and sdata.get("block_size", 256)==int(block_size)))
+            )
             if same_mode and bfi and frame_index[:len(bfi)]==bfi and sdata.get("depth_tolerance_m")==tolerance:
                 new_frames=frames[len(bfi):]
                 stiles={t["id"]:t for t in sdata.get("tiles",[])}
@@ -152,7 +176,11 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
                         reusable[bkey]=(bs,stiles[bt_rec["id"]])
     output.parent.mkdir(parents=True,exist_ok=True)
     stage=output.parent/("."+output.name+"-"+uuid4().hex);stage.mkdir()
-    records=[];seen=set();frame_cache=OrderedDict()
+    records=[];seen=set()
+    frame_cache=BoundedFrameCache(
+        max_items=sched["cache_max_items"] if sched else 24,
+        max_bytes=sched["cache_max_bytes"] if sched else 256*1024*1024,
+    )
     mesh_tiles = [t for t in data["tiles"] if t["state"] == "mesh"]
     mesh_aabbs = [(np.asarray(t["bounds_m"][0], float), np.asarray(t["bounds_m"][1], float)) for t in mesh_tiles]
     tile_frames_idx = index_frames_to_aabbs(frames, mesh_aabbs, tolerance, visible)
@@ -196,16 +224,41 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
             extra_rec = {}
             if mode == "uv":
                 ov, of, ouvs = build_uv_atlas(v, f, atlas_size=int(atlas_size))
+                blk_ckpt = (Path(checkpoint_dir) / ident) if checkpoint_dir is not None else None
                 png, stats = bake_atlas(
                     ov, of, ouvs, tile_frames, tolerance=tolerance, atlas_size=int(atlas_size),
                     mask_tags=mask_tags, harmonize=harmonize,
+                    tag_mask_mode=eff_mask_mode, block_size=int(block_size),
+                    white_balance=white_balance, multi_band=multi_band,
+                    checkpoint_dir=blk_ckpt, cancel_event=cancel_event,
+                    validated_bounded_baking=validated_bounded_baking, allow_8192=allow_8192,
                     load_fn=lambda folder, m, w, h, snaps: _load_frame_data(folder, m, w, h, snaps, frame_cache),
                     visible_fn=visible,
                 )
                 write_glb(dest, ov, of, t["bounds_m"][0], uvs=ouvs, texture_png=png)
                 selected = stats["selected"]
                 out_v, out_f = ov, of
-                extra_rec = {"colored_texels": stats["observed_texels"], "unobserved_texels": stats["unobserved_texels"]}
+                extra_rec = {
+                    "colored_texels": stats["observed_texels"],
+                    "unobserved_texels": stats["unobserved_texels"],
+                    "clean_texels": stats["clean_texels"],
+                    "fallback_masked_texels": stats["fallback_masked_texels"],
+                    "strict_excluded_texels": stats["strict_excluded_texels"],
+                    "missing_coverage_texels": stats["missing_coverage_texels"],
+                    "missing_coverage_fraction": stats["missing_coverage_fraction"],
+                    "texels_per_m2": stats["texels_per_m2"],
+                    "tag_mask_mode": eff_mask_mode,
+                    "block_size": stats["block_size"],
+                }
+                if stats.get("missing_coverage_mask_png"):
+                    miss_file = stage / (ident + "-missing-coverage.png")
+                    miss_file.write_bytes(stats["missing_coverage_mask_png"])
+                    extra_rec["missing_coverage_uri"] = miss_file.name
+                if compress_ktx2:
+                    arch_png = stage / (ident + "-archival.png")
+                    ktx2_path = stage / (ident + "-visual.ktx2")
+                    extra_rec["ktx2_status"] = export_ktx2_texture(png, ktx2_path, preserve_archival_png_path=arch_png)
+                    extra_rec["archival_png_uri"] = arch_png.name
             else:
                 colors, selected = paint(v, f, tile_frames, tolerance, cache=frame_cache)
                 write_glb(dest, v, f, t["bounds_m"][0], colors)
@@ -232,6 +285,9 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
                 "coordinates":"metric reference session, Y up","scene":{"building":building,"floor":floor,"room":room},
                 "source_tileset_sha256":sha(source/"tileset.json"),"voxel_m":data["voxel_m"],
                 "appearance":desc,"appearance_mode":mode,"atlas_size":int(atlas_size) if mode=="uv" else None,
+                "tag_mask_mode":eff_mask_mode,"block_size":int(block_size) if mode=="uv" else None,
+                "white_balance":bool(white_balance),"multi_band":bool(multi_band),
+                "cache_stats":frame_cache.stats(),
                 "depth_tolerance_m":tolerance,"frame_index":frame_index,
                 "tiles":records}
         atomic_json(stage/"scene.json",result);stage.rename(output)

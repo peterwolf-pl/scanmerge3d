@@ -2208,12 +2208,13 @@ def texture_wall_scene(
     building: str = "",
     floor: str = "",
     room: str = "",
+    tag_mask_mode: str | None = None,
+    block_size: int = 256,
 ) -> dict[str, Any]:
     """Bake multi-view photographic RGB textures onto generated 3D walls & furniture GLB + scene."""
-    from collections import OrderedDict
     from .appearance import _load_frame_data
     from .tiles import index_frames, visible
-    from .uv_texture import bake_atlas, build_uv_atlas
+    from .uv_texture import BoundedFrameCache, bake_atlas, build_uv_atlas, normalize_tag_mask_mode
 
     cap_paths = [Path(c).resolve() for c in captures]
     if not cap_paths:
@@ -2256,7 +2257,8 @@ def texture_wall_scene(
     if not frames:
         raise ValueError("Selected capture(s) have no valid RGB+depth frames for texturing")
 
-    frame_cache: OrderedDict = OrderedDict()
+    frame_cache = BoundedFrameCache(max_items=24, max_bytes=256 * 1024 * 1024)
+    eff_mask_mode = normalize_tag_mask_mode(tag_mask_mode, mask_tags=mask_tags)
     png_bytes, stats = bake_atlas(
         ov,
         of,
@@ -2266,6 +2268,8 @@ def texture_wall_scene(
         atlas_size=int(atlas_size),
         mask_tags=mask_tags,
         harmonize=harmonize,
+        tag_mask_mode=eff_mask_mode,
+        block_size=int(block_size),
         load_fn=lambda folder, m, w, h, snaps: _load_frame_data(folder, m, w, h, snaps, frame_cache),
         visible_fn=visible,
     )

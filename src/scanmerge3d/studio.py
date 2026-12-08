@@ -33,6 +33,7 @@ from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
 from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, resolve_reconstruction_profile
+from .uv_texture import evaluate_metal_texturing, normalize_tag_mask_mode
 from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
@@ -140,7 +141,12 @@ class ReconstructRequest(BaseModel):
     appearance_mode: str = "uv"
     atlas_size: int = 1024
     mask_tags: bool = True
+    tag_mask_mode: str | None = None
+    block_size: int = 256
     harmonize: bool = True
+    white_balance: bool = True
+    multi_band: bool = False
+    compress_ktx2: bool = False
     bundle_adjust: bool = True
     tsdf_backend: str = "auto"
     weld_seams: bool = False
@@ -286,6 +292,8 @@ class TextureFloorPlanRequest(BaseModel):
     frame_step: int = Field(default=2, ge=1, le=8)
     include_objects_3d: bool = True
     mask_tags: bool = True
+    tag_mask_mode: str | None = None
+    block_size: int = 256
     harmonize: bool = True
     scene_name: str = ""
 
@@ -624,6 +632,8 @@ def create_app(workspace, objectcapture_worker=None):
         depth_tolerance_mm: float = 80.0,
         frame_step: int = 2,
         mask_tags: bool = True,
+        tag_mask_mode: str | None = None,
+        block_size: int = 256,
         harmonize: bool = True,
     ):
         raw_scene = (scene_name or f"{stem}-walls").strip()
@@ -643,6 +653,8 @@ def create_app(workspace, objectcapture_worker=None):
             depth_tolerance=depth_tolerance_mm / 1000.0,
             frame_step=frame_step,
             mask_tags=mask_tags,
+            tag_mask_mode=tag_mask_mode,
+            block_size=block_size,
             harmonize=harmonize,
             room=clean_scene,
         )
@@ -886,6 +898,8 @@ def create_app(workspace, objectcapture_worker=None):
                 depth_tolerance_mm=req.depth_tolerance_mm,
                 frame_step=req.frame_step,
                 mask_tags=req.mask_tags,
+                tag_mask_mode=req.tag_mask_mode,
+                block_size=req.block_size,
                 harmonize=req.harmonize,
             )
             return {"stem": safe, "scene_name": clean_scene, **res}
@@ -965,6 +979,7 @@ def create_app(workspace, objectcapture_worker=None):
             "metal_tsdf": mc["available"],
             "metal_device": mc.get("device"),
             "object_capture": bool(worker and worker.is_file()),
+            "texturing": evaluate_metal_texturing(),
         }
 
     @app.get("/api/transfer/status")
@@ -2141,11 +2156,18 @@ def create_app(workspace, objectcapture_worker=None):
                 update(job, stage=msg)
                 tex_base_scene = None if op_mode == "texture_only" else base_scene_dir
                 tex_base_tiles = None if op_mode == "texture_only" else base_tiles_dir
+                eff_mask_mode = normalize_tag_mask_mode(getattr(req, "tag_mask_mode", None), mask_tags=req.mask_tags)
                 scene_res = export_colored_scene(
                     tiles_dir, captures, scene_dir,
                     building=req.building, floor=req.floor, room=req.room,
                     base_scene=tex_base_scene, base_tiles=tex_base_tiles, progress=cb,
                     mode=mode, atlas_size=cfg["atlas_size"], mask_tags=req.mask_tags, harmonize=req.harmonize,
+                    tag_mask_mode=eff_mask_mode,
+                    block_size=int(getattr(req, "block_size", 256)),
+                    white_balance=bool(getattr(req, "white_balance", True)),
+                    multi_band=bool(getattr(req, "multi_band", False)),
+                    compress_ktx2=bool(getattr(req, "compress_ktx2", False)),
+                    checkpoint_dir=folder / "texture_checkpoints",
                 )
             else:
                 update(job, stage="Generating LOD GLB streaming scene")

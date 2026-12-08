@@ -175,8 +175,22 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
         <label style="flex:1">Room filter <input id="recRoom" placeholder="e.g. Press Hall"></label>
         <label style="flex:1">Region bounds (minX,minY,minZ,maxX,maxY,maxZ) <input id="recBounds" placeholder="optional 6 floats"></label>
       </div>
-      <label class="inline"><input id="recMaskTags" type="checkbox" checked> Mask AprilTags out of wall textures</label>
+      <div class="row">
+        <label style="flex:1">AprilTag masking mode <select id="recTagMaskMode">
+          <option value="prefer_clean" selected>Prefer clean (fallback allowed)</option>
+          <option value="strict_clean">Strict clean (exclude all markers &amp; report gaps)</option>
+          <option value="archival">Archival (preserve marker appearance)</option>
+        </select></label>
+        <label style="flex:1">Bake block size <select id="recBlockSize">
+          <option value="128">128 x 128</option>
+          <option value="256" selected>256 x 256</option>
+          <option value="512">512 x 512</option>
+        </select></label>
+      </div>
       <label class="inline"><input id="recHarmonize" type="checkbox" checked> Harmonize exposure across frames</label>
+      <label class="inline"><input id="recWhiteBalance" type="checkbox" checked> White balance consistency</label>
+      <label class="inline"><input id="recMultiBand" type="checkbox"> Multi-band detail preservation</label>
+      <label class="inline"><input id="recCompressKtx2" type="checkbox"> Export optional KTX2 visual texture (preserves archival PNG)</label>
       <label class="inline"><input id="recBundleAdjust" type="checkbox" checked> Submap bundle adjustment (remove ARKit drift)</label>
       <label class="inline"><input id="recWeldSeams" type="checkbox"> Weld consistent seams across adjacent tile boundaries</label>
     </div>
@@ -743,8 +757,13 @@ function gatherRecPayload(){
     colorize:appearanceMode!=='none',
     appearance_mode:appearanceMode,
     atlas_size:Number(el('recAtlasSize').value),
-    mask_tags:el('recMaskTags').checked,
+    mask_tags:el('recTagMaskMode')?.value!=='archival',
+    tag_mask_mode:el('recTagMaskMode')?.value||'prefer_clean',
+    block_size:Number(el('recBlockSize')?.value||256),
     harmonize:el('recHarmonize').checked,
+    white_balance:!!el('recWhiteBalance')?.checked,
+    multi_band:!!el('recMultiBand')?.checked,
+    compress_ktx2:!!el('recCompressKtx2')?.checked,
     bundle_adjust:el('recBundleAdjust').checked,
     weld_seams:!!el('recWeldSeams')?.checked,
     tsdf_backend:el('recBackend').value,
