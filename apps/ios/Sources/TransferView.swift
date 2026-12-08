@@ -16,6 +16,7 @@ private struct OfferReply: Decodable {
     let session_id: String
     let published: Bool
     let missing: [String]
+    let partial: [String: Int]?
 }
 private struct PublishReply: Decodable {
     let session_id: String
@@ -83,6 +84,8 @@ private enum CaptureTransfer {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 90
         config.timeoutIntervalForResource = 600
+        config.waitsForConnectivity = true
+        config.allowsExpensiveNetworkAccess = true
         config.httpShouldSetCookies = false
         let delegate = ReceiverSessionDelegate(expectedHost: host, pinnedCADER: pinnedCADER)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -114,15 +117,27 @@ private enum CaptureTransfer {
         guard missing.count == reply.missing.count, missing.isSubset(of: Set(files.keys)) else {
             throw TransferError.message("Invalid receiver file list")
         }
+        let partialOffsets = reply.partial ?? [:]
         let total = offer.files.reduce(0) { $0 + Int64($1.size) }
         var sent = offer.files.filter { !missing.contains($0.path) }.reduce(0) { $0 + Int64($1.size) }
         for name in reply.missing {
             try Task.checkCancellation()
             guard let file = files[name] else { throw TransferError.message("Unknown file") }
-            await progress("Sending " + name, Double(sent)/Double(max(total,1)))
+            let offset = max(0, min(partialOffsets[name] ?? 0, file.size))
+            await progress("Sending " + name + (offset > 0 ? " (resume @ \(offset) B)" : ""), Double(sent)/Double(max(total,1)))
             var r = request("v1/session/" + offer.session_id + "/file/" + name, method: "PUT")
             r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            let (data, response) = try await session.upload(for: r, fromFile: root.appendingPathComponent(name))
+            let fileURL = root.appendingPathComponent(name)
+            let (data, response): (Data, URLResponse)
+            if offset > 0, let fh = try? FileHandle(forReadingFrom: fileURL) {
+                defer { try? fh.close() }
+                try fh.seek(toOffset: UInt64(offset))
+                let rem = fh.readDataToEndOfFile()
+                r.setValue(String(offset), forHTTPHeaderField: "X-ScanMerge-Offset")
+                (data, response) = try await session.upload(for: r, from: rem)
+            } else {
+                (data, response) = try await session.upload(for: r, fromFile: fileURL)
+            }
             try check(response)
             guard try JSONDecoder().decode(FileReply.self, from: data).verified else {
                 throw TransferError.message("File not verified")
@@ -317,6 +332,7 @@ final class AutoTransferManager: ObservableObject {
     }
     @Published private(set) var discoveredMacs: [DiscoveredMac] = []
     @Published private(set) var folders: [URL] = []
+    @Published private(set) var incompleteFolders: [(url: URL, reason: String)] = []
     @Published private(set) var uploadedSessionIDs: Set<String>
     @Published var selected: URL?
     @Published private(set) var isSyncing = false
@@ -446,13 +462,23 @@ final class AutoTransferManager: ObservableObject {
         do {
             let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: false)
-            folders = try FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey])
-                .filter { p in
-                    guard p.pathExtension == "scanmerge",
-                          let data = try? Data(contentsOf: p.appendingPathComponent("manifest.json")),
-                          let m = try? JSONDecoder().decode(TransferManifest.self, from: data) else { return false }
-                    return m.state == "complete"
-                }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let allScanDirs = try FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey])
+                .filter { $0.pathExtension == "scanmerge" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            var completeList: [URL] = []
+            var incompleteList: [(url: URL, reason: String)] = []
+            for p in allScanDirs {
+                switch CapturePackageValidator.inspect(packageURL: p) {
+                case .valid:
+                    completeList.append(p)
+                case .incomplete(let reason):
+                    incompleteList.append((p, reason))
+                case .duplicate:
+                    completeList.append(p)
+                }
+            }
+            folders = completeList
+            incompleteFolders = incompleteList
             if let current = selected, !folders.contains(current) { selected = nil }
             if selected == nil { selected = pendingFolders.first ?? folders.first }
         } catch {
@@ -501,7 +527,11 @@ final class AutoTransferManager: ObservableObject {
         lastError = nil
         fraction = 0
         syncTask = Task {
+            let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "ScanMerge3DTransfer") {
+                self.syncTask?.cancel()
+            }
             defer {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
                 self.isSyncing = false
                 self.syncTask = nil
             }
@@ -509,26 +539,39 @@ final class AutoTransferManager: ObservableObject {
                 if Task.isCancelled { break }
                 let shortName = self.labelForFolder(root)
                 let sessionID = self.sessionIdentifier(for: root)
-                do {
-                    try await CaptureTransfer.send(root: root, endpoint: address, token: secret,
-                                                   pinnedCADER: self.pinnedCACertDER) { text, value in
-                        await MainActor.run {
-                            self.status = "[\(index + 1)/\(queue.count)] \(shortName): \(text)"
-                            self.fraction = value
+                var attempt = 0
+                var succeeded = false
+                while !Task.isCancelled && !succeeded {
+                    do {
+                        try await CaptureTransfer.send(root: root, endpoint: address, token: secret,
+                                                       pinnedCADER: self.pinnedCACertDER) { text, value in
+                            await MainActor.run {
+                                self.status = "[\(index + 1)/\(queue.count)] \(shortName): \(text)"
+                                self.fraction = value
+                            }
                         }
-                    }
-                    self.markUploaded(sessionID)
-                    self.status = "Verified on Mac ✓ (\(shortName))"
-                } catch {
-                    if Task.isCancelled {
-                        self.status = "Cancelled; resume later"
-                    } else {
+                        self.markUploaded(sessionID)
+                        self.status = "Verified on Mac ✓ (\(shortName))"
+                        succeeded = true
+                    } catch {
+                        if Task.isCancelled {
+                            self.status = "Cancelled; resume later"
+                            break
+                        }
+                        if attempt < TransferRetryPolicy.defaultMaxRetries && TransferRetryPolicy.shouldRetry(error: error) {
+                            let delay = TransferRetryPolicy.delaySeconds(attempt: attempt)
+                            attempt += 1
+                            self.status = "[\(index + 1)/\(queue.count)] \(shortName): retrying in \(Int(delay))s (attempt \(attempt))..."
+                            try? await Task.sleep(for: .seconds(delay))
+                            continue
+                        }
                         let desc = error.localizedDescription
                         self.lastError = desc
                         self.status = "Sync paused: \(desc)"
+                        break
                     }
-                    break
                 }
+                if !succeeded { break }
             }
         }
     }

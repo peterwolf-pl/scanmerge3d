@@ -174,6 +174,8 @@ final class StudioBackendClient: ObservableObject {
     @Published var draftMeasurementLabel: String = ""
     @Published var draftMeasurementRef: String = ""
     @Published var draftMeasurementObs: String = ""
+    @Published var watchedImportDirs: [String] = []
+    @Published var lastImportReport: String = ""
     @Published var statusMessage: String = ""
 
     private let baseURL = URL(string: "http://127.0.0.1:8765")!
@@ -342,6 +344,45 @@ final class StudioBackendClient: ObservableObject {
             validationReport = try JSONDecoder().decode(ValidationReportSummary.self, from: data)
         } catch {
             statusMessage = error.localizedDescription
+        }
+    }
+
+    func batchImportCaptures(urls: [URL]) async {
+        let paths = urls.map { $0.path }
+        guard !paths.isEmpty else { return }
+        do {
+            let data = try await postJSON("api/imports/batch", body: ["paths": paths])
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let imp = (obj["imported"] as? [Any])?.count ?? 0
+                let dup = (obj["duplicates"] as? [Any])?.count ?? 0
+                let inc = (obj["incomplete"] as? [Any])?.count ?? 0
+                let err = (obj["errors"] as? [Any])?.count ?? 0
+                lastImportReport = "Batch import: \(imp) imported, \(dup) duplicates, \(inc) incomplete, \(err) errors."
+            }
+            await refreshWorkspaceCatalog()
+        } catch {
+            lastImportReport = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshWatchedImportDirs() async {
+        struct Reply: Decodable { let watched_dirs: [String] }
+        if let rep: Reply = try? await getJSON("api/imports/watched") {
+            watchedImportDirs = rep.watched_dirs
+        }
+    }
+
+    func scanWatchedImportDirs() async {
+        do {
+            let data = try await postJSON("api/imports/scan")
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let imp = (obj["imported"] as? [Any])?.count ?? 0
+                let scanned = obj["candidates_scanned"] as? Int ?? 0
+                lastImportReport = "Watched scan (\(scanned) candidates): \(imp) imported."
+            }
+            await refreshWorkspaceCatalog()
+        } catch {
+            lastImportReport = error.localizedDescription
         }
     }
 

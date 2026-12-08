@@ -41,6 +41,7 @@ from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
 from .cad_registration import build_cad_visual_comparison, register_cad_to_scan
+from .capture_import import CaptureImportManager
 from .diagnostics import collect_system_diagnostics
 from .floorplan import (
     align_rooms_by_door,
@@ -389,6 +390,7 @@ def create_app(workspace, objectcapture_worker=None):
     validation_db = ValidationWorkspace(root / "validation_measurements.json")
     hierarchy_db = MuseumHierarchyStore(root)
     inventory_adapter = ReadOnlyInventoryAdapter(store_path=root / "inventory_adapter.json")
+    import_manager = CaptureImportManager(root)
 
     def _sync_create_job(job_id: str, *, kind: str, payload: dict | None = None, **extra):
         rec = job_store.create_job(job_id, kind=kind, state=extra.get("state", "queued"), stage=extra.get("stage", "Queued"), payload=payload, meta=extra)
@@ -2719,6 +2721,38 @@ def create_app(workspace, objectcapture_worker=None):
             )
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc))
+
+    @app.post("/api/imports/inspect")
+    def inspect_import_paths(body: dict):
+        paths = body.get("paths") or []
+        if not isinstance(paths, list):
+            raise HTTPException(400, "paths must be a list")
+        return {"results": import_manager.inspect_paths(paths)}
+
+    @app.post("/api/imports/batch")
+    def batch_import_paths(body: dict):
+        paths = body.get("paths") or []
+        if not isinstance(paths, list) or not paths:
+            raise HTTPException(400, "Provide a non-empty list of capture paths")
+        return import_manager.batch_import(paths)
+
+    @app.get("/api/imports/watched")
+    def list_watched_import_dirs():
+        return {"watched_dirs": import_manager.list_watched_dirs()}
+
+    @app.post("/api/imports/watched")
+    def set_watched_import_dirs(body: dict):
+        dirs = body.get("watched_dirs")
+        if not isinstance(dirs, list):
+            raise HTTPException(400, "watched_dirs must be a list")
+        try:
+            return {"watched_dirs": import_manager.set_watched_dirs(dirs)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/imports/scan")
+    def scan_watched_imports():
+        return import_manager.scan_watched_directories()
 
     @app.get("/api/diagnostics")
     def studio_diagnostics():

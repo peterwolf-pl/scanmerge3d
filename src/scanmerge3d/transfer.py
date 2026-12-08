@@ -115,7 +115,7 @@ def create_app(workspace,token):
 
     @app.get("/v1/health")
     def health():
-        return {"ok": True, "service": "scanmerge3d-transfer"}
+        return {"ok": True, "service": "scanmerge3d-transfer", "resumable_chunks": True}
 
     @app.get("/v1/sessions", dependencies=[Depends(auth)])
     def list_sessions():
@@ -123,6 +123,33 @@ def create_app(workspace,token):
             p.stem for p in captures.glob("*.scanmerge") if p.is_dir() and not p.is_symlink()
         )
         return {"sessions": names}
+
+    @app.get("/v1/status", dependencies=[Depends(auth)])
+    def receiver_status():
+        published_sessions = sorted(
+            p.stem for p in captures.glob("*.scanmerge") if p.is_dir() and not p.is_symlink()
+        )
+        pending = []
+        for st_dir in sorted(staging.iterdir()):
+            if not st_dir.is_dir():
+                continue
+            offer_file = st_dir / "offer.json"
+            if not offer_file.is_file():
+                continue
+            try:
+                entries = json.loads(offer_file.read_text())
+                payload = st_dir / "payload"
+                verified_bytes = sum(s["size"] for n, s in entries.items() if verified(payload / n, s))
+                total_bytes = sum(s["size"] for s in entries.values())
+                pending.append({
+                    "session_id": st_dir.name,
+                    "files_total": len(entries),
+                    "verified_bytes": int(verified_bytes),
+                    "total_bytes": int(total_bytes),
+                })
+            except (OSError, ValueError):
+                continue
+        return {"published_sessions": published_sessions, "pending_staging": pending}
 
     @app.post("/v1/offer",dependencies=[Depends(auth)])
     def begin(offer: Offer):
@@ -146,38 +173,66 @@ def create_app(workspace,token):
                 temp.write_text(json.dumps(entries,sort_keys=True))
                 os.replace(temp,index)
             payload=stage/"payload"; payload.mkdir(exist_ok=True)
-            missing=[name for name,spec in entries.items() if not verified(payload/name,spec)]
-            return {"session_id":ident,"published":False,"missing":missing}
+            missing=[]
+            partial={}
+            for name,spec in entries.items():
+                if not verified(payload/name,spec):
+                    missing.append(name)
+                    part_file = payload / (name + ".part")
+                    if part_file.is_file() and not part_file.is_symlink():
+                        psz = part_file.stat().st_size
+                        if 0 < psz < spec["size"]:
+                            partial[name] = int(psz)
+            return {"session_id":ident,"published":False,"missing":missing,"partial":partial}
 
     @app.put("/v1/session/{session_id}/file/{name:path}",dependencies=[Depends(auth)])
     async def upload(session_id: str,name: str,request: Request):
         ident=canonical_id(session_id)
+        offset_hdr = request.headers.get("x-scanmerge-offset")
+        resume_offset = int(offset_hdr) if offset_hdr and offset_hdr.isdigit() else 0
         with lock:
             stage,entries=load(ident)
             if name not in entries:
                 raise HTTPException(404,"File not in offer")
             spec=entries[name]
             target=stage/"payload"/name
+            part_target=stage/"payload"/(name+".part")
             if verified(target,spec):
-                return {"verified":True}
+                part_target.unlink(missing_ok=True)
+                return {"verified":True, "resumed_from": 0}
             target.parent.mkdir(parents=True,exist_ok=True)
-            temporary=stage/(".file-"+uuid4().hex)
-        size=0; sha=hashlib.sha256()
+            if resume_offset > 0:
+                if not part_target.is_file() or part_target.stat().st_size != resume_offset:
+                    raise HTTPException(409, "Partial file offset mismatch")
+                temporary = part_target
+            else:
+                part_target.unlink(missing_ok=True)
+                temporary = stage / (".file-" + uuid4().hex)
+        mode = "ab" if resume_offset > 0 else "xb"
+        size = resume_offset
+        incomplete_exit = True
         try:
-            with temporary.open("xb") as f:
+            with temporary.open(mode) as f:
                 async for chunk in request.stream():
-                    size+=len(chunk)
-                    if size>spec["size"]:
+                    size += len(chunk)
+                    if size > spec["size"]:
                         raise HTTPException(413,"File exceeds declared size")
-                    sha.update(chunk);f.write(chunk)
-            if size!=spec["size"] or not hmac.compare_digest(sha.hexdigest(),spec["sha256"]):
+                    f.write(chunk)
+            if size < spec["size"] and resume_offset >= 0 and request.headers.get("x-scanmerge-allow-partial") == "1":
+                if temporary != part_target:
+                    os.replace(temporary, part_target)
+                incomplete_exit = False
+                return {"verified": False, "partial_bytes": int(size)}
+            if size != spec["size"] or not hmac.compare_digest(digest_file(temporary), spec["sha256"]):
                 raise HTTPException(422,"File integrity mismatch")
             with lock:
                 load(ident)
                 os.replace(temporary,target)
-            return {"verified":True}
+            incomplete_exit = False
+            return {"verified":True, "resumed_from": resume_offset}
         finally:
-            temporary.unlink(missing_ok=True)
+            if incomplete_exit and temporary != part_target:
+                temporary.unlink(missing_ok=True)
 
     @app.post("/v1/session/{session_id}/publish",dependencies=[Depends(auth)])
     def publish(session_id: str):

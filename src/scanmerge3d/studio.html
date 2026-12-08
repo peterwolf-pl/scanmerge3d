@@ -42,8 +42,14 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <p>Copy complete <code>.scanmerge</code> folders into the workspace captures directory, or transfer via iPhone. Click <strong>Preview 3D</strong> to view any LiDAR scan immediately.</p>
   <div class="row">
     <button id="refresh">Refresh sessions</button>
+    <input id="batchImportPaths" placeholder="Batch / drop capture folder path(s), comma-separated" style="flex:1;min-width:260px">
+    <button id="batchImportBtn" type="button">Import captures</button>
+    <input id="watchedDirsInput" placeholder="Watched import folder(s)" style="width:220px">
+    <button id="watchedSaveBtn" type="button">Watch dir</button>
+    <button id="watchedScanBtn" type="button">Scan watched</button>
     <small id="lanTransferBadge">LAN auto-transfer: checking…</small>
   </div>
+  <pre id="importReportOut" style="display:none"></pre>
   <table>
     <thead><tr><th>Session</th><th>Frames</th><th>Native tags</th><th>State</th><th>Actions</th></tr></thead>
     <tbody id="rows"></tbody>
@@ -1202,6 +1208,30 @@ if(el('invLookupBtn'))el('invLookupBtn').onclick=async()=>{
     if(!iid)throw Error('Enter inventory ID');
     el('invOut').textContent=JSON.stringify(await request('/api/inventory/lookup/'+encodeURIComponent(iid)),null,2);
   }catch(e){el('invOut').textContent=e.message;}
+};
+
+if(el('batchImportBtn'))el('batchImportBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    const paths=(el('batchImportPaths').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+    const res=await request('/api/imports/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths})});
+    out.textContent=JSON.stringify(res,null,2);
+    await refresh();
+  }catch(e){out.textContent=e.message;}
+};
+if(el('watchedSaveBtn'))el('watchedSaveBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    const watched_dirs=(el('watchedDirsInput').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+    out.textContent=JSON.stringify(await request('/api/imports/watched',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({watched_dirs})}),null,2);
+  }catch(e){out.textContent=e.message;}
+};
+if(el('watchedScanBtn'))el('watchedScanBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    out.textContent=JSON.stringify(await request('/api/imports/scan',{method:'POST'}),null,2);
+    await refresh();
+  }catch(e){out.textContent=e.message;}
 };
 
 refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();hierRefresh();refreshTransferStatus();

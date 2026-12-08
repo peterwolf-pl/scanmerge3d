@@ -582,3 +582,27 @@ precondition(completionRep.readyMarkersCount == 1 && completionRep.weakMarkerIDs
 precondition(completionRep.trackingInterruptionsCount == 1 && completionRep.savedFramesCount == 120)
 precondition(completionRep.sessionStorageMiB > 41.9 && !completionRep.missingSurfaceRegions.isEmpty)
 print("Phase 4 checks passed: spatial coverage (5 colors/7 metrics), all 10 NBV actions & completion report")
+
+// Phase 10: Transfer exponential backoff, TLS non-retry, and package validator checks
+precondition(TransferRetryPolicy.delaySeconds(attempt: 0) == 1.5)
+precondition(TransferRetryPolicy.delaySeconds(attempt: 2) == 6.0)
+precondition(TransferRetryPolicy.delaySeconds(attempt: 8) == 30.0)
+precondition(!TransferRetryPolicy.shouldRetry(statusCode: 401))
+precondition(!TransferRetryPolicy.shouldRetry(statusCode: 422))
+precondition(TransferRetryPolicy.shouldRetry(statusCode: 503))
+precondition(!TransferRetryPolicy.shouldRetry(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
+precondition(TransferRetryPolicy.shouldRetry(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)))
+
+let tmpPkg = FileManager.default.temporaryDirectory.appendingPathComponent("pkg-\(UUID().uuidString).scanmerge")
+try? FileManager.default.createDirectory(at: tmpPkg, withIntermediateDirectories: true)
+precondition({
+    if case .incomplete = CapturePackageValidator.inspect(packageURL: tmpPkg) { return true }
+    return false
+}())
+let validUUID = UUID().uuidString.lowercased()
+let validManifest = "{\"session_id\":\"\(validUUID)\",\"state\":\"complete\",\"frame_count\":4}"
+try? validManifest.data(using: .utf8)?.write(to: tmpPkg.appendingPathComponent("manifest.json"))
+precondition(CapturePackageValidator.inspect(packageURL: tmpPkg) == .valid(sessionID: validUUID, frameCount: 4))
+precondition(CapturePackageValidator.inspect(packageURL: tmpPkg, knownSessionIDs: [validUUID]) == .duplicate(sessionID: validUUID))
+try? FileManager.default.removeItem(at: tmpPkg)
+print("Phase 10 checks passed: exponential backoff, strict TLS guard & package validator")

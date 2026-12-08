@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum StudioSection: String, CaseIterable, Identifiable {
     case projects = "Projects"
@@ -58,12 +59,30 @@ struct ProjectsSectionView: View {
 struct CapturesSectionView: View {
     @ObservedObject var client: StudioBackendClient
 
+    private func pickFoldersAndImport() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            Task { await client.batchImportCaptures(urls: panel.urls) }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Captures & Preflight Inspection").font(.title3.bold())
+                Text("Captures & Verified Import").font(.title3.bold())
                 Spacer()
+                Button("Import Folders...") { pickFoldersAndImport() }
+                Button("Scan Watched Dirs") { Task { await client.scanWatchedImportDirs() } }
                 Button("Refresh Captures") { Task { await client.refreshWorkspaceCatalog() } }
+            }
+            Text("Drag & drop .scanmerge capture folders here for SHA-256 verified batch ingestion (duplicates and incomplete captures are detected automatically).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if !client.lastImportReport.isEmpty {
+                Text(client.lastImportReport).font(.caption.bold()).foregroundStyle(.green)
             }
             List(client.scans) { scan in
                 VStack(alignment: .leading, spacing: 4) {
@@ -86,11 +105,31 @@ struct CapturesSectionView: View {
                 }
                 .padding(.vertical, 4)
             }
+            .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                var urls: [URL] = []
+                let group = DispatchGroup()
+                for item in providers {
+                    group.enter()
+                    item.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { raw, _ in
+                        if let data = raw as? Data, let u = URL(dataRepresentation: data, relativeTo: nil) {
+                            urls.append(u)
+                        }
+                        group.leave()
+                    }
+                }
+                group.notify(queue: .main) {
+                    Task { await client.batchImportCaptures(urls: urls) }
+                }
+                return true
+            }
             RawCapturePreviewView()
-                .frame(maxHeight: 340)
+                .frame(maxHeight: 320)
         }
         .padding()
-        .task { await client.refreshWorkspaceCatalog() }
+        .task {
+            await client.refreshWorkspaceCatalog()
+            await client.refreshWatchedImportDirs()
+        }
     }
 }
 
