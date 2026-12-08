@@ -352,6 +352,30 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <pre id="valReportOut">Generate a validation report to inspect MAE, RMSE, median, max, P95, and systematic bias.</pre>
 </section>
 
+<section>
+  <h2>Museum hierarchy, selective streaming &amp; read-only inventory (Phase 9)</h2>
+  <p>Manage hierarchical museum records (Project &rarr; Building &rarr; Floor &rarr; Room &rarr; Objects) with selective lazy streaming and an optional read-only inventory adapter (disabled by default; never mutates <code>baza.mkal.pl</code>).</p>
+  <div class="row">
+    <button id="hierRefreshBtn" type="button">Refresh hierarchy index</button>
+    <button id="hierStreamBtn" type="button">Stream visible rooms &amp; layers</button>
+    <label>Building UUID <input id="hierBuildingUuid" placeholder="(all visible)" style="width:170px"></label>
+    <label>Room UUID <input id="hierRoomUuid" placeholder="(all visible)" style="width:170px"></label>
+  </div>
+  <pre id="hierOut">Click "Refresh hierarchy index" to inspect museum buildings, floors, and room manifests without loading full geometry.</pre>
+  <div class="row" style="margin-top:6px">
+    <label>baza.mkal.pl mode <select id="invMode">
+      <option value="disabled" selected>Disabled (default)</option>
+      <option value="local_snapshot">Local JSON snapshot (offline read-only)</option>
+      <option value="http_configured">Configured HTTPS template (read-only GET)</option>
+    </select></label>
+    <label>Snapshot / URL template <input id="invSource" placeholder="/path/snapshot.json or https://baza.mkal.pl/.../{inventory_id}" style="width:300px"></label>
+    <button id="invSaveBtn" type="button">Save inventory config</button>
+    <input id="invLookupId" placeholder="Inventory ID" style="width:130px">
+    <button id="invLookupBtn" type="button">Lookup (read-only)</button>
+  </div>
+  <pre id="invOut">Inventory adapter is disabled by default.</pre>
+</section>
+
 <div class="grid2">
 <section>
   <h2>High-resolution object reconstruction</h2>
@@ -1140,6 +1164,46 @@ if(el('valReportBtn'))el('valReportBtn').onclick=async()=>{
   }catch(e){el('valReportOut').textContent=e.message;}
 };
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();refreshTransferStatus();
+async function hierRefresh(){
+  try{
+    const idx=await request('/api/hierarchy');
+    if(el('hierOut'))el('hierOut').textContent=JSON.stringify(idx,null,2);
+    const inv=await request('/api/inventory/config');
+    if(el('invMode'))el('invMode').value=inv.mode||'disabled';
+    if(el('invOut'))el('invOut').textContent=JSON.stringify(inv,null,2);
+  }catch(_){}
+}
+if(el('hierRefreshBtn'))el('hierRefreshBtn').onclick=hierRefresh;
+if(el('hierStreamBtn'))el('hierStreamBtn').onclick=async()=>{
+  try{
+    const res=await request('/api/hierarchy/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      building_uuid:el('hierBuildingUuid')?.value.trim()||null,
+      room_uuid:el('hierRoomUuid')?.value.trim()||null,
+      visible_only:true,
+    })});
+    el('hierOut').textContent=JSON.stringify(res,null,2);
+  }catch(e){el('hierOut').textContent=e.message;}
+};
+if(el('invSaveBtn'))el('invSaveBtn').onclick=async()=>{
+  try{
+    const mode=el('invMode').value, src=el('invSource').value.trim();
+    const res=await request('/api/inventory/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      enabled:mode!=='disabled',
+      mode,
+      snapshot_path:mode==='local_snapshot'?src:null,
+      http_url_template:mode==='http_configured'?src:null,
+    })});
+    el('invOut').textContent=JSON.stringify(res,null,2);
+  }catch(e){el('invOut').textContent=e.message;}
+};
+if(el('invLookupBtn'))el('invLookupBtn').onclick=async()=>{
+  try{
+    const iid=el('invLookupId').value.trim();
+    if(!iid)throw Error('Enter inventory ID');
+    el('invOut').textContent=JSON.stringify(await request('/api/inventory/lookup/'+encodeURIComponent(iid)),null,2);
+  }catch(e){el('invOut').textContent=e.message;}
+};
+
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();hierRefresh();refreshTransferStatus();
 setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();}},4000);
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

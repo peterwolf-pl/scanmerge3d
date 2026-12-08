@@ -25,3 +25,9 @@ python -m scanmerge3d.compose ~/ScanMergeWorkspace ~/ScanMergeWorkspace/tiles/wo
 ```
 
 Output contains composition.json, derivative room/*.ply and copies of selected self-contained model assets under objects/. Each object retains its actual object-to-reference similarity transform and checkpoint residual. Consumers must apply that matrix to the asset's full model coordinates. USDZ and GLB are copied as-is, not converted, and the room derivative is not a single combined mesh. Original data is never rewritten. The composed scene deliberately does not appear in the existing room-only GLB streaming viewer until object rendering is supported; otherwise masked room surfaces would disappear without their replacements. No direct visual editing, texture projection or OGC export in this module.
+
+## Hybrid 4-Layer Composition & Coexistence Modes (Phase 9.1)
+
+`src/scanmerge3d/museum_hierarchy.py` (`compose_hybrid_room_scene`, `POST /api/compose/hybrid`) supports four distinct reconstruction layers—`building_context` (LiDAR/RoomPlan), `room_geometry` (TSDF/UV), `machine_assets` (Object Capture), and `mechanical_details` (close-range photogrammetry)—and explicit `coexistence_mode`:
+- `coexist`: preserves lower-resolution room geometry alongside overlaid high-resolution machine models (`0` triangles deleted).
+- `replace`: masks room triangles inside reviewed machine bounds in the derivative scene while preserving the original unmasked `base_scene` and placement data intact on disk.

@@ -26,10 +26,12 @@ from .compose_scene import compose_streaming_scene
 from .estimator import estimate_reconstruction_workload
 from .fusion_metal import find_objectcapture_worker, metal_capability
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
+from .inventory_baza import ReadOnlyInventoryAdapter
 from .job_store import JobCancelledError, JobPausedError, PersistentJobStore
 from .layout import frame_directories
 from .lod import export_lod
 from .marker_network import build_connectivity_graph
+from .museum_hierarchy import MuseumHierarchyStore, compose_hybrid_room_scene
 from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
 from .network import register_network
@@ -201,6 +203,73 @@ class ComposeSceneRequest(BaseModel):
     scene_name: str
     objects: list[ComposeObjectItem]
     review_note: str
+    coexistence_mode: Literal["replace", "coexist"] = "replace"
+    building_context: dict | None = None
+    mechanical_details: list[dict] = []
+
+
+class HierarchyBuildingRequest(BaseModel):
+    name: str
+    building_uuid: str | None = None
+    metric_reference: str = "ARKit/Total-Station metric reference, Y up"
+    local_origin_m: list[float] | None = None
+    T_project_building: list | None = None
+    visible: bool = True
+
+
+class HierarchyFloorRequest(BaseModel):
+    building_uuid: str
+    name: str
+    floor_uuid: str | None = None
+    elevation_m: float = 0.0
+    local_origin_m: list[float] | None = None
+    T_building_floor: list | None = None
+    visible: bool = True
+
+
+class HierarchyRoomRequest(BaseModel):
+    building_uuid: str
+    floor_uuid: str
+    name: str
+    room_uuid: str | None = None
+    local_origin_m: list[float] | None = None
+    T_floor_room: list | None = None
+    bounds_m: list[list[float]] | None = None
+    visible: bool = True
+
+
+class HierarchyObjectRequest(BaseModel):
+    room_uuid: str
+    object_id: str
+    object_uuid: str | None = None
+    coexistence_mode: Literal["replace", "coexist"] = "coexist"
+    local_origin_m: list[float] | None = None
+    T_room_object: list | None = None
+    visible: bool = True
+    object_version: dict | None = None
+    photogrammetry: dict | None = None
+    textures: dict | None = None
+    detail_version: dict | None = None
+    inventory_id: str | None = None
+    inventory_metadata: dict | None = None
+
+
+class HierarchyVisibilityRequest(BaseModel):
+    visible: bool
+    building_uuid: str | None = None
+    floor_uuid: str | None = None
+    room_uuid: str | None = None
+    object_uuid: str | None = None
+
+
+class HierarchyStreamRequest(BaseModel):
+    building_uuid: str | None = None
+    floor_uuid: str | None = None
+    room_uuid: str | None = None
+    object_uuids: list[str] | None = None
+    layers: list[str] | None = None
+    bounds_m: list[float] | None = None
+    visible_only: bool = True
 
 class MarkerInput(BaseModel):
     tag_id: int
@@ -318,6 +387,8 @@ def create_app(workspace, objectcapture_worker=None):
     job_events = {}
     registry_db = Registry(root / "markers.sqlite3")
     validation_db = ValidationWorkspace(root / "validation_measurements.json")
+    hierarchy_db = MuseumHierarchyStore(root)
+    inventory_adapter = ReadOnlyInventoryAdapter(store_path=root / "inventory_adapter.json")
 
     def _sync_create_job(job_id: str, *, kind: str, payload: dict | None = None, **extra):
         rec = job_store.create_job(job_id, kind=kind, state=extra.get("state", "queued"), stage=extra.get("stage", "Queued"), payload=payload, meta=extra)
@@ -2443,6 +2514,164 @@ def create_app(workspace, objectcapture_worker=None):
                 roomplan_model=rp_model,
                 reconstruction_scene=rec_scene,
             )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/hierarchy")
+    def get_hierarchy_index():
+        return hierarchy_db.get_index()
+
+    @app.post("/api/hierarchy/building")
+    def add_hierarchy_building(req: HierarchyBuildingRequest):
+        try:
+            return hierarchy_db.add_building(
+                req.name,
+                building_uuid=req.building_uuid,
+                metric_reference=req.metric_reference,
+                local_origin_m=req.local_origin_m,
+                T_project_building=req.T_project_building,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/floor")
+    def add_hierarchy_floor(req: HierarchyFloorRequest):
+        try:
+            return hierarchy_db.add_floor(
+                req.building_uuid,
+                req.name,
+                floor_uuid=req.floor_uuid,
+                elevation_m=req.elevation_m,
+                local_origin_m=req.local_origin_m,
+                T_building_floor=req.T_building_floor,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/room")
+    def add_hierarchy_room(req: HierarchyRoomRequest):
+        try:
+            return hierarchy_db.add_room(
+                req.building_uuid,
+                req.floor_uuid,
+                req.name,
+                room_uuid=req.room_uuid,
+                local_origin_m=req.local_origin_m,
+                T_floor_room=req.T_floor_room,
+                bounds_m=req.bounds_m,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/room/{room_uuid}/attach")
+    def attach_hierarchy_room_content(room_uuid: str, body: dict):
+        try:
+            return hierarchy_db.attach_room_content(
+                room_uuid,
+                capture_sessions=body.get("capture_sessions"),
+                reference_markers=body.get("reference_markers"),
+                room_geometry_version=body.get("room_geometry_version"),
+                architectural_element_version=body.get("architectural_element_version"),
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/object")
+    def add_hierarchy_object(req: HierarchyObjectRequest):
+        try:
+            inv_meta = req.inventory_metadata
+            if inv_meta is None and req.inventory_id:
+                inv_meta = inventory_adapter.lookup(req.inventory_id)
+            return hierarchy_db.add_or_update_object(
+                req.room_uuid,
+                req.object_id,
+                object_uuid=req.object_uuid,
+                coexistence_mode=req.coexistence_mode,
+                local_origin_m=req.local_origin_m,
+                T_room_object=req.T_room_object,
+                visible=req.visible,
+                object_version=req.object_version,
+                photogrammetry=req.photogrammetry,
+                textures=req.textures,
+                detail_version=req.detail_version,
+                inventory_metadata=inv_meta,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        except (ValueError, KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/visibility")
+    def set_hierarchy_visibility(req: HierarchyVisibilityRequest):
+        try:
+            return hierarchy_db.set_visibility(
+                visible=req.visible,
+                building_uuid=req.building_uuid,
+                floor_uuid=req.floor_uuid,
+                room_uuid=req.room_uuid,
+                object_uuid=req.object_uuid,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/stream")
+    def stream_hierarchy_scene(req: HierarchyStreamRequest):
+        try:
+            return hierarchy_db.stream_selective(
+                building_uuid=req.building_uuid,
+                floor_uuid=req.floor_uuid,
+                room_uuid=req.room_uuid,
+                object_uuids=req.object_uuids,
+                layers=req.layers,
+                bounds_m=req.bounds_m,
+                visible_only=req.visible_only,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/compose/hybrid")
+    def compose_hybrid_route(req: ComposeSceneRequest):
+        if not SCENE_NAME.fullmatch(req.base_scene) or not SCENE_NAME.fullmatch(req.scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        base_dir = root / "scenes" / req.base_scene
+        out_dir = root / "scenes" / req.scene_name
+        if not (base_dir / "scene.json").is_file():
+            raise HTTPException(404, "Base scene not found")
+        try:
+            spec = req.model_dump()
+            res = compose_hybrid_room_scene(root, base_dir, spec, out_dir, coexistence_mode=req.coexistence_mode)
+        except (ValueError, KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        return {
+            "scene_name": req.scene_name,
+            "coexistence_mode": res["coexistence_mode"],
+            "tiles": len(res["tiles"]),
+            "objects": len(res.get("objects", [])),
+            "hybrid_layers": res.get("hybrid_layers"),
+        }
+
+    @app.get("/api/inventory/config")
+    def get_inventory_config():
+        return inventory_adapter.get_status()
+
+    @app.post("/api/inventory/config")
+    def update_inventory_config(body: dict):
+        try:
+            return inventory_adapter.configure(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/inventory/lookup/{inventory_id}")
+    def lookup_inventory_item(inventory_id: str):
+        try:
+            return inventory_adapter.lookup(inventory_id)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
         except (ValueError, OSError) as exc:
             raise HTTPException(400, str(exc))
 
