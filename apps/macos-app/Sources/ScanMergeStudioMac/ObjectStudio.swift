@@ -83,6 +83,7 @@ final class ObjectStudioModel: ObservableObject {
                 switch job.state {
                 case "complete": return try job.completedModel(workspace: catalog.workspace)
                 case "failed": throw ObjectIssue(job.worker_error ?? job.error ?? "Object Capture failed")
+                case "cancelled", "paused": throw ObjectIssue(job.error ?? job.stage)
                 case "queued", "running": try await Task.sleep(for: .seconds(1))
                 default: throw ObjectIssue("Unexpected job state: " + job.state)
                 }

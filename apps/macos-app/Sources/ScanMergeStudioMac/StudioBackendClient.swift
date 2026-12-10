@@ -241,6 +241,14 @@ final class StudioBackendClient: ObservableObject {
         return data
     }
 
+    func refreshJobsOnly() async {
+        do {
+            jobs = try await getJSON("api/jobs")
+        } catch {
+            // Keep UI responsive while backend starts up or is offline.
+        }
+    }
+
     func refreshDiagnosticsAndJobs() async {
         do {
             async let d: DiagnosticsPayload = getJSON("api/diagnostics")
@@ -289,6 +297,16 @@ final class StudioBackendClient: ObservableObject {
     func cancelJob(_ jobID: String) async {
         do {
             _ = try await postJSON("api/jobs/\(jobID)/cancel")
+            await refreshDiagnosticsAndJobs()
+            await loadLogs(jobID: jobID)
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func killJob(_ jobID: String) async {
+        do {
+            _ = try await postJSON("api/jobs/\(jobID)/kill")
             await refreshDiagnosticsAndJobs()
             await loadLogs(jobID: jobID)
         } catch {

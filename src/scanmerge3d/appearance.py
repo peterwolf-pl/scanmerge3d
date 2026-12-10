@@ -14,6 +14,7 @@ from .pointcloud import _raster
 from .spatial_index import index_frames_to_aabbs
 from .tiles import index_frames,visible,atomic_json,sha
 from .uv_texture import (
+    BakingCancelledError,
     BoundedFrameCache,
     build_uv_atlas,
     bake_atlas,
@@ -189,6 +190,10 @@ def export(source,captures,output,tolerance=.03,building="",floor="",room="",bas
         mesh_idx = 0
         aabb_idx = 0
         for t in data["tiles"]:
+            if cancel_event is not None:
+                is_set = cancel_event() if callable(cancel_event) else bool(cancel_event.is_set())
+                if is_set:
+                    raise BakingCancelledError(f"Scene texturing cancelled before tile {t['id']}")
             ident = t["id"]
             if not TILE_ID.fullmatch(ident) or ident in seen:
                 raise ValueError("Invalid tile ID")

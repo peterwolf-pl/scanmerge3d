@@ -135,3 +135,12 @@ def test_studio_sqlite_resume_across_restart_and_cancel_pause(tmp_path):
     r_can = client.post(f"/api/jobs/{'a' * 32}/cancel", headers=headers)
     assert r_can.status_code == 200
     assert r_can.json()["state"] == "cancelled"
+
+    # Force-kill on a running/queued job immediately marks it cancelled and frees the queue
+    db.create_job("b" * 32, kind="reconstruct", state="running", payload={"request": {"sessions": [], "scene_name": "y"}})
+    r_kill = client.post(f"/api/jobs/{'b' * 32}/kill", headers=headers)
+    assert r_kill.status_code == 200
+    assert r_kill.json()["state"] == "cancelled"
+    assert r_kill.json()["stage"] == "Killed by operator"
+    logs_b = client.get(f"/api/jobs/{'b' * 32}/logs").json()
+    assert any("force-killed" in entry["message"] for entry in logs_b)

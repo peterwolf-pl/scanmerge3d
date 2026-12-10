@@ -461,8 +461,28 @@ def create_app(workspace, objectcapture_worker=None):
         rec = job_store.create_job(job_id, kind=kind, state=extra.get("state", "queued"), stage=extra.get("stage", "Queued"), payload=payload, meta=extra)
         jobs[job_id] = rec
         from threading import Event
-        job_events[job_id] = {"cancel": Event(), "pause": Event()}
+        job_events[job_id] = {"cancel": Event(), "pause": Event(), "kill": Event(), "processes": []}
         return rec
+
+    def _register_process(job_id: str, proc) -> None:
+        with lock:
+            evs = job_events.get(job_id)
+            if evs is not None:
+                evs.setdefault("processes", []).append(proc)
+
+    def _unregister_process(job_id: str, proc) -> None:
+        with lock:
+            evs = job_events.get(job_id)
+            if evs is not None and proc in evs.get("processes", []):
+                evs["processes"].remove(proc)
+
+    def _check_job_control(job_id: str) -> None:
+        evs = job_events.get(job_id)
+        if evs is not None:
+            if evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set():
+                raise JobCancelledError("Cancelled by operator")
+            if evs["pause"].is_set():
+                raise JobPausedError("Paused by operator at checkpoint")
 
     def load_registry():
         markers = registry_db.as_capture_registry()
@@ -1262,28 +1282,39 @@ def create_app(workspace, objectcapture_worker=None):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", bufsize=1
             ) as process:
-                for line in process.stdout:
-                    log.write(line); log.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event,dict):
-                        continue
-                    if event.get("event") == "progress":
-                        update(job,progress=event.get("fraction"))
-                    elif event.get("event") == "finished":
-                        finished = True
-                    elif event.get("event") in ("invalidSample","skippedSample","automaticDownsampling"):
-                        update(job,last_warning=event)
-                    elif event.get("event") == "error":
-                        update(job,worker_error=event.get("message"))
-                code = process.wait()
+                _register_process(job, process)
+                try:
+                    for line in process.stdout:
+                        evs = job_events.get(job)
+                        if evs is not None and (evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set()):
+                            process.terminate()
+                            raise JobCancelledError("Cancelled by operator")
+                        log.write(line); log.flush()
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(event,dict):
+                            continue
+                        if event.get("event") == "progress":
+                            update(job,progress=event.get("fraction"))
+                        elif event.get("event") == "finished":
+                            finished = True
+                        elif event.get("event") in ("invalidSample","skippedSample","automaticDownsampling"):
+                            update(job,last_warning=event)
+                        elif event.get("event") == "error":
+                            update(job,worker_error=event.get("message"))
+                    code = process.wait()
+                finally:
+                    _unregister_process(job, process)
+            _check_job_control(job)
             model = folder / "model.usdz"
             if code != 0 or not finished or model.is_symlink() or not model.is_file() or model.stat().st_size == 0:
                 raise RuntimeError(f"Object Capture did not complete (exit {code}); inspect local log")
             update(job,state="complete",stage="Model generated; placement not validated",
                    progress=1,model_path=str(model),files=["model.usdz","objectcapture.jsonl"])
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e),files=["objectcapture.jsonl"])
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e),files=["objectcapture.jsonl"])
 
@@ -1353,6 +1384,11 @@ def create_app(workspace, objectcapture_worker=None):
 
     def update(job, **values):
         with lock:
+            cur = jobs.get(job) or job_store.get_job(job)
+            evs = job_events.get(job)
+            if cur is not None and cur.get("state") == "cancelled" and values.get("state") != "queued":
+                if evs is not None and (evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set()):
+                    return
             updated = job_store.update_job(job, **values)
             if job in jobs:
                 jobs[job].update(values)
@@ -1436,7 +1472,7 @@ def create_app(workspace, objectcapture_worker=None):
         cal = load_calibration(capture_path)
         sizes_sig = sorted((int(m["tag_id"]), m.get("measured_size_m"), bool(m.get("is_checkpoint", False))) for m in registry["markers"])
         key_payload = json.dumps({
-            "v": 3,
+            "v": 4,
             "name": capture_path.name,
             "session_id": manifest.get("session_id"),
             "state": manifest.get("state"),
@@ -1520,9 +1556,10 @@ def create_app(workspace, objectcapture_worker=None):
     def run(job, pair):
         folder = output / job
         try:
+            _check_job_control(job)
             if pair.mode == "geometry":
                 a, b = scan(pair.source), scan(pair.target)
-                update(job, state="running", stage="Sampling LiDAR geometry")
+                update(job, state="running", stage="Sampling LiDAR geometry", progress=0.15)
                 alignment, provenance = _compute_geometry_pair(
                     job, pair.source, pair.target, manual_start=pair.manual_start)
                 alignment = {
@@ -1536,16 +1573,21 @@ def create_app(workspace, objectcapture_worker=None):
                 (folder / "alignment.json").write_text(json.dumps(alignment, indent=2, allow_nan=False))
                 files = ["target.ply", "source-aligned.ply", "alignment.json"]
             else:
-                update(job, state="running", stage="Extracting AprilTags")
+                update(job, state="running", stage="Extracting AprilTags", progress=0.15)
                 a, b, alignment = _compute_pairwise(
                     folder, job, pair.source, pair.target,
                     allow_assisted=pair.allow_assisted, use_icp=pair.use_icp)
                 files = ["target.ply", "source-aligned.ply", "alignment.json", "source.json", "target.json"]
-            update(job, stage="Exporting point clouds")
+            _check_job_control(job)
+            update(job, stage="Exporting point clouds", progress=0.75)
             reports = {}
-            for name,p,T in [("target",b,None),("source-aligned",a,alignment["T_target_source"])]:
+            for idx, (name,p,T) in enumerate([("target",b,None),("source-aligned",a,alignment["T_target_source"])]):
+                _check_job_control(job)
                 reports[name] = export_capture(p,folder/(name+".ply"),stride=4,alignment=T)
-            update(job,state="complete",stage="Finished",alignment=alignment,reports=reports,files=files)
+                update(job, progress=round(0.75 + 0.2 * (idx + 1) / 2, 3))
+            update(job,state="complete",stage="Finished",progress=1.0,alignment=alignment,reports=reports,files=files)
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e))
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e))
 
@@ -1645,16 +1687,29 @@ def create_app(workspace, objectcapture_worker=None):
             extracted[name] = data
             observations[name] = data["corners"]
             (folder / f"session-{i:03d}.json").write_text(json.dumps(data, indent=2, allow_nan=False))
+        def _strict_conflicts(net):
+            c = [[e["a"], e["b"]] for e in net["rejected_pairs"]]
+            for e in net["edges"]:
+                shared = set(observations[e["a"]]) & set(observations[e["b"]])
+                if shared != set(e["inlier_tags"]):
+                    c.append([e["a"], e["b"]])
+            return c
+
         update(job, stage="Optimizing session network")
         network = register_network(observations, reference)
+        conflicts = _strict_conflicts(network) if strict_merge else []
+        if (not network["ready_for_export"] or conflicts) and (bundle_adjust or allow_assisted):
+            for drift_thr in (0.045, 0.08):
+                cand_net = register_network(observations, reference, threshold_m=drift_thr)
+                cand_conflicts = _strict_conflicts(cand_net) if strict_merge else []
+                if cand_net["ready_for_export"] and not cand_net["rejected_pairs"] and not cand_conflicts:
+                    cand_net["drift_relaxed_threshold_m"] = drift_thr
+                    network = cand_net
+                    conflicts = []
+                    break
         if strict_merge:
             # Do not silently drop a conflicting direct tag link (or a competing
             # consensus) even if an alternate path can connect the same captures.
-            conflicts = [[e["a"], e["b"]] for e in network["rejected_pairs"]]
-            for e in network["edges"]:
-                shared = set(observations[e["a"]]) & set(observations[e["b"]])
-                if shared != set(e["inlier_tags"]):
-                    conflicts.append([e["a"], e["b"]])
             network["merge_conflicting_links"] = conflicts
             if conflicts:
                 network["ready_for_export"] = False
@@ -1825,19 +1880,23 @@ def create_app(workspace, objectcapture_worker=None):
 
             clouds = []
             for i, name in enumerate(spec.sessions):
-                update(job, stage=f"Exporting {i+1}/{len(spec.sessions)}: {name}")
+                _check_job_control(job)
+                update(job, stage=f"Exporting {i+1}/{len(spec.sessions)}: {name}", progress=round(0.55 + 0.35 * i / max(1, len(spec.sessions)), 3))
                 filename = f"cloud-{i:03d}.ply"
                 report = export_capture(scan(name), folder / filename, stride=4,
                                         alignment=transforms[name], submap_corrections=corrections.get(name))
                 clouds.append({"capture": name, "file": filename, "vertices": report["vertices"]})
-            update(job, stage="Combining aligned point clouds")
+            _check_job_control(job)
+            update(job, stage="Combining aligned point clouds", progress=0.95)
             (folder / "merge.json").write_text(json.dumps({
                 "schema_version": 1, "units": "m", "frame": "reference session (ARKit Y-up)",
                 "reference": spec.reference, "method": "aligned aggregation (no deduplication)",
                 "mode": spec.mode, "diagnostic": diagnostic, "clouds": clouds, "notices": notices,
             }, indent=2, allow_nan=False))
             vertices = aggregate_aligned_clouds([folder / c["file"] for c in clouds], folder / "merged.ply")
-            update(job, state="complete", stage="Finished", vertices=vertices, notices=notices)
+            update(job, state="complete", stage="Finished", progress=1.0, vertices=vertices, notices=notices)
+        except JobCancelledError as exc:
+            update(job, state="cancelled", stage="Cancelled", error=str(exc))
         except Exception as exc:
             update(job, state="failed", stage="Stopped", error=str(exc))
 
@@ -2052,13 +2111,16 @@ def create_app(workspace, objectcapture_worker=None):
                 return
             reports,files = {},["network.json"]
             for i,name in enumerate(request.sessions):
-                update(job,stage=f"Exporting {i+1}/{len(request.sessions)}: {name}")
+                _check_job_control(job)
+                update(job,stage=f"Exporting {i+1}/{len(request.sessions)}: {name}",progress=round(0.6 + 0.35 * i / max(1, len(request.sessions)), 3))
                 filename=f"cloud-{i:03d}.ply"
                 reports[name]=export_capture(scan(name),folder/filename,stride=4,
                                   alignment=network["T_reference_session"][name],
                                   submap_corrections=network.get("submap_corrections",{}).get(name))
                 files.append(filename)
-            update(job,state="complete",stage="Finished",reports=reports,files=files)
+            update(job,state="complete",stage="Finished",progress=1.0,reports=reports,files=files)
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e))
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e))
 
@@ -3053,19 +3115,69 @@ def create_app(workspace, objectcapture_worker=None):
 
     @app.post("/api/jobs/{job}/cancel")
     def cancel_job(job: str):
+        procs_to_stop = []
         with lock:
             rec = jobs.get(job) or job_store.get_job(job)
             if rec is None:
                 raise HTTPException(404)
-            if job in job_events:
-                job_events[job]["cancel"].set()
+            evs = job_events.get(job)
+            if evs is not None:
+                evs["cancel"].set()
+                procs_to_stop = list(evs.get("processes", []))
             if rec["state"] in ("queued", "paused"):
                 updated = job_store.update_job(job, state="cancelled", stage="Cancelled")
                 if updated:
                     jobs[job] = updated
                 return jobs[job]
             job_store.append_log(job, "Cancellation requested by operator", level="WARN")
-            return rec
+        for proc in procs_to_stop:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
+        with lock:
+            return dict(jobs.get(job) or job_store.get_job(job))
+
+    @app.post("/api/jobs/{job}/kill")
+    def kill_job(job: str):
+        nonlocal executor
+        procs_to_kill = []
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            evs = job_events.get(job)
+            if evs is not None:
+                evs["cancel"].set()
+                evs.setdefault("kill", evs["cancel"]).set()
+                procs_to_kill = list(evs.get("processes", []))
+            if rec["state"] in ("queued", "running", "paused"):
+                updated = job_store.update_job(
+                    job,
+                    state="cancelled",
+                    stage="Killed by operator",
+                    error="Force-killed by operator",
+                )
+                if updated:
+                    jobs[job] = updated
+                job_store.append_log(job, "Job force-killed by operator", level="WARN")
+                if rec["state"] == "running":
+                    old_exec = executor
+                    executor = ThreadPoolExecutor(max_workers=1)
+                    old_exec.shutdown(wait=False, cancel_futures=True)
+        for proc in procs_to_kill:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except OSError:
+                pass
+        with lock:
+            return dict(jobs.get(job) or job_store.get_job(job))
 
     @app.post("/api/jobs/{job}/pause")
     def pause_job(job: str):
@@ -3103,7 +3215,7 @@ def create_app(workspace, objectcapture_worker=None):
             if not payload or "request" not in payload:
                 raise HTTPException(400, "Job has no persisted recovery payload")
             from threading import Event
-            job_events[job] = {"cancel": Event(), "pause": Event()}
+            job_events[job] = {"cancel": Event(), "pause": Event(), "kill": Event(), "processes": []}
             updated = job_store.update_job(job, state="queued", stage="Resuming from checkpoints", error=None)
             jobs[job] = updated
             req = ReconstructRequest(**payload["request"])

@@ -210,19 +210,55 @@ struct CaptureView: View {
             switch subject {
             case .room: roomView
             case .quickPlan:
-                RoomPlanCaptureView(model: roomPlan, transfer: transfer) { geom in
+                RoomPlanCaptureView(model: roomPlan, transfer: transfer, onUseAsGuide: { geom in
                     roomGuide.applyLoadedGeometry(geom)
                     subject = .room
                     capture.preparePreviewIfNeeded()
-                }
-            case .object: ObjectPhotoView(capture: object)
+                }, onOpenTransfer: { showTransfer = true })
+            case .object:
+                ObjectPhotoView(capture: object, transfer: transfer, onOpenTransfer: { showTransfer = true })
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showTransfer) { TransferView(manager: transfer) }
+        .onAppear {
+            capture.onSessionCompleted = { url in
+                transfer.enqueueCompletedSession(at: url)
+            }
+            object.onTakeCompleted = { url in
+                transfer.enqueueCompletedSession(at: url)
+            }
+            capture.onGuidanceFrame = { details, pose, unreadyMarkers, range, angularSpeed, idx in
+                roomGuide.recordLiDARFrame(
+                    sampleDetails: details,
+                    cameraPoseSession: pose,
+                    sharpness: nil,
+                    photographicFrame: capture.active,
+                    unreadyMarkers: unreadyMarkers,
+                    optimalDistanceRangeM: range,
+                    angularSpeedDegPerSec: angularSpeed,
+                    frameIndex: idx
+                )
+            }
+            transfer.startDiscovery()
+            if transfer.isConfigured { transfer.syncPendingIfReady() }
+        }
+        .onOpenURL { url in
+            if transfer.handlePairingURL(url) {
+                showTransfer = true
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                capture.stop(reason: "app inactive")
+                capture.pausePreview()
                 object.stop("app inactive")
                 roomPlan.cancelScanning()
+                transfer.stopDiscovery()
+            } else {
+                transfer.startDiscovery()
+                if transfer.isConfigured { transfer.syncPendingIfReady() }
+                if subject == .room && roomGuide.hasGeometry { capture.preparePreviewIfNeeded() }
             }
         }
     }
@@ -286,7 +322,6 @@ struct CaptureView: View {
             .padding(8)
         }
         .sheet(isPresented: $showOptions) { options }
-        .sheet(isPresented: $showTransfer) { TransferView(manager: transfer) }
         .sheet(isPresented: $showRoomPicker) { RoomGeometryPickerSheet(guide: roomGuide, transfer: transfer) }
         .sheet(item: $mismatchDraft) { draft in
             MismatchAnnotationSheet(draft: draft, guide: roomGuide, transfer: transfer, sessionID: capture.sessionIDString)
@@ -309,43 +344,8 @@ struct CaptureView: View {
                 )
             }
         }
-        .preferredColorScheme(.dark)
-        .onAppear {
-            capture.onSessionCompleted = { url in
-                transfer.enqueueCompletedSession(at: url)
-            }
-            capture.onGuidanceFrame = { details, pose, unreadyMarkers, range, angularSpeed, idx in
-                roomGuide.recordLiDARFrame(
-                    sampleDetails: details,
-                    cameraPoseSession: pose,
-                    sharpness: nil,
-                    photographicFrame: capture.active,
-                    unreadyMarkers: unreadyMarkers,
-                    optimalDistanceRangeM: range,
-                    angularSpeedDegPerSec: angularSpeed,
-                    frameIndex: idx
-                )
-            }
-            if transfer.isConfigured { transfer.startDiscovery(); transfer.syncPendingIfReady() }
-        }
         .onChange(of: roomGuide.loadedGeometry?.name) { _, newName in
             if newName != nil { capture.preparePreviewIfNeeded() }
-        }
-        .onOpenURL { url in
-            if transfer.handlePairingURL(url) {
-                showTransfer = true
-            }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                capture.stop(reason: "app inactive")
-                capture.pausePreview()
-                transfer.stopDiscovery()
-            } else if transfer.isConfigured {
-                transfer.startDiscovery()
-                transfer.syncPendingIfReady()
-                if roomGuide.hasGeometry { capture.preparePreviewIfNeeded() }
-            }
         }
     }
 

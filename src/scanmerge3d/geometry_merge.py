@@ -186,11 +186,14 @@ def _features(points, tree, rng):
     keys = _spatial_points(points, .060)
     if len(keys) > 900:
         keys = keys[rng.choice(len(keys), 900, replace=False)]
-    d, idx = tree.query(keys, k=96)
-    offsets = points[idx] - keys[:, None, :]
+    k_q = min(384, len(points))
+    d, idx = tree.query(keys, k=k_q, distance_upper_bound=0.365)
+    valid = np.isfinite(d)
+    safe_idx = np.where(valid, idx, 0)
+    offsets = points[safe_idx] - keys[:, None, :]
     features = []
     for r in (.105, .205, .365):
-        w = np.maximum(1 - (d / r) ** 2, 0) ** 2
+        w = np.where(valid, np.maximum(1 - (d / r) ** 2, 0) ** 2, 0.0)
         w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
         dp = offsets / r
         mean = np.einsum('nk,nki->ni', w, dp)
@@ -198,7 +201,7 @@ def _features(points, tree, rng):
         features.extend((np.sqrt(np.maximum(np.linalg.eigvalsh(cov), 0)),
                          np.linalg.norm(mean, axis=1, keepdims=True)))
     # Exclude straight lines/isolated samples, which have unreliable descriptors.
-    good = (d[:, 7] < .14) & (features[0][:, 1] > .07)
+    good = (d[:, min(7, k_q - 1)] < .14) & (features[0][:, 1] > .07)
     return keys[good], np.column_stack(features)[good]
 
 
@@ -438,8 +441,8 @@ def register_geometry(source, target, *, manual_marks=None, sampling=None):
                              "recapture with denser, distinctive shared surfaces")
         center = p.mean(0)
         if seed is None:
-            kp, dp = _features(p, a, rng)
-            kq, dq = _features(q, b, rng)
+            kp, dp = _features(ps, pa, rng)
+            kq, dq = _features(qs, qb, rng)
             forward = _hypotheses(kp, dp, kq, dq, rng)
             reverse = _hypotheses(kq, dq, kp, dp, rng)
             poses = np.concatenate((forward, np.linalg.inv(reverse)))

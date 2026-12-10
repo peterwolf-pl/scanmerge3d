@@ -50,3 +50,25 @@ def test_ransac_rejects_outlier_view():
     assert np.allclose(reconstructed, points, atol=1e-9)
     assert quality["views"] == 3
     assert quality["total_views"] == 4
+
+
+def test_metric_square_fallback_recovers_small_baseline_with_jitter():
+    K = np.array([[1400.0, 0.0, 960.0], [0.0, 1400.0, 720.0], [0.0, 0.0, 1.0]])
+    sz = 0.0715
+    h = 0.5 * sz
+    points = np.array([[-h, h, -1.35], [h, h, -1.35], [h, -h, -1.35], [-h, -h, -1.35]])
+    rng = np.random.default_rng(7)
+    views, ip = [], []
+    for x in np.linspace(-0.06, 0.06, 10):
+        T = np.eye(4)
+        T[0, 3] = float(x)
+        P = projection(K, T)
+        q = (P @ np.c_[points, np.ones(4)].T).T
+        xy = q[:, :2] / q[:, 2:] + rng.normal(0.0, 1.5, size=(4, 2))
+        views.append((P, xy, T[:3, 3]))
+        ip.append((K, T))
+    reconstructed, quality = estimate_tag(views, sz, max_error_px=4.5, intrinsics_poses=ip)
+    assert quality["views"] >= 5
+    edges = np.linalg.norm(np.array(reconstructed) - np.roll(reconstructed, 1, axis=0), axis=1)
+    assert np.allclose(edges, sz, atol=1e-4)
+    assert np.max(np.abs(np.array(reconstructed) - points)) < 0.025

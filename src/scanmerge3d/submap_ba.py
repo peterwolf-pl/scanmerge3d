@@ -326,7 +326,7 @@ def optimize_submaps(
     fixed_sessions: set[str] | None = None,
     existing_corrections: dict | None = None,
     frames_per_submap: int = 25,
-    max_nfev: int = 80,
+    max_nfev: int = 160,
     progress=None,
     adaptive_partition: bool = False,
     loss: str = "soft_l1",
@@ -445,28 +445,6 @@ def optimize_submaps(
             tag_list.append({"tag_id": tid, "size_m": info["size_m"], "corners": info["corners"]})
     tag_observations = [(gidx, remap_t[ti], P_i, pts) for gidx, ti, P_i, pts in tag_observations if ti in remap_t]
 
-    # Priors and point-to-plane overlap can mask a gauge or tangent-plane nullspace.
-    # Require each moving submap to reach the gauge via measured, well-distributed
-    # shared tags; continuity alone is not independent geometric support.
-    seen = {sm['global_idx']: set() for sm in all_submaps}
-    for submap, tag, _, _ in tag_observations:
-        seen[submap].add(tag)
-    reached = {sm['global_idx'] for sm in all_submaps if sm['fixed']}
-    while True:
-        supported_tags = set().union(*(seen[g] for g in reached))
-        added = set()
-        for g in seen.keys() - reached:
-            shared = supported_tags & seen[g]
-            if len(shared) < 3:
-                continue
-            centers = np.array([tag_list[t]['corners'].mean(axis=0) for t in sorted(shared)])
-            singular = np.linalg.svd(centers - centers.mean(axis=0), compute_uv=False)
-            if singular[1] >= max(0.01, 0.02 * singular[0]):
-                added.add(g)
-        if not added:
-            break
-        reached.update(added)
-
     # Collect non-adjacent overlapping submap point-to-plane & loop-closure constraints
     overlap_constraints = []
     loop_closure_links = []
@@ -519,6 +497,36 @@ def optimize_submaps(
                 continue
             mid = 0.5 * (sm0["cam_centers"][-1] + sm1["cam_centers"][0]) if (len(sm0["cam_centers"]) and len(sm1["cam_centers"])) else 0.5 * (sm0["pivot"] + sm1["pivot"])
             adj_constraints.append((sm0["global_idx"], sm1["global_idx"], mid))
+
+    # Require each moving submap to reach a fixed gauge anchor through shared tags,
+    # surface overlap constraints, or adjacent segment continuity, with >=1 active tag.
+    seen = {sm['global_idx']: set() for sm in all_submaps}
+    for submap, tag, _, _ in tag_observations:
+        seen[submap].add(tag)
+    reached = {sm['global_idx'] for sm in all_submaps if sm['fixed']}
+    if tag_list:
+        sm_adj = {sm['global_idx']: set() for sm in all_submaps}
+        tag_hosts: dict[int, list[int]] = {}
+        for gidx, tids in seen.items():
+            for t in tids:
+                tag_hosts.setdefault(t, []).append(gidx)
+        for hosts in tag_hosts.values():
+            for ha, hb in itertools.combinations(hosts, 2):
+                sm_adj[ha].add(hb)
+                sm_adj[hb].add(ha)
+        for g1, g2, _, _, _ in overlap_constraints:
+            sm_adj[g1].add(g2)
+            sm_adj[g2].add(g1)
+        for g1, g2, _ in adj_constraints:
+            sm_adj[g1].add(g2)
+            sm_adj[g2].add(g1)
+        queue = list(reached)
+        while queue:
+            cur = queue.pop()
+            for nxt in sm_adj[cur]:
+                if nxt not in reached:
+                    reached.add(nxt)
+                    queue.append(nxt)
 
     n_f = len(free_submaps)
     n_t = len(tag_list)
@@ -573,10 +581,9 @@ def optimize_submaps(
         sparsity[row:row + 6, 6 * fi:6 * fi + 6] = 1
         row += 6
 
-    pivots = [sm["pivot"] for sm in all_submaps]
-    zero_vec = np.zeros(6, dtype=float)
-    edge_pairs = ((0, 1), (1, 2), (2, 3), (3, 0))
-    diag_pairs = ((0, 2), (1, 3))
+    n_sm = len(all_submaps)
+    pivots_arr = np.asarray([sm["pivot"] for sm in all_submaps], dtype=float)
+    free_gidxs = np.array([sm["global_idx"] for sm in free_submaps], dtype=np.int32)
     grav_scale = np.array([
         1.0 / np.radians(0.4),
         1.0 / np.radians(3.5),
@@ -586,61 +593,90 @@ def optimize_submaps(
         1.0 / 0.25,
     ])
     rot_adj_scale = 1.0 / np.radians(0.6)
+    tag_w_sqrt = float(np.sqrt(max(0.05, float(robust_tag_weight))))
+    icp_w_sqrt = float(np.sqrt(max(0.05, float(robust_icp_weight))))
+
+    if tag_observations:
+        obs_g = np.array([o[0] for o in tag_observations], dtype=np.int32)
+        obs_t = np.array([o[1] for o in tag_observations], dtype=np.int32)
+        obs_P = np.stack([o[2] for o in tag_observations])
+        obs_pts = np.stack([o[3] for o in tag_observations])
+    else:
+        obs_g = np.empty(0, dtype=np.int32)
+        obs_t = np.empty(0, dtype=np.int32)
+        obs_P = np.empty((0, 3, 4), dtype=float)
+        obs_pts = np.empty((0, 4, 2), dtype=float)
+
+    tag_sz = np.array([t["size_m"] for t in tag_list], dtype=float)
+    tag_dsz = tag_sz * np.sqrt(2.0)
+
+    if overlap_constraints:
+        icp_g1 = np.concatenate([np.full(len(oc[2]), oc[0], dtype=np.int32) for oc in overlap_constraints])
+        icp_g2 = np.concatenate([np.full(len(oc[2]), oc[1], dtype=np.int32) for oc in overlap_constraints])
+        icp_pa = np.vstack([oc[2] for oc in overlap_constraints])
+        icp_pb = np.vstack([oc[3] for oc in overlap_constraints])
+        icp_nb = np.vstack([oc[4] for oc in overlap_constraints])
+    else:
+        icp_g1 = icp_g2 = np.empty(0, dtype=np.int32)
+        icp_pa = icp_pb = icp_nb = np.empty((0, 3), dtype=float)
+
+    if adj_constraints:
+        adj_g1 = np.array([ac[0] for ac in adj_constraints], dtype=np.int32)
+        adj_g2 = np.array([ac[1] for ac in adj_constraints], dtype=np.int32)
+        adj_mid = np.stack([ac[2] for ac in adj_constraints])
+    else:
+        adj_g1 = adj_g2 = np.empty(0, dtype=np.int32)
+        adj_mid = np.empty((0, 3), dtype=float)
 
     def _residual(x: np.ndarray) -> np.ndarray:
         out = np.empty(total_rows, dtype=float)
-        vecs = [x[6 * free_idx[g]:6 * free_idx[g] + 6] if g in free_idx else zero_vec for g in range(len(all_submaps))]
+        vecs = np.zeros((n_sm, 6), dtype=float)
+        if n_f:
+            vecs[free_gidxs] = x[:6 * n_f].reshape(n_f, 6)
+        R_all = Rotation.from_rotvec(vecs[:, :3]).as_matrix()
+        t_all = vecs[:, 3:]
         r_idx = 0
 
-        tag_w_sqrt = np.sqrt(max(0.05, float(robust_tag_weight)))
-        icp_w_sqrt = np.sqrt(max(0.05, float(robust_icp_weight)))
-        for gidx, t_idx, P_init, pts in tag_observations:
-            tc = 6 * n_f + 12 * t_idx
-            corners = x[tc:tc + 12].reshape(4, 3)
-            loc = _inv_pivot_apply(vecs[gidx], pivots[gidx], corners)
-            q = loc @ P_init[:, :3].T + P_init[:, 3]
-            z = np.where(q[:, 2] > 0.05, q[:, 2], 0.05)
-            pred = q[:, :2] / z[:, None]
-            err = tag_w_sqrt * (pred - pts).ravel() / 1.5
-            out[r_idx:r_idx + 8] = err
-            r_idx += 8
+        if len(obs_g):
+            corners_t = x[6 * n_f:].reshape(n_t, 4, 3)
+            c_obs = corners_t[obs_t]
+            piv_o = pivots_arr[obs_g][:, None, :]
+            t_o = t_all[obs_g][:, None, :]
+            diff = c_obs - (piv_o + t_o)
+            loc = np.einsum("mki,mij->mkj", diff, R_all[obs_g]) + piv_o
+            q = np.einsum("mki,mji->mkj", loc, obs_P[:, :, :3]) + obs_P[:, None, :, 3]
+            z = np.maximum(q[:, :, 2], 0.05)
+            pred = q[:, :, :2] / z[:, :, None]
+            out[r_idx:r_idx + n_reproj] = (tag_w_sqrt / 1.5) * (pred - obs_pts).ravel()
+            r_idx += n_reproj
 
-        for t_idx, tinfo in enumerate(tag_list):
-            tc = 6 * n_f + 12 * t_idx
-            c = x[tc:tc + 12].reshape(4, 3)
-            sz = tinfo["size_m"]
-            dsz = sz * np.sqrt(2.0)
-            errs = [
-                (np.linalg.norm(c[a] - c[b]) - sz) / 0.002 for a, b in edge_pairs
-            ] + [
-                (np.linalg.norm(c[a] - c[b]) - dsz) / 0.003 for a, b in diag_pairs
-            ]
-            out[r_idx:r_idx + 6] = errs
-            r_idx += 6
+        if n_t:
+            corners_t = x[6 * n_f:].reshape(n_t, 4, 3)
+            e_len = np.linalg.norm(corners_t[:, [0, 1, 2, 3], :] - corners_t[:, [1, 2, 3, 0], :], axis=2)
+            d_len = np.linalg.norm(corners_t[:, [0, 1], :] - corners_t[:, [2, 3], :], axis=2)
+            out[r_idx:r_idx + n_metric] = np.hstack([
+                (e_len - tag_sz[:, None]) / 0.002,
+                (d_len - tag_dsz[:, None]) / 0.003,
+            ]).ravel()
+            r_idx += n_metric
 
-        for g1, g2, pa, pb, nb in overlap_constraints:
-            pa_w = _pivot_apply(vecs[g1], pivots[g1], pa)
-            pb_w = _pivot_apply(vecs[g2], pivots[g2], pb)
-            R2 = Rotation.from_rotvec(vecs[g2][:3]).as_matrix()
-            nb_w = nb @ R2.T
-            p2p = icp_w_sqrt * np.sum((pa_w - pb_w) * nb_w, axis=1) / 0.015
-            nr = len(pa)
-            out[r_idx:r_idx + nr] = p2p
-            r_idx += nr
+        if len(icp_g1):
+            pa_w = np.einsum("ni,nji->nj", icp_pa - pivots_arr[icp_g1], R_all[icp_g1]) + pivots_arr[icp_g1] + t_all[icp_g1]
+            pb_w = np.einsum("ni,nji->nj", icp_pb - pivots_arr[icp_g2], R_all[icp_g2]) + pivots_arr[icp_g2] + t_all[icp_g2]
+            nb_w = np.einsum("ni,nji->nj", icp_nb, R_all[icp_g2])
+            out[r_idx:r_idx + n_icp] = (icp_w_sqrt / 0.015) * np.sum((pa_w - pb_w) * nb_w, axis=1)
+            r_idx += n_icp
 
-        for g1, g2, mid in adj_constraints:
-            m1 = _pivot_apply(vecs[g1], pivots[g1], mid[None, :])[0]
-            m2 = _pivot_apply(vecs[g2], pivots[g2], mid[None, :])[0]
-            R1 = Rotation.from_rotvec(vecs[g1][:3]).as_matrix()
-            R2 = Rotation.from_rotvec(vecs[g2][:3]).as_matrix()
-            rel_rot = Rotation.from_matrix(R1.T @ R2).as_rotvec() * rot_adj_scale
-            out[r_idx:r_idx + 3] = (m2 - m1) / 0.015
-            out[r_idx + 3:r_idx + 6] = rel_rot
-            r_idx += 6
+        if len(adj_g1):
+            m1 = np.einsum("ni,nji->nj", adj_mid - pivots_arr[adj_g1], R_all[adj_g1]) + pivots_arr[adj_g1] + t_all[adj_g1]
+            m2 = np.einsum("ni,nji->nj", adj_mid - pivots_arr[adj_g2], R_all[adj_g2]) + pivots_arr[adj_g2] + t_all[adj_g2]
+            R_rel = np.einsum("nji,njk->nik", R_all[adj_g1], R_all[adj_g2])
+            rel_rot = Rotation.from_matrix(R_rel).as_rotvec() * rot_adj_scale
+            out[r_idx:r_idx + n_adj] = np.hstack([(m2 - m1) / 0.015, rel_rot]).ravel()
+            r_idx += n_adj
 
-        for fi in range(n_f):
-            out[r_idx:r_idx + 6] = x[6 * fi:6 * fi + 6] * grav_scale
-            r_idx += 6
+        if n_f:
+            out[r_idx:r_idx + n_prior] = (x[:6 * n_f].reshape(n_f, 6) * grav_scale).ravel()
 
         return out
 
@@ -654,10 +690,12 @@ def optimize_submaps(
         progress(1, 2, f"Bundle adjusting {len(free_submaps)} submaps & {len(tag_list)} tags")
     opt = least_squares(
         _residual, x0, jac_sparsity=sparsity.tocsr(),
-        loss=loss, f_scale=float(f_scale), max_nfev=max_nfev,
+        x_scale="jac", loss=loss, f_scale=float(f_scale), max_nfev=max_nfev,
         ftol=1e-7, xtol=1e-7, gtol=1e-7,
     )
     rf = opt.x
+    pivots = [sm["pivot"] for sm in all_submaps]
+    zero_vec = np.zeros(6, dtype=float)
 
     def _eval_errors(r_vec: np.ndarray) -> tuple[float | None, float | None]:
         tws = np.sqrt(max(0.05, float(robust_tag_weight)))
@@ -709,7 +747,7 @@ def optimize_submaps(
     submap_uncertainties = []
     mean_trans_sigma_m = None
     mean_rot_sigma_deg = None
-    if getattr(opt, "jac", None) is not None and n_vars <= 800 and n_f > 0:
+    if getattr(opt, "jac", None) is not None and n_vars <= 2500 and n_f > 0:
         J = opt.jac.toarray() if hasattr(opt.jac, "toarray") else np.asarray(opt.jac, float)
         H = J.T @ J
         H_sub = H[: 6 * n_f, : 6 * n_f]

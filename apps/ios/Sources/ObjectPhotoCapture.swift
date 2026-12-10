@@ -19,6 +19,7 @@ final class ObjectPhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var highResolution = false
     @Published private(set) var offerVideoFallback = false
     @Published private(set) var savedURL: URL?
+    var onTakeCompleted: ((URL) -> Void)?
     private var take: Take?
     private var root: URL?
     private let writer = DispatchQueue(label: "scanmerge.object.writer", qos: .utility)
@@ -188,6 +189,9 @@ final class ObjectPhotoCapture: NSObject, ObservableObject, ARSessionDelegate {
             try CaptureController.writeJSON(take, to: root.appendingPathComponent("take.json"))
             savedURL = root
             status = "\(take.state.capitalized): \(saved) photos · ObjectSets/\(take.session_id.prefix(8))… (\(take.stop_reason ?? "stopped"))"
+            if saved > 0 {
+                onTakeCompleted?(root)
+            }
         } catch { status = "Could not finalize. Keep the entire ObjectSets folder; committed photos remain on disk." }
         self.take = nil; self.root = nil
     }

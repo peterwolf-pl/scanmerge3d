@@ -338,41 +338,54 @@ struct ContentView: View {
             }
             .frame(minWidth: 250)
         } detail: {
-            Group {
-                switch selectedSection ?? .reconstruction {
-                case .projects:
-                    ProjectsSectionView(mac: model, client: backend)
-                case .captures:
-                    CapturesSectionView(client: backend)
-                case .aprilTagNetwork:
-                    AprilTagNetworkSectionView(client: backend)
-                case .floorPlans:
-                    FloorPlanView(model: floorPlanModel)
-                case .registration:
-                    MergeCapturesView(model: mergeModel)
-                case .reconstruction:
-                    ReconstructionView(model: reconstructModel, workspaceCaptures: model.captures, workspaceScenes: model.scenes)
-                case .objects:
-                    objectCaptureDetail
-                case .textures:
-                    TexturesAndCompositionSectionView(title: "Textures & Block UV Atlases", client: backend, mac: model)
-                case .sceneComposition:
-                    TexturesAndCompositionSectionView(title: "Scene Composition", client: backend, mac: model)
-                case .measurements:
-                    MeasurementsWorkspaceView(client: backend)
-                case .inspector3D:
-                    SceneInspectionView(inspector: inspector, client: backend, workspacePath: model.workspacePath, captures: model.captures, usdzFiles: model.usdzFiles)
-                case .diagnostics:
-                    DiagnosticsAndJobsView(client: backend)
-                case .exports:
-                    ExportsSectionView(mac: model)
-                case .settings:
-                    SettingsSectionView(mac: model, client: backend)
+            VStack(spacing: 0) {
+                if let activeJob = backend.jobs.first(where: { $0.state == "running" || $0.state == "queued" }) {
+                    ActiveJobBanner(job: activeJob, client: backend)
+                    Divider()
                 }
+                Group {
+                    switch selectedSection ?? .reconstruction {
+                    case .projects:
+                        ProjectsSectionView(mac: model, client: backend)
+                    case .captures:
+                        CapturesSectionView(client: backend)
+                    case .aprilTagNetwork:
+                        AprilTagNetworkSectionView(client: backend)
+                    case .floorPlans:
+                        FloorPlanView(model: floorPlanModel)
+                    case .registration:
+                        MergeCapturesView(model: mergeModel)
+                    case .reconstruction:
+                        ReconstructionView(model: reconstructModel, workspaceCaptures: model.captures, workspaceScenes: model.scenes)
+                    case .objects:
+                        objectCaptureDetail
+                    case .textures:
+                        TexturesAndCompositionSectionView(title: "Textures & Block UV Atlases", client: backend, mac: model)
+                    case .sceneComposition:
+                        TexturesAndCompositionSectionView(title: "Scene Composition", client: backend, mac: model)
+                    case .measurements:
+                        MeasurementsWorkspaceView(client: backend)
+                    case .inspector3D:
+                        SceneInspectionView(inspector: inspector, client: backend, workspacePath: model.workspacePath, captures: model.captures, usdzFiles: model.usdzFiles)
+                    case .diagnostics:
+                        DiagnosticsAndJobsView(client: backend)
+                    case .exports:
+                        ExportsSectionView(mac: model)
+                    case .settings:
+                        SettingsSectionView(mac: model, client: backend)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { model.startBackgroundMonitoring() }
+        .task {
+            while !Task.isCancelled {
+                await backend.refreshJobsOnly()
+                let hasActive = backend.jobs.contains { $0.state == "running" || $0.state == "queued" }
+                try? await Task.sleep(for: .milliseconds(hasActive ? 1200 : 3500))
+            }
+        }
         .sheet(isPresented: $model.showPairingSheet) {
             PairingSheet(model: model)
         }
@@ -395,6 +408,54 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }
+    }
+}
+
+private struct ActiveJobBanner: View {
+    let job: PersistedJob
+    @ObservedObject var client: StudioBackendClient
+
+    var body: some View {
+        let pct = max(0, min(100, Int(((job.progress ?? 0.0) * 100.0).rounded())))
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text((job.kind ?? "job").uppercased())
+                        .font(.caption.bold())
+                    if let sc = job.scene_name, !sc.isEmpty {
+                        Text("· \(sc)").font(.caption.weight(.semibold))
+                    }
+                    Text("[\(String(job.id.prefix(8)))]")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text("\(pct)%")
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundStyle(.cyan)
+                }
+                Text(job.stage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            ProgressView(value: min(max(job.progress ?? 0.0, 0.0), 1.0))
+                .progressViewStyle(.linear)
+                .frame(minWidth: 160, maxWidth: 320)
+            if job.kind == "reconstruct" {
+                Button("Pause") { Task { await client.pauseJob(job.id) } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            Button("Cancel") { Task { await client.cancelJob(job.id) } }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            Button("Kill", role: .destructive) { Task { await client.killJob(job.id) } }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 }
 

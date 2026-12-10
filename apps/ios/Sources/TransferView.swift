@@ -28,21 +28,26 @@ private struct TransferManifest: Decodable {
     let label: String?
     let state: String
 }
+private struct TransferTakeManifest: Decodable {
+    let session_id: String
+    let object_label: String
+    let state: String
+    let photo_count: Int
+}
 private enum TransferError: LocalizedError {
     case message(String)
+    case httpStatus(Int, String)
     var errorDescription: String? {
-        switch self { case .message(let text): return text }
+        switch self {
+        case .message(let text): return text
+        case .httpStatus(_, let text): return text
+        }
     }
 }
 
 private enum CaptureTransfer {
-    static func offer(for root: URL) throws -> TransferOffer {
+    private static func buildEntries(root: URL) throws -> [OfferedFile] {
         let fm = FileManager.default
-        let manifest = try JSONDecoder().decode(TransferManifest.self,
-            from: Data(contentsOf: root.appendingPathComponent("manifest.json")))
-        guard manifest.state == "complete", let id = UUID(uuidString: manifest.session_id) else {
-            throw TransferError.message("Select a finished capture")
-        }
         guard let enumerator = fm.enumerator(at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
             options: [.skipsHiddenFiles]) else {
@@ -68,12 +73,51 @@ private enum CaptureTransfer {
             let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
             entries.append(OfferedFile(path: relative, size: size, sha256: digest))
         }
-        return TransferOffer(session_id: id.uuidString.lowercased(),
-                             files: entries.sorted { $0.path < $1.path })
+        return entries.sorted { $0.path < $1.path }
+    }
+
+    static func offer(for root: URL) throws -> TransferOffer {
+        let manifest = try JSONDecoder().decode(TransferManifest.self,
+            from: Data(contentsOf: root.appendingPathComponent("manifest.json")))
+        guard manifest.state == "complete", let id = UUID(uuidString: manifest.session_id) else {
+            throw TransferError.message("Select a finished capture")
+        }
+        return TransferOffer(session_id: id.uuidString.lowercased(), files: try buildEntries(root: root))
+    }
+
+    static func objectTakeOffer(for root: URL) throws -> TransferOffer {
+        let take = try JSONDecoder().decode(TransferTakeManifest.self,
+            from: Data(contentsOf: root.appendingPathComponent("take.json")))
+        guard (take.state == "finished" || take.state == "partial"),
+              take.photo_count > 0,
+              let id = UUID(uuidString: take.session_id) else {
+            throw TransferError.message("Select a finalized object take")
+        }
+        return TransferOffer(session_id: id.uuidString.lowercased(), files: try buildEntries(root: root))
     }
 
     static func send(root: URL, endpoint: String, token: String, pinnedCADER: Data? = nil,
                      progress: @escaping @Sendable (String, Double) async -> Void) async throws {
+        let offer = try await Task.detached(priority: .utility) { try Self.offer(for: root) }.value
+        try await sendPackage(root: root, offer: offer, offerRoute: "v1/offer",
+                              fileRoutePrefix: "v1/session/\(offer.session_id)/file/",
+                              publishRoute: "v1/session/\(offer.session_id)/publish",
+                              endpoint: endpoint, token: token, pinnedCADER: pinnedCADER, progress: progress)
+    }
+
+    static func sendObjectTake(root: URL, endpoint: String, token: String, pinnedCADER: Data? = nil,
+                               progress: @escaping @Sendable (String, Double) async -> Void) async throws {
+        let offer = try await Task.detached(priority: .utility) { try Self.objectTakeOffer(for: root) }.value
+        try await sendPackage(root: root, offer: offer, offerRoute: "v1/object-take/offer",
+                              fileRoutePrefix: "v1/object-take/\(offer.session_id)/file/",
+                              publishRoute: "v1/object-take/\(offer.session_id)/publish",
+                              endpoint: endpoint, token: token, pinnedCADER: pinnedCADER, progress: progress)
+    }
+
+    private static func sendPackage(root: URL, offer: TransferOffer, offerRoute: String,
+                                    fileRoutePrefix: String, publishRoute: String,
+                                    endpoint: String, token: String, pinnedCADER: Data? = nil,
+                                    progress: @escaping @Sendable (String, Double) async -> Void) async throws {
         guard let parts = URLComponents(string: endpoint),
               parts.scheme == "https", let host = parts.host,
               parts.user == nil, parts.password == nil, parts.query == nil,
@@ -98,13 +142,13 @@ private enum CaptureTransfer {
             return r
         }
         func check(_ response: URLResponse) throws {
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw TransferError.message("Receiver HTTP " + String((response as? HTTPURLResponse)?.statusCode ?? 0))
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                throw TransferError.httpStatus(code, "Receiver HTTP \(code)")
             }
         }
-        await progress("Calculating file checksums", 0)
-        let offer = try await Task.detached(priority: .utility) { try Self.offer(for: root) }.value
-        var offerRequest = request("v1/offer", method: "POST")
+        await progress("Preparing transfer manifest", 0)
+        var offerRequest = request(offerRoute, method: "POST")
         offerRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         offerRequest.httpBody = try JSONEncoder().encode(offer)
         let (responseData, response) = try await session.data(for: offerRequest)
@@ -125,7 +169,7 @@ private enum CaptureTransfer {
             guard let file = files[name] else { throw TransferError.message("Unknown file") }
             let offset = max(0, min(partialOffsets[name] ?? 0, file.size))
             await progress("Sending " + name + (offset > 0 ? " (resume @ \(offset) B)" : ""), Double(sent)/Double(max(total,1)))
-            var r = request("v1/session/" + offer.session_id + "/file/" + name, method: "PUT")
+            var r = request(fileRoutePrefix + name, method: "PUT")
             r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             let fileURL = root.appendingPathComponent(name)
             let (data, response): (Data, URLResponse)
@@ -145,7 +189,7 @@ private enum CaptureTransfer {
             sent += Int64(file.size)
         }
         await progress("Mac verifying and publishing", 0.99)
-        let (data, published) = try await session.data(for: request("v1/session/" + offer.session_id + "/publish", method: "POST"))
+        let (data, published) = try await session.data(for: request(publishRoute, method: "POST"))
         try check(published)
         let result = try JSONDecoder().decode(PublishReply.self, from: data)
         guard result.published, result.session_id == offer.session_id else {
@@ -398,21 +442,69 @@ final class AutoTransferManager: ObservableObject {
         return uploadedSessionIDs.contains(id)
     }
 
+    private func kindForFolder(_ url: URL) -> LocalCapturePackageKind {
+        if url.pathExtension == "scanmerge" { return .pointCloud }
+        if url.lastPathComponent.hasSuffix(".roomplan.json") { return .roomPlan }
+        return .objectSet
+    }
+
     private func sessionIdentifier(for folder: URL) -> String {
-        if let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
-           let m = try? JSONDecoder().decode(TransferManifest.self, from: data) {
-            return m.session_id.lowercased()
+        switch kindForFolder(folder) {
+        case .pointCloud:
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
+               let m = try? JSONDecoder().decode(TransferManifest.self, from: data) {
+                return m.session_id.lowercased()
+            }
+            return folder.deletingPathExtension().lastPathComponent.lowercased()
+        case .roomPlan:
+            let metaURL = RoomPlanPackageValidator.metaURL(for: folder)
+            if let data = try? Data(contentsOf: metaURL),
+               let m = try? JSONDecoder().decode(RoomPlanMetaRecord.self, from: data),
+               UUID(uuidString: m.session_id) != nil {
+                return m.session_id.lowercased()
+            }
+            // Promote standalone .roomplan.json with a persisted UUID sidecar so Mac transfer stays idempotent.
+            let freshID = UUID().uuidString.lowercased()
+            let baseLabel = folder.deletingPathExtension().deletingPathExtension().lastPathComponent
+            let meta = RoomPlanMetaRecord(session_id: freshID, label: baseLabel, walls: nil, rooms: nil)
+            if let encoded = try? JSONEncoder().encode(meta) {
+                try? encoded.write(to: metaURL, options: .atomic)
+            }
+            return freshID
+        case .objectSet:
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("take.json")),
+               let t = try? JSONDecoder().decode(TransferTakeManifest.self, from: data) {
+                return t.session_id.lowercased()
+            }
+            return folder.lastPathComponent.lowercased()
         }
-        return folder.deletingPathExtension().lastPathComponent.lowercased()
     }
 
     func labelForFolder(_ folder: URL) -> String {
-        if let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
-           let m = try? JSONDecoder().decode(TransferManifest.self, from: data),
-           let label = m.label, !label.isEmpty {
-            return "\(label) (\(folder.deletingPathExtension().lastPathComponent.prefix(8)))"
+        switch kindForFolder(folder) {
+        case .pointCloud:
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("manifest.json")),
+               let m = try? JSONDecoder().decode(TransferManifest.self, from: data),
+               let label = m.label, !label.isEmpty {
+                return "[LiDAR] \(label) (\(folder.deletingPathExtension().lastPathComponent.prefix(8)))"
+            }
+            return "[LiDAR] \(folder.deletingPathExtension().lastPathComponent)"
+        case .roomPlan:
+            let metaURL = RoomPlanPackageValidator.metaURL(for: folder)
+            if let data = try? Data(contentsOf: metaURL),
+               let m = try? JSONDecoder().decode(RoomPlanMetaRecord.self, from: data),
+               !m.label.isEmpty {
+                let wText = m.walls.map { " · \($0)w" } ?? ""
+                return "[Walls] \(m.label)\(wText)"
+            }
+            return "[Walls] \(folder.deletingPathExtension().deletingPathExtension().lastPathComponent)"
+        case .objectSet:
+            if let data = try? Data(contentsOf: folder.appendingPathComponent("take.json")),
+               let t = try? JSONDecoder().decode(TransferTakeManifest.self, from: data) {
+                return "[Object] \(t.object_label) (\(t.photo_count)p)"
+            }
+            return "[Object] \(folder.lastPathComponent.prefix(8))"
         }
-        return folder.deletingPathExtension().lastPathComponent
     }
 
     private func markUploaded(_ sessionID: String) {
@@ -460,23 +552,50 @@ final class AutoTransferManager: ObservableObject {
 
     func refreshFolders() {
         do {
-            let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
-                                                   appropriateFor: nil, create: false)
-            let allScanDirs = try FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey])
-                .filter { $0.pathExtension == "scanmerge" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let fm = FileManager.default
+            let docs = try fm.url(for: .documentDirectory, in: .userDomainMask,
+                                  appropriateFor: nil, create: false)
             var completeList: [URL] = []
             var incompleteList: [(url: URL, reason: String)] = []
+
+            let allScanDirs = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: [.isDirectoryKey]))?
+                .filter { $0.pathExtension == "scanmerge" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
             for p in allScanDirs {
                 switch CapturePackageValidator.inspect(packageURL: p) {
-                case .valid:
+                case .valid, .duplicate:
                     completeList.append(p)
                 case .incomplete(let reason):
                     incompleteList.append((p, reason))
-                case .duplicate:
-                    completeList.append(p)
                 }
             }
+
+            let roomPlansDir = docs.appendingPathComponent("RoomPlans", isDirectory: true)
+            let allRoomPlans = (try? fm.contentsOfDirectory(at: roomPlansDir, includingPropertiesForKeys: [.isRegularFileKey]))?
+                .filter { $0.lastPathComponent.hasSuffix(".roomplan.json") }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+            for p in allRoomPlans {
+                switch RoomPlanPackageValidator.inspect(fileURL: p) {
+                case .valid, .duplicate:
+                    completeList.append(p)
+                case .incomplete(let reason):
+                    incompleteList.append((p, reason))
+                }
+            }
+
+            let objectSetsDir = docs.appendingPathComponent("ObjectSets", isDirectory: true)
+            let allObjects = (try? fm.contentsOfDirectory(at: objectSetsDir, includingPropertiesForKeys: [.isDirectoryKey]))?
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && !$0.lastPathComponent.hasPrefix(".") }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+            for p in allObjects {
+                switch ObjectSetPackageValidator.inspect(packageURL: p) {
+                case .valid, .duplicate:
+                    completeList.append(p)
+                case .incomplete(let reason):
+                    incompleteList.append((p, reason))
+                }
+            }
+
             folders = completeList
             incompleteFolders = incompleteList
             if let current = selected, !folders.contains(current) { selected = nil }
@@ -539,16 +658,38 @@ final class AutoTransferManager: ObservableObject {
                 if Task.isCancelled { break }
                 let shortName = self.labelForFolder(root)
                 let sessionID = self.sessionIdentifier(for: root)
+                let kind = self.kindForFolder(root)
                 var attempt = 0
                 var succeeded = false
                 while !Task.isCancelled && !succeeded {
                     do {
-                        try await CaptureTransfer.send(root: root, endpoint: address, token: secret,
-                                                       pinnedCADER: self.pinnedCACertDER) { text, value in
-                            await MainActor.run {
-                                self.status = "[\(index + 1)/\(queue.count)] \(shortName): \(text)"
-                                self.fraction = value
+                        switch kind {
+                        case .pointCloud:
+                            try await CaptureTransfer.send(root: root, endpoint: address, token: secret,
+                                                           pinnedCADER: self.pinnedCACertDER) { text, value in
+                                await MainActor.run {
+                                    self.status = "[\(index + 1)/\(queue.count)] \(shortName): \(text)"
+                                    self.fraction = value
+                                }
                             }
+                        case .objectSet:
+                            try await CaptureTransfer.sendObjectTake(root: root, endpoint: address, token: secret,
+                                                                     pinnedCADER: self.pinnedCACertDER) { text, value in
+                                await MainActor.run {
+                                    self.status = "[\(index + 1)/\(queue.count)] \(shortName): \(text)"
+                                    self.fraction = value
+                                }
+                            }
+                        case .roomPlan:
+                            self.status = "[\(index + 1)/\(queue.count)] \(shortName): sending floor plan..."
+                            self.fraction = 0.25
+                            let jsonData = try Data(contentsOf: root)
+                            let uuid = UUID(uuidString: sessionID) ?? UUID()
+                            let meta = (try? Data(contentsOf: RoomPlanPackageValidator.metaURL(for: root)))
+                                .flatMap { try? JSONDecoder().decode(RoomPlanMetaRecord.self, from: $0) }
+                            let planLabel = meta?.label ?? root.deletingPathExtension().deletingPathExtension().lastPathComponent
+                            _ = try await self.sendRoomPlan(sessionID: uuid, label: planLabel, jsonData: jsonData)
+                            self.fraction = 1.0
                         }
                         self.markUploaded(sessionID)
                         self.status = "Verified on Mac ✓ (\(shortName))"
@@ -558,7 +699,13 @@ final class AutoTransferManager: ObservableObject {
                             self.status = "Cancelled; resume later"
                             break
                         }
-                        if attempt < TransferRetryPolicy.defaultMaxRetries && TransferRetryPolicy.shouldRetry(error: error) {
+                        let retryable: Bool
+                        if case TransferError.httpStatus(let code, _) = error {
+                            retryable = TransferRetryPolicy.shouldRetry(statusCode: code)
+                        } else {
+                            retryable = TransferRetryPolicy.shouldRetry(error: error)
+                        }
+                        if attempt < TransferRetryPolicy.defaultMaxRetries && retryable {
                             let delay = TransferRetryPolicy.delaySeconds(attempt: attempt)
                             attempt += 1
                             self.status = "[\(index + 1)/\(queue.count)] \(shortName): retrying in \(Int(delay))s (attempt \(attempt))..."
@@ -567,7 +714,7 @@ final class AutoTransferManager: ObservableObject {
                         }
                         let desc = error.localizedDescription
                         self.lastError = desc
-                        self.status = "Sync paused: \(desc)"
+                        self.status = "Saved locally; waiting for Mac (\(desc))"
                         break
                     }
                 }
@@ -612,9 +759,9 @@ final class AutoTransferManager: ObservableObject {
         guard (200..<300).contains(code) else {
             struct DetailReply: Decodable { let detail: String? }
             if let detail = (try? JSONDecoder().decode(DetailReply.self, from: data))?.detail, !detail.isEmpty {
-                throw TransferError.message("Mac HTTP \(code): \(detail)")
+                throw TransferError.httpStatus(code, "Mac HTTP \(code): \(detail)")
             }
-            throw TransferError.message("Mac HTTP \(code)")
+            throw TransferError.httpStatus(code, "Mac HTTP \(code)")
         }
         return (data, code)
     }

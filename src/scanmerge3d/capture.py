@@ -10,10 +10,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
 from .calibration import load_calibration, has_distortion, undistort_pixels
 from .layout import frame_directories
 from .marker_quality import score_marker
 from .markers import dictionary
+from .registration import rigid_fit
 
 ARKIT_FROM_CV = np.diag([1., -1., -1., 1.])
 
@@ -151,17 +153,9 @@ def triangulate(observations, max_error_px=3.0, min_baseline_m=0.08):
     return pt, max_err
 
 
-def estimate_tag(views, size_m, max_views=60, max_error_px=3.0, min_baseline_m=0.08):
-    if not np.isfinite(size_m) or size_m <= 0:
-        raise ValueError("Invalid measured tag size")
-    total_views = len(views)
-    if total_views < 3:
-        raise ValueError("Need at least three views")
-    # Cap quadratic baseline checks and retain samples across the trajectory.
-    if total_views > max_views:
-        views = [views[i] for i in np.linspace(0, total_views - 1, max_views, dtype=int)]
+def _triangulate_unconstrained(views, size_m, max_error_px, min_baseline_m):
     centers = np.array([c for _, _, c in views])
-    if np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
+    if len(views) < 3 or np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
         raise ValueError("Insufficient camera baseline")
     if len(views) == 3:
         inliers = views
@@ -216,8 +210,107 @@ def estimate_tag(views, size_m, max_views=60, max_error_px=3.0, min_baseline_m=0
     diagonals = np.linalg.norm(corners[:2] - corners[2:], axis=1)
     if np.max(np.abs(diagonals - size_m * np.sqrt(2))) > max(0.007, size_m * 0.14):
         raise ValueError("Invalid marker diagonal")
+    return corners, inliers, max(errors), edges
+
+
+def _fit_metric_square(views, size_m, max_error_px, min_baseline_m, intrinsics_poses=None):
+    """Fit a rigid 6-DoF square of known edge length size_m when unconstrained DLT amplifies depth noise."""
+    h = 0.5 * size_m
+    sq = np.array([[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]], dtype=np.float64)
+    seeds = []
+    if intrinsics_poses is not None:
+        for (_, pts, _), (K, T_ac) in zip(views, intrinsics_poses):
+            ok, rvec, tvec = cv2.solvePnP(sq, pts.astype(np.float64), K, None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            if ok:
+                T_cv = np.eye(4, dtype=np.float64)
+                T_cv[:3, :3], _ = cv2.Rodrigues(rvec)
+                T_cv[:3, 3] = tvec.ravel()
+                seeds.append(T_ac @ ARKIT_FROM_CV @ T_cv)
+    centers = np.array([c for _, _, c in views])
+    for i, j in _baseline_pairs(centers, min_baseline_m, max_pairs=48):
+        pts = [_dlt([(views[i][0], views[i][1][k], views[i][2]),
+                     (views[j][0], views[j][1][k], views[j][2])]) for k in range(4)]
+        if any(p is None for p in pts):
+            continue
+        try:
+            seeds.append(rigid_fit(sq, np.array(pts, dtype=np.float64)))
+        except ValueError:
+            continue
+    best = None
+    for T0 in seeds:
+        c0 = (sq @ T0[:3, :3].T) + T0[:3, 3]
+        errs = np.stack([_reprojection_errors(c0[k], [(P, xy[k], c) for P, xy, c in views]) for k in range(4)])
+        worst = np.max(errs, axis=0)
+        mask = worst <= max_error_px
+        sc = (int(mask.sum()), -float(np.sum(np.minimum(worst, max_error_px) ** 2)))
+        if best is None or sc > best[0]:
+            best = (sc, mask, T0)
+    if best is None or best[0][0] < 3:
+        raise ValueError("Excessive reprojection error")
+    inliers = [views[k] for k in np.flatnonzero(best[1])]
+    T_cur = best[2]
+    for _ in range(4):
+        x0 = np.r_[Rotation.from_matrix(T_cur[:3, :3]).as_rotvec(), T_cur[:3, 3]]
+        def _res(x):
+            R = Rotation.from_rotvec(x[:3]).as_matrix()
+            c3 = (sq @ R.T) + x[3:]
+            out = []
+            for P, xy, _ in inliers:
+                q = c3 @ P[:, :3].T + P[:, 3]
+                z = np.where(q[:, 2] > 0.05, q[:, 2], 0.05)
+                out.append((q[:, :2] / z[:, None] - xy).ravel())
+            return np.concatenate(out)
+        opt = least_squares(_res, x0, method="lm", max_nfev=40)
+        T_cur = np.eye(4, dtype=np.float64)
+        T_cur[:3, :3] = Rotation.from_rotvec(opt.x[:3]).as_matrix()
+        T_cur[:3, 3] = opt.x[3:]
+        c3 = (sq @ T_cur[:3, :3].T) + T_cur[:3, 3]
+        errs = np.stack([_reprojection_errors(c3[k], [(P, xy[k], c) for P, xy, c in inliers]) for k in range(4)])
+        keep = np.max(errs, axis=0) <= max_error_px
+        if int(keep.sum()) < 3:
+            raise ValueError("Excessive reprojection error")
+        if keep.all():
+            break
+        inliers = [inliers[k] for k in np.flatnonzero(keep)]
+    c3 = (sq @ T_cur[:3, :3].T) + T_cur[:3, 3]
+    errors = [_check_geometry(c3[k], [(P, xy[k], c) for P, xy, c in inliers],
+                              max_error_px, min_baseline_m) for k in range(4)]
+    edges = np.linalg.norm(c3 - np.roll(c3, 1, axis=0), axis=1)
+    return c3, inliers, max(errors), edges
+
+
+def estimate_tag(views, size_m, max_views=60, max_error_px=3.0, min_baseline_m=0.08, *, intrinsics_poses=None):
+    if not np.isfinite(size_m) or size_m <= 0:
+        raise ValueError("Invalid measured tag size")
+    total_views = len(views)
+    if total_views < 3:
+        raise ValueError("Need at least three views")
+    # Cap quadratic baseline checks and retain samples across the trajectory.
+    if total_views > max_views:
+        sel = np.linspace(0, total_views - 1, max_views, dtype=int)
+        views = [views[i] for i in sel]
+        if intrinsics_poses is not None:
+            intrinsics_poses = [intrinsics_poses[i] for i in sel]
+    centers = np.array([c for _, _, c in views])
+    if np.max(np.linalg.norm(centers[:, None] - centers[None, :], axis=2)) < min_baseline_m:
+        raise ValueError("Insufficient camera baseline")
+    try:
+        corners, inliers, max_err, edges = _triangulate_unconstrained(views, size_m, max_error_px, min_baseline_m)
+    except ValueError as exc:
+        if str(exc) not in (
+            "Measured marker size inconsistent with reconstruction",
+            "Invalid marker diagonal",
+            "Excessive reprojection error",
+        ):
+            raise
+        try:
+            corners, inliers, max_err, edges = _fit_metric_square(
+                views, size_m, max_error_px, min_baseline_m, intrinsics_poses=intrinsics_poses
+            )
+        except ValueError:
+            raise exc
     return corners.tolist(), {"views": len(inliers), "total_views": total_views,
-                               "max_reprojection_px": max(errors),
+                               "max_reprojection_px": max_err,
                                "edge_lengths_m": edges.tolist()}
 
 
@@ -244,8 +337,10 @@ def extract(root, registry):
     cal = load_calibration(root)
     use_dist = has_distortion(cal)
     observations = {}
+    intrinsics_poses = {}
     native_telemetry = {}
     focal_samples = []
+    max_rgb_width = 0
     rejected_frames = []
     frame_count = 0
     previous_timestamp = -float("inf")
@@ -256,8 +351,10 @@ def extract(root, registry):
             if not np.isfinite(timestamp) or timestamp <= previous_timestamp:
                 raise ValueError("Non-monotonic timestamp")
             K = np.asarray(meta["intrinsics"], float)
-            P = projection(K, meta["T_arkit_camera"])
-            center = np.asarray(meta["T_arkit_camera"], float)[:3, 3]
+            T_ac = np.asarray(meta["T_arkit_camera"], float)
+            P = projection(K, T_ac)
+            center = T_ac[:3, 3]
+            max_rgb_width = max(max_rgb_width, int(meta["rgb_width"]))
             focal_samples.append(float(0.5 * (K[0, 0] + K[1, 1])))
             tags_path = folder / "apriltags.json"
             frame_native = {}
@@ -285,6 +382,7 @@ def extract(root, registry):
                     if use_dist:
                         pts = undistort_pixels(pts, meta["intrinsics"], cal["distortion"])
                     observations.setdefault(tag, []).append((P, pts, center))
+                    intrinsics_poses.setdefault(tag, []).append((K, T_ac))
                     if tag in frame_native:
                         nd = frame_native[tag]
                         if nd.get("decision_margin") is not None:
@@ -294,6 +392,7 @@ def extract(root, registry):
         except (ValueError, KeyError, OSError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
             rejected_frames.append({"frame": folder.name, "reason": str(exc)})
     focal_px = float(np.median(focal_samples)) if focal_samples else None
+    eff_max_error_px = 4.5 if max_rgb_width >= 1280 else 3.0
     result = {"units": "m", "family": "tag36h11", "session_id": manifest["session_id"],
               "corners": {}, "checkpoint_corners": {}, "quality": {}, "marker_reports": {},
               "rejected_tags": {}, "rejected_frames": rejected_frames,
@@ -304,7 +403,12 @@ def extract(root, registry):
         try:
             if sizes[tag] is None:
                 raise ValueError("Printed marker size not measured")
-            corners, quality = estimate_tag(views, float(sizes[tag]))
+            corners, quality = estimate_tag(
+                views,
+                float(sizes[tag]),
+                max_error_px=eff_max_error_px,
+                intrinsics_poses=intrinsics_poses.get(tag),
+            )
             if is_cp:
                 result["checkpoint_corners"][str(tag)] = corners
             else:

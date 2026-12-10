@@ -134,12 +134,21 @@ struct DiagnosticsAndJobsView: View {
                                 }
                                 Text("\(job.stage) (\(Int((job.progress ?? 0.0) * 100))%)")
                                     .font(.caption)
+                                if job.state == "running" || job.state == "queued" {
+                                    ProgressView(value: min(max(job.progress ?? 0.0, 0.0), 1.0))
+                                        .progressViewStyle(.linear)
+                                }
                                 HStack(spacing: 8) {
                                     if job.state == "running" || job.state == "queued" {
-                                        Button("Pause") { Task { await client.pauseJob(job.id) } }
-                                            .buttonStyle(.bordered)
+                                        if job.kind == "reconstruct" {
+                                            Button("Pause") { Task { await client.pauseJob(job.id) } }
+                                                .buttonStyle(.bordered)
+                                        }
                                         Button("Cancel") { Task { await client.cancelJob(job.id) } }
                                             .buttonStyle(.bordered)
+                                        Button("Kill", role: .destructive) { Task { await client.killJob(job.id) } }
+                                            .buttonStyle(.borderedProminent)
+                                            .tint(.red)
                                     }
                                     if job.resumable == true {
                                         Button("Resume") { Task { await client.resumeJob(job.id) } }

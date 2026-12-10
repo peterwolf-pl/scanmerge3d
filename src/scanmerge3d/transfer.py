@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Depends
 from pydantic import BaseModel, Field
+from . import object_take
 from .floorplan import COORDINATE_STATUS, parse_roomplan
 from .layout import frame_directories
 
@@ -25,6 +26,9 @@ MAX_FILE = 32 * 1024 * 1024
 MAX_FILES = 100000
 MAX_SESSION = 100 * 1024**3
 PATH = re.compile(r"(?:manifest\.json|(?:segment_\d{6}/)?frame_\d{8}/(?:rgb\.jpg|frame\.json|depth\.f32le|confidence\.u8|smoothed_depth\.f32le|smoothed_confidence\.u8|apriltags\.json))")
+OBJECT_TAKE_PATH = re.compile(
+    r"(?:take\.json|photos/[0-9a-f-]+/photo_\d{8}\.jpg|metadata/photo_\d{8}/(?:photo\.json|exif\.plist|depth\.f32le|confidence\.u8))"
+)
 HASH = re.compile(r"[0-9a-f]{64}")
 
 class FileSpec(BaseModel):
@@ -58,19 +62,19 @@ def canonical_id(value):
         raise HTTPException(400,"Invalid session UUID")
     return ident
 
-def validate_offer(offer):
+def validate_offer(offer, *, path_re=PATH, required_file="manifest.json"):
     ident=canonical_id(offer.session_id)
     entries={}
     total=0
     for f in offer.files:
-        if not PATH.fullmatch(f.path) or not HASH.fullmatch(f.sha256) or f.path in entries:
+        if not path_re.fullmatch(f.path) or not HASH.fullmatch(f.sha256) or f.path in entries:
             raise HTTPException(400,"Invalid or duplicate file path/hash")
         entries[f.path]={"size":f.size,"sha256":f.sha256}
         total+=f.size
         if total>MAX_SESSION:
             raise HTTPException(413,"Session exceeds transfer limit")
-    if "manifest.json" not in entries:
-        raise HTTPException(400,"Missing manifest")
+    if required_file not in entries:
+        raise HTTPException(400,f"Missing {required_file.replace('.json', '')}")
     return ident,entries
 
 def digest_file(path):
@@ -90,6 +94,8 @@ def create_app(workspace,token):
     captures=root/"captures"; captures.mkdir(parents=True,exist_ok=True)
     plans_dir=root/"plans"; plans_dir.mkdir(parents=True,exist_ok=True)
     staging=captures/".incoming"; staging.mkdir(exist_ok=True)
+    obj_store=root/"object-takes"; obj_store.mkdir(parents=True,exist_ok=True)
+    obj_staging=captures/".incoming-objects"; obj_staging.mkdir(exist_ok=True)
     lock=RLock()
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 
@@ -104,6 +110,9 @@ def create_app(workspace,token):
     def dirs(ident):
         return staging/ident,captures/(ident+".scanmerge")
 
+    def obj_dirs(ident):
+        return obj_staging/ident,obj_store/ident
+
     def load(ident):
         stage,final=dirs(ident)
         if final.exists():
@@ -112,6 +121,86 @@ def create_app(workspace,token):
             return stage,json.loads((stage/"offer.json").read_text())
         except FileNotFoundError:
             raise HTTPException(404,"Offer not found")
+
+    def load_obj(ident):
+        stage,final=obj_dirs(ident)
+        if final.exists():
+            raise HTTPException(409,"Object take already published")
+        try:
+            return stage,json.loads((stage/"offer.json").read_text())
+        except FileNotFoundError:
+            raise HTTPException(404,"Offer not found")
+
+    def _begin_stage(stage: Path, entries: dict) -> tuple[list[str], dict[str, int]]:
+        stage.mkdir(exist_ok=True)
+        index = stage / "offer.json"
+        if index.exists():
+            if json.loads(index.read_text()) != entries:
+                raise HTTPException(409, "Offer changed; use a different session UUID")
+        else:
+            temp = stage / (".offer-" + uuid4().hex)
+            temp.write_text(json.dumps(entries, sort_keys=True))
+            os.replace(temp, index)
+        payload = stage / "payload"
+        payload.mkdir(exist_ok=True)
+        missing = []
+        partial = {}
+        for name, spec in entries.items():
+            if not verified(payload / name, spec):
+                missing.append(name)
+                part_file = payload / (name + ".part")
+                if part_file.is_file() and not part_file.is_symlink():
+                    psz = part_file.stat().st_size
+                    if 0 < psz < spec["size"]:
+                        partial[name] = int(psz)
+        return missing, partial
+
+    async def _staged_upload(ident: str, name: str, request: Request, loader):
+        offset_hdr = request.headers.get("x-scanmerge-offset")
+        resume_offset = int(offset_hdr) if offset_hdr and offset_hdr.isdigit() else 0
+        with lock:
+            stage, entries = loader(ident)
+            if name not in entries:
+                raise HTTPException(404, "File not in offer")
+            spec = entries[name]
+            target = stage / "payload" / name
+            part_target = stage / "payload" / (name + ".part")
+            if verified(target, spec):
+                part_target.unlink(missing_ok=True)
+                return {"verified": True, "resumed_from": 0}
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if resume_offset > 0:
+                if not part_target.is_file() or part_target.stat().st_size != resume_offset:
+                    raise HTTPException(409, "Partial file offset mismatch")
+                temporary = part_target
+            else:
+                part_target.unlink(missing_ok=True)
+                temporary = stage / (".file-" + uuid4().hex)
+        mode = "ab" if resume_offset > 0 else "xb"
+        size = resume_offset
+        incomplete_exit = True
+        try:
+            with temporary.open(mode) as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > spec["size"]:
+                        raise HTTPException(413, "File exceeds declared size")
+                    f.write(chunk)
+            if size < spec["size"] and resume_offset >= 0 and request.headers.get("x-scanmerge-allow-partial") == "1":
+                if temporary != part_target:
+                    os.replace(temporary, part_target)
+                incomplete_exit = False
+                return {"verified": False, "partial_bytes": int(size)}
+            if size != spec["size"] or not hmac.compare_digest(digest_file(temporary), spec["sha256"]):
+                raise HTTPException(422, "File integrity mismatch")
+            with lock:
+                loader(ident)
+                os.replace(temporary, target)
+            incomplete_exit = False
+            return {"verified": True, "resumed_from": resume_offset}
+        finally:
+            if incomplete_exit and temporary != part_target:
+                temporary.unlink(missing_ok=True)
 
     @app.get("/v1/health")
     def health():
@@ -149,7 +238,12 @@ def create_app(workspace,token):
                 })
             except (OSError, ValueError):
                 continue
-        return {"published_sessions": published_sessions, "pending_staging": pending}
+        return {
+            "published_sessions": published_sessions,
+            "pending_staging": pending,
+            "roomplans": sorted(p.name for p in plans_dir.glob("*.roomplan.json") if p.is_file() and not p.is_symlink()),
+            "object_takes": sorted(p.name for p in obj_store.iterdir() if p.is_dir() and not p.name.startswith(".") and not p.is_symlink()),
+        }
 
     @app.post("/v1/offer",dependencies=[Depends(auth)])
     def begin(offer: Offer):
@@ -163,76 +257,13 @@ def create_app(workspace,token):
                 if actual==set(entries) and all(verified(final/n,s) for n,s in entries.items()):
                     return {"session_id":ident,"published":True,"missing":[]}
                 raise HTTPException(409,"Session UUID already published with different contents")
-            stage.mkdir(exist_ok=True)
-            index=stage/"offer.json"
-            if index.exists():
-                if json.loads(index.read_text())!=entries:
-                    raise HTTPException(409,"Offer changed; use a different session UUID")
-            else:
-                temp=stage/(".offer-"+uuid4().hex)
-                temp.write_text(json.dumps(entries,sort_keys=True))
-                os.replace(temp,index)
-            payload=stage/"payload"; payload.mkdir(exist_ok=True)
-            missing=[]
-            partial={}
-            for name,spec in entries.items():
-                if not verified(payload/name,spec):
-                    missing.append(name)
-                    part_file = payload / (name + ".part")
-                    if part_file.is_file() and not part_file.is_symlink():
-                        psz = part_file.stat().st_size
-                        if 0 < psz < spec["size"]:
-                            partial[name] = int(psz)
+            missing, partial = _begin_stage(stage, entries)
             return {"session_id":ident,"published":False,"missing":missing,"partial":partial}
 
     @app.put("/v1/session/{session_id}/file/{name:path}",dependencies=[Depends(auth)])
     async def upload(session_id: str,name: str,request: Request):
         ident=canonical_id(session_id)
-        offset_hdr = request.headers.get("x-scanmerge-offset")
-        resume_offset = int(offset_hdr) if offset_hdr and offset_hdr.isdigit() else 0
-        with lock:
-            stage,entries=load(ident)
-            if name not in entries:
-                raise HTTPException(404,"File not in offer")
-            spec=entries[name]
-            target=stage/"payload"/name
-            part_target=stage/"payload"/(name+".part")
-            if verified(target,spec):
-                part_target.unlink(missing_ok=True)
-                return {"verified":True, "resumed_from": 0}
-            target.parent.mkdir(parents=True,exist_ok=True)
-            if resume_offset > 0:
-                if not part_target.is_file() or part_target.stat().st_size != resume_offset:
-                    raise HTTPException(409, "Partial file offset mismatch")
-                temporary = part_target
-            else:
-                part_target.unlink(missing_ok=True)
-                temporary = stage / (".file-" + uuid4().hex)
-        mode = "ab" if resume_offset > 0 else "xb"
-        size = resume_offset
-        incomplete_exit = True
-        try:
-            with temporary.open(mode) as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > spec["size"]:
-                        raise HTTPException(413,"File exceeds declared size")
-                    f.write(chunk)
-            if size < spec["size"] and resume_offset >= 0 and request.headers.get("x-scanmerge-allow-partial") == "1":
-                if temporary != part_target:
-                    os.replace(temporary, part_target)
-                incomplete_exit = False
-                return {"verified": False, "partial_bytes": int(size)}
-            if size != spec["size"] or not hmac.compare_digest(digest_file(temporary), spec["sha256"]):
-                raise HTTPException(422,"File integrity mismatch")
-            with lock:
-                load(ident)
-                os.replace(temporary,target)
-            incomplete_exit = False
-            return {"verified":True, "resumed_from": resume_offset}
-        finally:
-            if incomplete_exit and temporary != part_target:
-                temporary.unlink(missing_ok=True)
+        return await _staged_upload(ident, name, request, load)
 
     @app.post("/v1/session/{session_id}/publish",dependencies=[Depends(auth)])
     def publish(session_id: str):
@@ -277,6 +308,51 @@ def create_app(workspace,token):
             try: stage.rmdir()
             except OSError: pass
             return {"published":True,"session_id":ident}
+
+    @app.post("/v1/object-take/offer", dependencies=[Depends(auth)])
+    def begin_object_take(offer: Offer):
+        ident, entries = validate_offer(offer, path_re=OBJECT_TAKE_PATH, required_file="take.json")
+        with lock:
+            stage, final = obj_dirs(ident)
+            if final.exists():
+                src_dir = final / "source"
+                actual = (
+                    {
+                        p.relative_to(src_dir).as_posix()
+                        for p in src_dir.rglob("*")
+                        if p.is_symlink() or (p.name != ".DS_Store" and p.is_file())
+                    }
+                    if src_dir.is_dir()
+                    else set()
+                )
+                if actual == set(entries) and all(verified(src_dir / n, s) for n, s in entries.items()):
+                    return {"session_id": ident, "published": True, "missing": []}
+                raise HTTPException(409, "Object take UUID already published with different contents")
+            missing, partial = _begin_stage(stage, entries)
+            return {"session_id": ident, "published": False, "missing": missing, "partial": partial}
+
+    @app.put("/v1/object-take/{session_id}/file/{name:path}", dependencies=[Depends(auth)])
+    async def upload_object_take_file(session_id: str, name: str, request: Request):
+        ident = canonical_id(session_id)
+        return await _staged_upload(ident, name, request, load_obj)
+
+    @app.post("/v1/object-take/{session_id}/publish", dependencies=[Depends(auth)])
+    def publish_object_take(session_id: str):
+        ident = canonical_id(session_id)
+        with lock:
+            stage, entries = load_obj(ident)
+            payload = stage / "payload"
+            if not all(verified(payload / n, s) for n, s in entries.items()):
+                raise HTTPException(409, "Object take incomplete or corrupt")
+            try:
+                t = json.loads((payload / "take.json").read_text())
+                if canonical_id(t["session_id"]) != ident or t.get("state") not in ("finished", "partial"):
+                    raise ValueError("Expected finalized matching object take")
+                summary = object_take.import_take(payload, root)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                raise HTTPException(422, str(exc))
+            shutil.rmtree(stage, ignore_errors=True)
+            return {"published": True, "session_id": ident, "count": summary["count"]}
 
     @app.get("/v1/roomplans", dependencies=[Depends(auth)])
     def list_roomplans():

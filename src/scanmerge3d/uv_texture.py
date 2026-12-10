@@ -153,6 +153,12 @@ def schedule_atlas_config(
             pgsize = os.sysconf("SC_PAGE_SIZE")
             if isinstance(pages, int) and isinstance(pgsize, int) and pages > 0:
                 avail = pages * pgsize
+            # On macOS, SC_AVPHYS_PAGES excludes inactive/reclaimable file-cache pages;
+            # consider total physical RAM when computing the bounded frame cache budget.
+            if platform.system() == "Darwin":
+                phys_pages = os.sysconf("SC_PHYS_PAGES")
+                if isinstance(phys_pages, int) and isinstance(pgsize, int) and phys_pages > 0:
+                    avail = max(avail or 0, int(phys_pages * pgsize * 0.5))
         except (OSError, ValueError, AttributeError):
             avail = None
 
@@ -177,8 +183,8 @@ def schedule_atlas_config(
         if downscaled:
             reasons.append(f"Adjusted atlas={effective_atlas}, block={effective_block} for available RAM budget")
 
-    cache_budget_bytes = int(min(512 * 1024 * 1024, max(48 * 1024 * 1024, (avail or 2 * 1024**3) * 0.12)))
-    cache_items = 32 if cache_budget_bytes >= 256 * 1024 * 1024 else 16
+    cache_budget_bytes = int(min(1536 * 1024 * 1024, max(48 * 1024 * 1024, (avail or 2 * 1024**3) * 0.20)))
+    cache_items = max(32, min(256, cache_budget_bytes // (4 * 1024 * 1024)))
     return {
         "requested_atlas_size": req_atlas,
         "atlas_size": int(effective_atlas),
@@ -193,6 +199,9 @@ def schedule_atlas_config(
 def linear_rgb(rgb: np.ndarray) -> np.ndarray:
     c = np.asarray(rgb, dtype=np.float32) / np.float32(255.0)
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(np.float32, copy=False)
+
+
+_SRGB_TO_LINEAR_LUT = linear_rgb(np.arange(256, dtype=np.uint8))
 
 
 def srgb_u8(linear: np.ndarray) -> np.ndarray:
@@ -400,53 +409,68 @@ def _texel_frame_observations(
 ):
     h, w = rgb.shape[:2]
     dh, dw = depth.shape
-    proj = pts @ P[:3, :3].T + P[:3, 3]
-    z = proj[:, 2]
-    inside = (z > 0.15) & (z < 5.0)
+    P32 = np.asarray(P, dtype=np.float32)
+    pts32 = np.asarray(pts, dtype=np.float32)
+    z = pts32 @ P32[2, :3] + P32[2, 3]
+    inside = (z > np.float32(0.15)) & (z < np.float32(5.0))
     if not np.any(inside):
         return None
     ids = np.flatnonzero(inside)
-    uv = proj[ids, :2] / z[ids, None]
-    dxy = (uv + 0.5) * np.array([dw / float(w), dh / float(h)]) - 0.5
+    pts_sel = pts32[ids]
+    z_sel = z[ids]
+    inv_z = np.float32(1.0) / z_sel
+    uv0 = (pts_sel @ P32[0, :3] + P32[0, 3]) * inv_z
+    uv1 = (pts_sel @ P32[1, :3] + P32[1, 3]) * inv_z
+    sx_d = np.float32(dw / float(w))
+    sy_d = np.float32(dh / float(h))
+    dxy0 = (uv0 + np.float32(0.5)) * sx_d - np.float32(0.5)
+    dxy1 = (uv1 + np.float32(0.5)) * sy_d - np.float32(0.5)
     in_img = (
-        (uv[:, 0] >= 0.0) & (uv[:, 0] < w - 1.0)
-        & (uv[:, 1] >= 0.0) & (uv[:, 1] < h - 1.0)
-        & (dxy[:, 0] >= 0.0) & (dxy[:, 0] < dw - 1.0)
-        & (dxy[:, 1] >= 0.0) & (dxy[:, 1] < dh - 1.0)
+        (uv0 >= 0.0) & (uv0 < w - 1.0)
+        & (uv1 >= 0.0) & (uv1 < h - 1.0)
+        & (dxy0 >= 0.0) & (dxy0 < dw - 1.0)
+        & (dxy1 >= 0.0) & (dxy1 < dh - 1.0)
     )
     if not np.any(in_img):
         return None
-    ids, uv, dxy, z_sel = ids[in_img], uv[in_img], dxy[in_img], z[ids[in_img]]
+    ids = ids[in_img]
+    uv = np.column_stack((uv0[in_img], uv1[in_img]))
+    dxy0 = dxy0[in_img]
+    dxy1 = dxy1[in_img]
+    z_sel = z_sel[in_img]
 
-    rays = T[:3, 3] - pts[ids]
-    r_len = np.maximum(np.linalg.norm(rays, axis=1), 1e-12)
-    cosine = np.abs(np.sum(normals[ids] * rays, axis=1)) / r_len
-    front = cosine >= 0.35
+    cam_pos = np.asarray(T[:3, 3], dtype=np.float32)
+    rays = cam_pos - pts32[ids]
+    r_len = np.maximum(np.sqrt(np.sum(rays * rays, axis=1)), np.float32(1e-12))
+    nrm32 = np.asarray(normals, dtype=np.float32)
+    cosine = np.abs(np.sum(nrm32[ids] * rays, axis=1)) / r_len
+    front = cosine >= np.float32(0.35)
     if not np.any(front):
         return None
-    ids, uv, dxy, z_sel, cosine = ids[front], uv[front], dxy[front], z_sel[front], cosine[front]
+    ids = ids[front]
+    uv = uv[front]
+    dxy0 = dxy0[front]
+    dxy1 = dxy1[front]
+    z_sel = z_sel[front]
+    cosine = cosine[front]
 
-    dx0 = np.floor(dxy[:, 0]).astype(np.int32)
-    dy0 = np.floor(dxy[:, 1]).astype(np.int32)
-    ds = np.column_stack([
-        depth[dy0, dx0],
-        depth[dy0, dx0 + 1],
-        depth[dy0 + 1, dx0],
-        depth[dy0 + 1, dx0 + 1],
-    ])
-    cs = np.column_stack([
-        confidence[dy0, dx0],
-        confidence[dy0, dx0 + 1],
-        confidence[dy0 + 1, dx0],
-        confidence[dy0 + 1, dx0 + 1],
-    ])
-    d_err = np.max(np.abs(ds - z_sel[:, None]), axis=1)
-    # Also reject depth jump discontinuities to avoid foreground/background color bleeding at silhouettes.
-    d_jump = np.ptp(ds, axis=1)
+    dx0 = dxy0.astype(np.int32)
+    dy0 = dxy1.astype(np.int32)
+    d00 = depth[dy0, dx0]
+    d01 = depth[dy0, dx0 + 1]
+    d10 = depth[dy0 + 1, dx0]
+    d11 = depth[dy0 + 1, dx0 + 1]
+    c_ok = (confidence[dy0, dx0] == 2) & (confidence[dy0, dx0 + 1] == 2) & (confidence[dy0 + 1, dx0] == 2) & (confidence[dy0 + 1, dx0 + 1] == 2)
+    d_min = np.minimum(np.minimum(d00, d01), np.minimum(d10, d11))
+    d_max = np.maximum(np.maximum(d00, d01), np.maximum(d10, d11))
+    d_err = np.maximum(np.abs(d_min - z_sel), np.abs(d_max - z_sel))
+    d_jump = d_max - d_min
     agree = (
-        np.all(np.isfinite(ds) & (ds >= 0.15) & (ds <= 5.0) & (cs == 2), axis=1)
-        & (d_err <= tolerance)
-        & (d_jump <= max(0.06, 2.5 * tolerance))
+        c_ok
+        & np.isfinite(d_min) & np.isfinite(d_max)
+        & (d_min >= np.float32(0.15)) & (d_max <= np.float32(5.0))
+        & (d_err <= np.float32(tolerance))
+        & (d_jump <= np.float32(max(0.06, 2.5 * tolerance)))
     )
     if not np.any(agree):
         return None
@@ -456,29 +480,41 @@ def _texel_frame_observations(
     cosine = cosine[agree]
     err = d_err[agree]
 
-    ix = np.floor(uv[:, 0]).astype(np.int32)
-    iy = np.floor(uv[:, 1]).astype(np.int32)
-    ax = (uv[:, 0] - ix).astype(np.float32)
-    by = (uv[:, 1] - iy).astype(np.float32)
+    ix = uv[:, 0].astype(np.int32)
+    iy = uv[:, 1].astype(np.int32)
+    ax = uv[:, 0] - ix
+    by = uv[:, 1] - iy
+    oma = np.float32(1.0) - ax
+    omb = np.float32(1.0) - by
+    if rgb.dtype == np.uint8:
+        c00 = _SRGB_TO_LINEAR_LUT[rgb[iy, ix]]
+        c10 = _SRGB_TO_LINEAR_LUT[rgb[iy, ix + 1]]
+        c01 = _SRGB_TO_LINEAR_LUT[rgb[iy + 1, ix]]
+        c11 = _SRGB_TO_LINEAR_LUT[rgb[iy + 1, ix + 1]]
+    else:
+        c00 = linear_rgb(rgb[iy, ix])
+        c10 = linear_rgb(rgb[iy, ix + 1])
+        c01 = linear_rgb(rgb[iy + 1, ix])
+        c11 = linear_rgb(rgb[iy + 1, ix + 1])
     col = (
-        linear_rgb(rgb[iy, ix]) * ((1.0 - ax) * (1.0 - by))[:, None]
-        + linear_rgb(rgb[iy, ix + 1]) * (ax * (1.0 - by))[:, None]
-        + linear_rgb(rgb[iy + 1, ix]) * ((1.0 - ax) * by)[:, None]
-        + linear_rgb(rgb[iy + 1, ix + 1]) * (ax * by)[:, None]
-    ).astype(np.float32, copy=False)
+        c00 * (oma * omb)[:, None]
+        + c10 * (ax * omb)[:, None]
+        + c01 * (oma * by)[:, None]
+        + c11 * (ax * by)[:, None]
+    )
 
-    quality = max(0.2, min(1.0, float(sharpness) / 12.0))
-    # Border taper downweights extreme edges of the photo where vignetting/distortion peak
-    edge_x = np.minimum(uv[:, 0], (w - 1.0) - uv[:, 0]) / max(1.0, 0.08 * w)
-    edge_y = np.minimum(uv[:, 1], (h - 1.0) - uv[:, 1]) / max(1.0, 0.08 * h)
-    border_w = np.clip(np.minimum(edge_x, edge_y), 0.25, 1.0)
+    quality = np.float32(max(0.2, min(1.0, float(sharpness) / 12.0)))
+    edge_x = np.minimum(uv[:, 0], np.float32(w - 1.0) - uv[:, 0]) / np.float32(max(1.0, 0.08 * w))
+    edge_y = np.minimum(uv[:, 1], np.float32(h - 1.0) - uv[:, 1]) / np.float32(max(1.0, 0.08 * h))
+    border_w = np.clip(np.minimum(edge_x, edge_y), np.float32(0.25), np.float32(1.0))
+    z_safe = np.maximum(z_sel, np.float32(0.15))
     score = (
-        (1.0 - (err / tolerance) * 0.75)
-        * (cosine ** 2)
+        (np.float32(1.0) - (err / np.float32(tolerance)) * np.float32(0.75))
+        * (cosine * cosine)
         * quality
         * border_w
-        / (np.maximum(z_sel, 0.15) ** 2)
-    ).astype(np.float32, copy=False)
+        / (z_safe * z_safe)
+    )
 
     is_masked = np.zeros(len(ids), dtype=bool)
     if tag_mask is not None:
@@ -487,6 +523,119 @@ def _texel_frame_observations(
         is_masked = tag_mask[ry, rx]
 
     return ids, col, score, is_masked
+
+
+def _get_tag_mask(folder: Path, width: int, height: int, mask_cache: dict[tuple[Path, int, int], np.ndarray | None] | None) -> np.ndarray | None:
+    if mask_cache is None:
+        return apriltag_mask(folder, width, height)
+    key = (folder, width, height)
+    if key in mask_cache:
+        return mask_cache[key]
+    mask = apriltag_mask(folder, width, height)
+    mask_cache[key] = mask
+    return mask
+
+
+def _solve_exposure_and_wb(
+    probe_pts: np.ndarray,
+    probe_normals: np.ndarray,
+    visible_frames: list,
+    tolerance: float,
+    load_fn,
+    *,
+    tag_mask_mode: str,
+    harmonize: bool,
+    white_balance: bool,
+    mask_cache: dict | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Single-pass probe observation collection for exposure and white-balance gains."""
+    n_f = len(visible_frames)
+    gains = np.ones(n_f, dtype=np.float64)
+    wb_gains = np.ones((n_f, 3), dtype=np.float32)
+    if n_f <= 1 or len(probe_pts) == 0 or (not harmonize and not white_balance):
+        return gains, wb_gains
+
+    use_mask = tag_mask_mode != "archival"
+    obs_f, obs_k, obs_col, obs_w = [], [], [], []
+    for fi, (folder, m, _K, T, P, w, h, snapshots) in enumerate(visible_frames):
+        d, conf, rgb = load_fn(folder, m, w, h, snapshots)
+        sharp = float(m.get("quality", {}).get("sharpness", 12))
+        tmask = _get_tag_mask(folder, w, h, mask_cache) if use_mask else None
+        res = _texel_frame_observations(probe_pts, probe_normals, P, T, d, conf, rgb, sharp, tolerance, tmask)
+        if res is None:
+            continue
+        ids, col, score, is_masked = res
+        keep = (~is_masked) & (score > 0.0)
+        if not np.any(keep):
+            continue
+        obs_f.append(np.full(int(keep.sum()), fi, dtype=np.int32))
+        obs_k.append(ids[keep].astype(np.int32))
+        obs_col.append(col[keep])
+        obs_w.append(np.sqrt(score[keep].astype(np.float64)))
+
+    if not obs_f:
+        return gains, wb_gains
+
+    of_all = np.concatenate(obs_f)
+    ok_all = np.concatenate(obs_k)
+    col_all = np.concatenate(obs_col)
+    ow_all = np.concatenate(obs_w)
+
+    if harmonize:
+        lum = 0.2126 * col_all[:, 0] + 0.7152 * col_all[:, 1] + 0.0722 * col_all[:, 2]
+        cmax = np.max(col_all, axis=1)
+        keep_e = (lum >= 0.015) & (cmax <= 0.96)
+        if np.any(keep_e):
+            of, ok, oy, ow = of_all[keep_e], ok_all[keep_e], np.log(lum[keep_e].astype(np.float64)), ow_all[keep_e]
+            counts = np.bincount(ok, minlength=len(probe_pts))
+            shared = counts[ok] >= 2
+            if np.any(shared):
+                of, ok, oy, ow = of[shared], ok[shared], oy[shared], ow[shared]
+                _, compact_k = np.unique(ok, return_inverse=True)
+                n_k = int(compact_k.max()) + 1
+                W_k = np.bincount(compact_k, weights=ow, minlength=n_k)
+                R_k = np.bincount(compact_k, weights=ow * oy, minlength=n_k)
+                y_bar = R_k / np.maximum(W_k, 1e-12)
+                X = csr_matrix((ow, (compact_k, of)), shape=(n_k, n_f))
+                X_norm = diags(1.0 / np.maximum(W_k, 1e-12)) @ X
+                A = np.diag(np.asarray(X.sum(axis=0)).ravel()) - (X.T @ X_norm).toarray()
+                b = -np.bincount(of, weights=ow * (oy - y_bar[compact_k]), minlength=n_f)
+                nonzero_diag = np.diag(A) > 0
+                mean_diag = float(np.mean(np.diag(A)[nonzero_diag])) if np.any(nonzero_diag) else 1.0
+                A += np.eye(n_f) * max(1e-2, 1e-3 * mean_diag)
+                gains = np.exp(np.clip(np.linalg.solve(A, b), np.log(0.65), np.log(1.5)))
+
+    if white_balance:
+        col_adj = col_all * gains[of_all, None].astype(np.float32)
+        cmin = np.min(col_adj, axis=1)
+        cmax = np.max(col_adj, axis=1)
+        keep_w = (cmin >= 0.02) & (cmax <= 0.94)
+        if np.any(keep_w):
+            of, ok, oy, ow = of_all[keep_w], ok_all[keep_w], np.log(col_adj[keep_w].astype(np.float64)), ow_all[keep_w]
+            counts = np.bincount(ok, minlength=len(probe_pts))
+            shared = counts[ok] >= 2
+            if np.any(shared):
+                of, ok, oy, ow = of[shared], ok[shared], oy[shared], ow[shared]
+                _, compact_k = np.unique(ok, return_inverse=True)
+                n_k = int(compact_k.max()) + 1
+                W_k = np.bincount(compact_k, weights=ow, minlength=n_k)
+                X = csr_matrix((ow, (compact_k, of)), shape=(n_k, n_f))
+                X_norm = diags(1.0 / np.maximum(W_k, 1e-12)) @ X
+                A_base = np.diag(np.asarray(X.sum(axis=0)).ravel()) - (X.T @ X_norm).toarray()
+                nonzero_diag = np.diag(A_base) > 0
+                mean_diag = float(np.mean(np.diag(A_base)[nonzero_diag])) if np.any(nonzero_diag) else 1.0
+                A = A_base + np.eye(n_f) * max(5e-2, 5e-3 * mean_diag)
+                wbg = np.ones((n_f, 3), dtype=np.float64)
+                for ch in range(3):
+                    R_k = np.bincount(compact_k, weights=ow * oy[:, ch], minlength=n_k)
+                    y_bar = R_k / np.maximum(W_k, 1e-12)
+                    b = -np.bincount(of, weights=ow * (oy[:, ch] - y_bar[compact_k]), minlength=n_f)
+                    wbg[:, ch] = np.exp(np.clip(np.linalg.solve(A, b), np.log(0.80), np.log(1.25)))
+                lum_g = 0.2126 * wbg[:, 0] + 0.7152 * wbg[:, 1] + 0.0722 * wbg[:, 2]
+                wbg /= np.maximum(lum_g[:, None], 1e-6)
+                wb_gains = wbg.astype(np.float32)
+
+    return gains, wb_gains
 
 
 def estimate_exposure_gains(
@@ -681,8 +830,8 @@ def _dilate_gutter(atlas_rgb: np.ndarray, covered_mask: np.ndarray, valid_surfac
             sy0, sy1 = max(0, dy), h - max(0, -dy)
             sx0, sx1 = max(0, dx), w - max(0, -dx)
             m = filled[sy0:sy1, sx0:sx1]
-            acc[y0:y1, x0:x1][m] += out[sy0:sy1, sx0:sx1][m]
-            cnt[y0:y1, x0:x1][m] += 1
+            acc[y0:y1, x0:x1] += out[sy0:sy1, sx0:sx1] * m[:, :, None]
+            cnt[y0:y1, x0:x1] += m
         upd = target & (cnt > 0)
         if not np.any(upd):
             break
@@ -926,6 +1075,7 @@ def bake_atlas(
             block_aabbs.append((b_pts.min(0), b_pts.max(0)))
 
     # Probe points across mesh for consistent global exposure & white-balance harmonization
+    mask_cache: dict[tuple[Path, int, int], np.ndarray | None] = {}
     n_vis = len(visible_frames)
     gains = np.ones(n_vis, dtype=np.float64)
     wb_gains = np.ones((n_vis, 3), dtype=np.float32)
@@ -934,16 +1084,11 @@ def bake_atlas(
         step_f = max(1, len(f_centers) // 6000)
         probe_pts = f_centers[::step_f]
         probe_nrm = face_normals[::step_f]
-        if harmonize:
-            gains = estimate_exposure_gains(
-                probe_pts, probe_nrm, visible_frames, tolerance, load_fn,
-                tag_mask_mode=eff_mask_mode,
-            )
-        if white_balance:
-            wb_gains = estimate_white_balance_gains(
-                probe_pts, probe_nrm, visible_frames, tolerance, load_fn,
-                tag_mask_mode=eff_mask_mode, exposure_gains=gains,
-            )
+        gains, wb_gains = _solve_exposure_and_wb(
+            probe_pts, probe_nrm, visible_frames, tolerance, load_fn,
+            tag_mask_mode=eff_mask_mode, harmonize=harmonize, white_balance=white_balance,
+            mask_cache=mask_cache,
+        )
 
     block_cam_candidates = (
         index_frames_to_aabbs(visible_frames, block_aabbs, tolerance, visible_fn)
@@ -998,12 +1143,17 @@ def bake_atlas(
     permit_masked_fallback = eff_mask_mode == "prefer_clean"
     strict_clean = eff_mask_mode == "strict_clean"
 
-    for blk_i, (by, by_end, bx, bx_end) in enumerate(blocks):
+    def _check_cancel(blk_num: int) -> None:
         if cancel_event is not None:
             is_set = cancel_event() if callable(cancel_event) else bool(cancel_event.is_set())
             if is_set:
-                raise BakingCancelledError(f"UV baking cancelled before block {blk_i + 1}/{len(blocks)}")
+                raise BakingCancelledError(f"UV baking cancelled before block {blk_num}/{len(blocks)}")
 
+    # Resume any checkpointed blocks first, and group remaining blocks into bounded-texel batches
+    # so each candidate frame is decoded once per batch instead of once per block.
+    pending_blocks = []
+    for blk_i, (by, by_end, bx, bx_end) in enumerate(blocks):
+        _check_cancel(blk_i + 1)
         tri_sub = tri_map[by:by_end, bx:bx_end]
         ckpt_file = (ckpt_root / f"block_{by}_{bx}.npz") if ckpt_root is not None else None
         if ckpt_file is not None and ckpt_file.is_file():
@@ -1030,56 +1180,102 @@ def bake_atlas(
                         continue
             except (OSError, ValueError, KeyError):
                 pass
+        pending_blocks.append((blk_i, by, by_end, bx, bx_end, tri_sub, ckpt_file))
 
+    batch_texel_budget = max(bs * bs, 64 * bs * bs) if (len(blocks) > 4 and n_vis > 8) else 1
+    batches = []
+    cur_batch = []
+    cur_texels = 0
+    for item in pending_blocks:
+        blk_i, by, by_end, bx, bx_end, tri_sub, ckpt_file = item
         ly, lx, blk_tids, texel_pts, texel_normals = _block_texel_coords(
             tri_sub, vertices, faces, uv_px, face_normals, bx, by
         )
         nt = len(texel_pts)
-        unmasked_w = np.zeros(nt, dtype=acc_dtype)
-        unmasked_c = np.zeros((nt, 3), dtype=acc_dtype)
-        masked_w = np.zeros(nt, dtype=acc_dtype)
-        masked_c = np.zeros((nt, 3), dtype=acc_dtype)
-        unmasked_best_frame = np.full(nt, -1, dtype=np.int32)
-        unmasked_best_score = np.zeros(nt, dtype=np.float32)
-        masked_best_frame = np.full(nt, -1, dtype=np.int32)
-        masked_best_score = np.zeros(nt, dtype=np.float32)
-        best_view_c = np.zeros((nt, 3), dtype=np.float32) if multi_band else None
+        if cur_batch and (cur_texels + nt > batch_texel_budget or batch_texel_budget == 1):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_texels = 0
+        cur_batch.append((blk_i, by, by_end, bx, bx_end, tri_sub, ckpt_file, ly, lx, blk_tids, texel_pts, texel_normals))
+        cur_texels += nt
+    if cur_batch:
+        batches.append(cur_batch)
 
-        blk_bytes = (
+    for batch in batches:
+        _check_cancel(batch[0][0] + 1)
+        offsets = []
+        cur_off = 0
+        frame_to_blocks: dict[int, list[int]] = {}
+        for pos_in_batch, item in enumerate(batch):
+            blk_i = item[0]
+            nt = len(item[10])
+            offsets.append((cur_off, cur_off + nt))
+            cur_off += nt
+            for vi in block_cam_candidates[blk_i]:
+                frame_to_blocks.setdefault(vi, []).append(pos_in_batch)
+
+        total_nt = cur_off
+        batch_pts = np.vstack([item[10] for item in batch]) if len(batch) > 1 else batch[0][10]
+        batch_nrm = np.vstack([item[11] for item in batch]) if len(batch) > 1 else batch[0][11]
+        unmasked_w = np.zeros(total_nt, dtype=acc_dtype)
+        unmasked_c = np.zeros((total_nt, 3), dtype=acc_dtype)
+        masked_w = np.zeros(total_nt, dtype=acc_dtype)
+        masked_c = np.zeros((total_nt, 3), dtype=acc_dtype)
+        unmasked_best_frame = np.full(total_nt, -1, dtype=np.int32)
+        unmasked_best_score = np.zeros(total_nt, dtype=np.float32)
+        masked_best_frame = np.full(total_nt, -1, dtype=np.int32)
+        masked_best_score = np.zeros(total_nt, dtype=np.float32)
+        best_view_c = np.zeros((total_nt, 3), dtype=np.float32) if multi_band else None
+
+        batch_bytes = (
             unmasked_w.nbytes + unmasked_c.nbytes + masked_w.nbytes + masked_c.nbytes
             + unmasked_best_frame.nbytes + unmasked_best_score.nbytes
             + masked_best_frame.nbytes + masked_best_score.nbytes
             + (best_view_c.nbytes if best_view_c is not None else 0)
         )
-        if blk_bytes > peak_accum_bytes:
-            peak_accum_bytes = blk_bytes
+        if batch_bytes > peak_accum_bytes:
+            peak_accum_bytes = batch_bytes
 
-        blk_cands = block_cam_candidates[blk_i]
-        for vi in blk_cands:
+        for vi in sorted(frame_to_blocks):
+            _check_cancel(batch[0][0] + 1)
             fr = visible_frames[vi]
             folder, m, _K, T, P, w, h, snapshots = fr
             d, conf, rgb = load_fn(folder, m, w, h, snapshots)
             sharp = float(m.get("quality", {}).get("sharpness", 12))
             if not np.isfinite(sharp) or sharp < 0:
                 raise ValueError("Invalid sharpness")
-            tmask = apriltag_mask(folder, w, h) if use_mask else None
-            res = _texel_frame_observations(texel_pts, texel_normals, P, T, d, conf, rgb, sharp, tolerance, tmask)
+            tmask = _get_tag_mask(folder, w, h, mask_cache) if use_mask else None
+            scale_rgb = (np.float32(gains[vi]) * wb_gains[vi])[None, :]
+            orig_fi = frame_lookup[id(fr)]
+
+            b_positions = frame_to_blocks[vi]
+            if len(b_positions) == 1:
+                base_off, end_off = offsets[b_positions[0]]
+                pts_slice = batch_pts[base_off:end_off]
+                nrm_slice = batch_nrm[base_off:end_off]
+            elif len(b_positions) == len(batch):
+                base_off = 0
+                pts_slice = batch_pts
+                nrm_slice = batch_nrm
+            else:
+                base_off = offsets[b_positions[0]][0]
+                end_off = offsets[b_positions[-1]][1]
+                pts_slice = batch_pts[base_off:end_off]
+                nrm_slice = batch_nrm[base_off:end_off]
+
+            res = _texel_frame_observations(pts_slice, nrm_slice, P, T, d, conf, rgb, sharp, tolerance, tmask)
             if res is None:
                 continue
             ids, col, score, is_masked = res
-            scale_rgb = (np.float32(gains[vi]) * wb_gains[vi])[None, :]
+            if base_off:
+                ids = ids + base_off
             col = (col * scale_rgb).astype(np.float32, copy=False)
             weight = np.power(score, 3).astype(acc_dtype, copy=False)
-            orig_fi = frame_lookup[id(fr)]
 
-            if strict_clean:
-                # Track masked hit presence ONLY to report strictly excluded coverage, never touching RGB
-                if np.any(is_masked):
-                    mids = ids[is_masked]
-                    masked_w[mids] += weight[is_masked]
-                um = ~is_masked
-            else:
-                um = ~is_masked
+            if strict_clean and np.any(is_masked):
+                mids = ids[is_masked]
+                masked_w[mids] += weight[is_masked]
+            um = ~is_masked
 
             if np.any(um):
                 uids = ids[um]
@@ -1109,93 +1305,108 @@ def bake_atlas(
                     if best_view_c is not None:
                         best_view_c[bids] = col[is_masked][better]
 
-        has_u = unmasked_w > 0.0
-        has_m = (~has_u) & (masked_w > 0.0) if permit_masked_fallback else np.zeros(nt, dtype=bool)
-        strict_excluded = (~has_u) & (masked_w > 0.0) if strict_clean else np.zeros(nt, dtype=bool)
-        obs = has_u | has_m
-        missing_blk = ~obs
+        for pos_in_batch, item in enumerate(batch):
+            blk_i, by, by_end, bx, bx_end, tri_sub, ckpt_file, ly, lx, blk_tids, texel_pts, _ = item
+            _check_cancel(blk_i + 1)
+            s_off, e_off = offsets[pos_in_batch]
+            nt = e_off - s_off
+            b_uw = unmasked_w[s_off:e_off]
+            b_uc = unmasked_c[s_off:e_off]
+            b_mw = masked_w[s_off:e_off]
+            b_mc = masked_c[s_off:e_off]
+            b_ubf = unmasked_best_frame[s_off:e_off]
+            b_ubs = unmasked_best_score[s_off:e_off]
+            b_mbf = masked_best_frame[s_off:e_off]
+            b_mbs = masked_best_score[s_off:e_off]
+            b_bvc = best_view_c[s_off:e_off] if best_view_c is not None else None
 
-        blk_h, blk_w = tri_sub.shape
-        blk_rgb = np.full((blk_h, blk_w, 3), 128, dtype=np.uint8)
+            has_u = b_uw > 0.0
+            has_m = (~has_u) & (b_mw > 0.0) if permit_masked_fallback else np.zeros(nt, dtype=bool)
+            strict_excluded = (~has_u) & (b_mw > 0.0) if strict_clean else np.zeros(nt, dtype=bool)
+            obs = has_u | has_m
+            missing_blk = ~obs
 
-        if multi_band and best_view_c is not None and np.any(obs):
-            cons_lin_full = np.zeros((blk_h, blk_w, 3), dtype=np.float32)
-            best_lin_full = np.zeros((blk_h, blk_w, 3), dtype=np.float32)
-            act_full = np.zeros((blk_h, blk_w), dtype=bool)
-            if np.any(has_u):
-                cons_lin_full[ly[has_u], lx[has_u]] = (unmasked_c[has_u] / unmasked_w[has_u, None]).astype(np.float32)
-            if np.any(has_m):
-                cons_lin_full[ly[has_m], lx[has_m]] = (masked_c[has_m] / masked_w[has_m, None]).astype(np.float32)
-            best_lin_full[ly[obs], lx[obs]] = best_view_c[obs]
-            act_full[ly[obs], lx[obs]] = True
-            blended = _apply_multiband_block_detail(cons_lin_full, best_lin_full, act_full)
-            blk_rgb[ly[obs], lx[obs]] = srgb_u8(blended[ly[obs], lx[obs]])
-        else:
-            if np.any(has_u):
-                blk_rgb[ly[has_u], lx[has_u]] = srgb_u8(unmasked_c[has_u] / unmasked_w[has_u, None])
-            if np.any(has_m):
-                blk_rgb[ly[has_m], lx[has_m]] = srgb_u8(masked_c[has_m] / masked_w[has_m, None])
+            blk_h, blk_w = tri_sub.shape
+            blk_rgb = np.full((blk_h, blk_w, 3), 128, dtype=np.uint8)
 
-        blk_cov = np.zeros((blk_h, blk_w), dtype=bool)
-        blk_cov[ly[obs], lx[obs]] = True
-        blk_miss = np.zeros((blk_h, blk_w), dtype=bool)
-        blk_miss[ly[missing_blk], lx[missing_blk]] = True
+            if multi_band and b_bvc is not None and np.any(obs):
+                cons_lin_full = np.zeros((blk_h, blk_w, 3), dtype=np.float32)
+                best_lin_full = np.zeros((blk_h, blk_w, 3), dtype=np.float32)
+                act_full = np.zeros((blk_h, blk_w), dtype=bool)
+                if np.any(has_u):
+                    cons_lin_full[ly[has_u], lx[has_u]] = (b_uc[has_u] / b_uw[has_u, None]).astype(np.float32)
+                if np.any(has_m):
+                    cons_lin_full[ly[has_m], lx[has_m]] = (b_mc[has_m] / b_mw[has_m, None]).astype(np.float32)
+                best_lin_full[ly[obs], lx[obs]] = b_bvc[obs]
+                act_full[ly[obs], lx[obs]] = True
+                blended = _apply_multiband_block_detail(cons_lin_full, best_lin_full, act_full)
+                blk_rgb[ly[obs], lx[obs]] = srgb_u8(blended[ly[obs], lx[obs]])
+            else:
+                if np.any(has_u):
+                    blk_rgb[ly[has_u], lx[has_u]] = srgb_u8(b_uc[has_u] / b_uw[has_u, None])
+                if np.any(has_m):
+                    blk_rgb[ly[has_m], lx[has_m]] = srgb_u8(b_mc[has_m] / b_mw[has_m, None])
 
-        atlas_rgb[by:by_end, bx:bx_end] = blk_rgb
-        covered_mask[by:by_end, bx:bx_end] = blk_cov
-        missing_coverage_mask[by:by_end, bx:bx_end] = blk_miss
+            blk_cov = np.zeros((blk_h, blk_w), dtype=bool)
+            blk_cov[ly[obs], lx[obs]] = True
+            blk_miss = np.zeros((blk_h, blk_w), dtype=bool)
+            blk_miss[ly[missing_blk], lx[missing_blk]] = True
 
-        b_clean = int(np.count_nonzero(has_u))
-        b_fb = int(np.count_nonzero(has_m))
-        b_excl = int(np.count_nonzero(strict_excluded))
-        b_miss = int(np.count_nonzero(missing_blk))
-        clean_texels += b_clean
-        fallback_masked_texels += b_fb
-        strict_excluded_texels += b_excl
-        missing_coverage_texels += b_miss
+            atlas_rgb[by:by_end, bx:bx_end] = blk_rgb
+            covered_mask[by:by_end, bx:bx_end] = blk_cov
+            missing_coverage_mask[by:by_end, bx:bx_end] = blk_miss
 
-        texel_frame = np.where(has_u, unmasked_best_frame, np.where(has_m, masked_best_frame, -1))
-        texel_score = np.where(has_u, unmasked_best_score, np.where(has_m, masked_best_score, np.float32(0.0)))
-        obs_idx = np.flatnonzero(obs)
-        blk_tri_map: dict[int, tuple[float, int]] = {}
-        if len(obs_idx):
-            order = np.argsort(texel_score[obs_idx])
-            s_idx = obs_idx[order]
-            for s_t, s_sc, s_fr in zip(blk_tids[s_idx], texel_score[s_idx], texel_frame[s_idx]):
-                t_i = int(s_t)
-                sc_v = float(s_sc)
-                if sc_v > float(tri_best_score[t_i]):
-                    tri_best_score[t_i] = sc_v
-                    tri_best_frame[t_i] = int(s_fr)
-                    blk_tri_map[t_i] = (sc_v, int(s_fr))
+            b_clean = int(np.count_nonzero(has_u))
+            b_fb = int(np.count_nonzero(has_m))
+            b_excl = int(np.count_nonzero(strict_excluded))
+            b_miss = int(np.count_nonzero(missing_blk))
+            clean_texels += b_clean
+            fallback_masked_texels += b_fb
+            strict_excluded_texels += b_excl
+            missing_coverage_texels += b_miss
 
-        if ckpt_file is not None:
-            tids_arr = np.array(list(blk_tri_map.keys()), dtype=np.int32)
-            tsc_arr = np.array([blk_tri_map[t][0] for t in tids_arr], dtype=np.float32) if len(tids_arr) else np.empty(0, dtype=np.float32)
-            tfr_arr = np.array([blk_tri_map[t][1] for t in tids_arr], dtype=np.int32) if len(tids_arr) else np.empty(0, dtype=np.int32)
-            tmp_npz = ckpt_root / f".tmp-{uuid4().hex}.npz"
-            try:
-                np.savez(
-                    tmp_npz,
-                    fingerprint=np.array(cfg_fingerprint),
-                    rgb=blk_rgb,
-                    covered=blk_cov,
-                    missing=blk_miss,
-                    clean_texels=np.array(b_clean, dtype=np.int64),
-                    fallback_masked_texels=np.array(b_fb, dtype=np.int64),
-                    strict_excluded_texels=np.array(b_excl, dtype=np.int64),
-                    missing_coverage_texels=np.array(b_miss, dtype=np.int64),
-                    tri_ids=tids_arr,
-                    tri_scores=tsc_arr,
-                    tri_frames=tfr_arr,
-                )
-                tmp_npz.replace(ckpt_file)
-            finally:
-                tmp_npz.unlink(missing_ok=True)
+            texel_frame = np.where(has_u, b_ubf, np.where(has_m, b_mbf, -1))
+            texel_score = np.where(has_u, b_ubs, np.where(has_m, b_mbs, np.float32(0.0)))
+            obs_idx = np.flatnonzero(obs)
+            blk_tri_map: dict[int, tuple[float, int]] = {}
+            if len(obs_idx):
+                order = np.argsort(texel_score[obs_idx])
+                s_idx = obs_idx[order]
+                for s_t, s_sc, s_fr in zip(blk_tids[s_idx], texel_score[s_idx], texel_frame[s_idx]):
+                    t_i = int(s_t)
+                    sc_v = float(s_sc)
+                    if sc_v > float(tri_best_score[t_i]):
+                        tri_best_score[t_i] = sc_v
+                        tri_best_frame[t_i] = int(s_fr)
+                        blk_tri_map[t_i] = (sc_v, int(s_fr))
 
-        blocks_processed += 1
-        if progress is not None:
-            progress(blk_i + 1, len(blocks), f"Baked UV block {blk_i + 1}/{len(blocks)}")
+            if ckpt_file is not None:
+                tids_arr = np.array(list(blk_tri_map.keys()), dtype=np.int32)
+                tsc_arr = np.array([blk_tri_map[t][0] for t in tids_arr], dtype=np.float32) if len(tids_arr) else np.empty(0, dtype=np.float32)
+                tfr_arr = np.array([blk_tri_map[t][1] for t in tids_arr], dtype=np.int32) if len(tids_arr) else np.empty(0, dtype=np.int32)
+                tmp_npz = ckpt_root / f".tmp-{uuid4().hex}.npz"
+                try:
+                    np.savez(
+                        tmp_npz,
+                        fingerprint=np.array(cfg_fingerprint),
+                        rgb=blk_rgb,
+                        covered=blk_cov,
+                        missing=blk_miss,
+                        clean_texels=np.array(b_clean, dtype=np.int64),
+                        fallback_masked_texels=np.array(b_fb, dtype=np.int64),
+                        strict_excluded_texels=np.array(b_excl, dtype=np.int64),
+                        missing_coverage_texels=np.array(b_miss, dtype=np.int64),
+                        tri_ids=tids_arr,
+                        tri_scores=tsc_arr,
+                        tri_frames=tfr_arr,
+                    )
+                    tmp_npz.replace(ckpt_file)
+                finally:
+                    tmp_npz.unlink(missing_ok=True)
+
+            blocks_processed += 1
+            if progress is not None:
+                progress(blk_i + 1, len(blocks), f"Baked UV block {blk_i + 1}/{len(blocks)}")
 
     atlas_rgb = _dilate_gutter(atlas_rgb, covered_mask, surface_mask, iterations=3)
 

@@ -31,11 +31,43 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 .viewport-box:fullscreen,.viewport-box.is-fullscreen{position:fixed;inset:0;z-index:9999;background:#0e1012;padding:14px;display:flex;flex-direction:column;width:100vw;height:100vh;margin:0;border:none}
 .viewport-box:fullscreen canvas,.viewport-box.is-fullscreen canvas{flex:1 1 auto;height:auto !important;min-height:0;max-height:none !important;width:100%}
 .viewport-box:fullscreen pre,.viewport-box.is-fullscreen pre{max-height:120px}
+#activeJobBar{display:none;position:sticky;top:0;z-index:200;background:#1b2229;border-bottom:1px solid #3c4854;padding:10px 24px;box-shadow:0 4px 12px rgba(0,0,0,.4)}
+#activeJobBar.visible{display:block}
+#activeJobBar.is-failed,#activeJobBar.is-cancelled{background:#28191b;border-bottom-color:#6e363c}
+#activeJobBar.is-complete{background:#18261d;border-bottom-color:#2d6a3e}
+.job-bar-row{max-width:1132px;margin:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.job-bar-meta{flex:1 1 260px;min-width:200px}
+.job-bar-title{font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.job-bar-stage{font-size:12px;color:#b8c7d4;margin-top:2px}
+.job-bar-track{flex:2 1 240px;height:10px;background:#0d1013;border:1px solid #353f48;border-radius:999px;overflow:hidden}
+.job-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#3d8bfd,#46d8ad);transition:width .25s ease}
+.job-bar-fill.indeterminate{width:35% !important;animation:jobSlide 1.3s ease-in-out infinite}
+@keyframes jobSlide{0%{transform:translateX(-110%)}100%{transform:translateX(310%)}}
+button.danger{background:#6e2226;border-color:#a8383f;color:#fff}
+button.danger:hover:not(:disabled){border-color:#ff7b82;background:#882b30}
 </style>
 <header>
   <strong>SCANMERGE 3D / RECONSTRUCTION STUDIO</strong>
   <small>Metric SE(3) &amp; Local Apple Silicon Workspace</small>
 </header>
+<div id="activeJobBar" aria-live="polite">
+  <div class="job-bar-row">
+    <div class="job-bar-meta">
+      <div class="job-bar-title">
+        <span id="activeJobTitle">Active job</span>
+        <span id="activeJobPct" style="font-variant-numeric:tabular-nums;color:#a7d9ff">0%</span>
+      </div>
+      <div id="activeJobStage" class="job-bar-stage">Waiting...</div>
+    </div>
+    <div class="job-bar-track"><div id="activeJobFill" class="job-bar-fill"></div></div>
+    <div style="display:flex;gap:6px;align-items:center">
+      <button id="jobPauseBtn" class="small" style="display:none">Pause</button>
+      <button id="jobCancelBtn" class="small">Cancel</button>
+      <button id="jobKillBtn" class="small danger">Kill</button>
+      <button id="jobDismissBtn" class="small" style="display:none">Hide</button>
+    </div>
+  </div>
+</div>
 <main>
 <section>
   <h2>Capture sessions</h2>
@@ -638,15 +670,73 @@ async function pollJob(id,onComplete,onTick){
   while(true){
     const s=await request('/api/jobs/'+id);
     el('status').textContent=JSON.stringify(s,null,2);
+    renderJobBarFromJob(s);
     onTick?.(s);
-    if(['complete','failed'].includes(s.state)){
+    if(['complete','failed','cancelled','paused'].includes(s.state)){
       if(s.state==='complete')await onComplete(s);
+      else if(s.state==='cancelled'||s.state==='paused')el('status').textContent=s.stage+': '+(s.error||s.state);
       await refreshResults();
       break;
     }
     await new Promise(r=>setTimeout(r,800));
   }
 }
+
+let currentBarJobId=null, dismissedJobId=null;
+function renderJobBarFromJob(job){
+  const bar=el('activeJobBar');
+  if(!bar)return;
+  if(!job){
+    bar.classList.remove('visible','is-failed','is-cancelled','is-complete');
+    currentBarJobId=null;
+    return;
+  }
+  const active=['running','queued'].includes(job.state);
+  if(!active && dismissedJobId===job.id){
+    bar.classList.remove('visible');
+    return;
+  }
+  currentBarJobId=job.id;
+  bar.classList.add('visible');
+  bar.classList.toggle('is-failed',job.state==='failed');
+  bar.classList.toggle('is-cancelled',job.state==='cancelled');
+  bar.classList.toggle('is-complete',job.state==='complete');
+  const label=(job.kind||'job').toUpperCase()+(job.scene_name?' · '+job.scene_name:'')+' ['+job.id.slice(0,8)+'] · '+job.state;
+  el('activeJobTitle').textContent=label;
+  const hasPct=typeof job.progress==='number' && Number.isFinite(job.progress);
+  const pct=hasPct?Math.max(0,Math.min(100,Math.round(job.progress*100))):0;
+  el('activeJobPct').textContent=(active && (!hasPct || job.progress===0))?'Working…':pct+'%';
+  el('activeJobStage').textContent=(job.stage||'Working')+(job.error?' — '+job.error:'');
+  const fill=el('activeJobFill');
+  if(active && (!hasPct || job.progress===0)){
+    fill.classList.add('indeterminate');
+    fill.style.width='35%';
+  }else{
+    fill.classList.remove('indeterminate');
+    fill.style.width=pct+'%';
+  }
+  el('jobPauseBtn').style.display=(active && job.kind==='reconstruct')?'inline-block':'none';
+  el('jobCancelBtn').style.display=active?'inline-block':'none';
+  el('jobKillBtn').style.display=active?'inline-block':'none';
+  el('jobDismissBtn').style.display=active?'none':'inline-block';
+}
+async function refreshActiveJob(){
+  try{
+    const list=await request('/api/jobs');
+    if(!Array.isArray(list)||!list.length){renderJobBarFromJob(null);return;}
+    const active=list.find(j=>j.state==='running'||j.state==='queued');
+    if(active){dismissedJobId=null;renderJobBarFromJob(active);return;}
+    if(currentBarJobId){
+      const prev=list.find(j=>j.id===currentBarJobId);
+      if(prev){renderJobBarFromJob(prev);return;}
+    }
+    renderJobBarFromJob(null);
+  }catch(_){}
+}
+el('jobPauseBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/pause',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobCancelBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/cancel',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobKillBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/kill',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobDismissBtn').onclick=()=>{if(currentBarJobId)dismissedJobId=currentBarJobId;el('activeJobBar').classList.remove('visible');};
 
 const syncPairMode=()=>{
   const geom=el('pairMode').value==='geometry';
@@ -1284,6 +1374,6 @@ if(el('splatRefreshBtn'))el('splatRefreshBtn').onclick=async()=>{
   }catch(e){out.textContent=e.message;}
 };
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();hierRefresh();refreshTransferStatus();
-setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();}},4000);
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();hierRefresh();refreshTransferStatus();refreshActiveJob();
+setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();refreshActiveJob();}},2000);
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

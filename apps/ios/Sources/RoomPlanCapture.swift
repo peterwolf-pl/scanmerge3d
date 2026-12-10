@@ -322,16 +322,27 @@ final class RoomPlanSessionModel: ObservableObject {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let slug = label.trimmingCharacters(in: .whitespacesAndNewlines)
             let safeSlug = slug.isEmpty ? "roomplan" : slug.replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "-", options: .regularExpression)
-            let localURL = dir.appendingPathComponent("\(safeSlug)-\(sessionID.uuidString.prefix(8)).roomplan.json")
+            let baseSlug = safeSlug.trimmingCharacters(in: CharacterSet(charactersIn: "-."))
+            let finalSlug = baseSlug.isEmpty ? "roomplan" : baseSlug
+            let localURL = dir.appendingPathComponent("\(finalSlug)-\(sessionID.uuidString.prefix(8)).roomplan.json")
             try jsonData.write(to: localURL, options: .atomic)
+            let meta = RoomPlanMetaRecord(
+                session_id: sessionID.uuidString.lowercased(),
+                label: slug.isEmpty ? "Apartment" : slug,
+                walls: counts.walls,
+                rooms: rooms.count
+            )
+            let metaData = try JSONEncoder().encode(meta)
+            try metaData.write(to: RoomPlanPackageValidator.metaURL(for: localURL), options: .atomic)
             lastSavedURL = localURL
             lastSessionID = sessionID
 
-            if transfer.isConfigured {
-                let remoteFile = try await transfer.sendRoomPlan(sessionID: sessionID, label: label, jsonData: jsonData)
-                phase = .saved("Synced to Mac: \(remoteFile)")
+            // Always persist to iPhone disk first and enqueue into AutoTransferManager (identical to LiDAR scans).
+            transfer.enqueueCompletedSession(at: localURL)
+            if transfer.isConfigured && transfer.autoUploadEnabled {
+                phase = .saved("Saved on iPhone (\(localURL.lastPathComponent)) — syncing to Mac…")
             } else {
-                phase = .saved("Saved locally: \(localURL.lastPathComponent)")
+                phase = .saved("Saved on iPhone (\(localURL.lastPathComponent)) — queued for Mac sync")
             }
         } catch {
             phase = .failed(error.localizedDescription)
@@ -339,18 +350,12 @@ final class RoomPlanSessionModel: ObservableObject {
     }
 
     func retryLastSync(transfer: AutoTransferManager) async {
-        guard let url = lastSavedURL, let id = lastSessionID else {
+        guard let url = lastSavedURL else {
             await saveAndSync(transfer: transfer)
             return
         }
-        phase = .saving
-        do {
-            let data = try Data(contentsOf: url)
-            let remoteFile = try await transfer.sendRoomPlan(sessionID: id, label: label, jsonData: data)
-            phase = .saved("Synced to Mac: \(remoteFile)")
-        } catch {
-            phase = .failed(error.localizedDescription)
-        }
+        transfer.syncPendingSessions(forceRoots: [url])
+        phase = .saved("Saved on iPhone (\(url.lastPathComponent)) — retrying Mac sync…")
     }
 }
 
@@ -358,6 +363,7 @@ struct RoomPlanCaptureView: View {
     @ObservedObject var model: RoomPlanSessionModel
     @ObservedObject var transfer: AutoTransferManager
     var onUseAsGuide: ((RoomGeometryModel) -> Void)? = nil
+    var onOpenTransfer: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 8) {
@@ -478,8 +484,14 @@ struct RoomPlanCaptureView: View {
                 HStack {
                     Text(msg).font(.caption).foregroundStyle(.green)
                     Spacer()
+                    if let onOpenTransfer {
+                        Button("Queue (\(transfer.pendingFolders.count))") { onOpenTransfer() }
+                            .buttonStyle(.bordered)
+                    }
                     Button("New Plan") { model.reset() }.buttonStyle(.borderedProminent)
                 }
+                Text(transfer.status).font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let onUseAsGuide {
                     Button {
                         Task {
@@ -522,6 +534,7 @@ struct RoomPlanCaptureView: View {
     @ObservedObject var model: RoomPlanSessionModel
     @ObservedObject var transfer: AutoTransferManager
     var onUseAsGuide: ((RoomGeometryModel) -> Void)? = nil
+    var onOpenTransfer: (() -> Void)? = nil
 
     var body: some View {
         ContentUnavailableView(

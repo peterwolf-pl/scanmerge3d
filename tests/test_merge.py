@@ -116,6 +116,29 @@ def test_merge_rigid_exports_and_samples_all_captures(tmp_path, monkeypatch, cas
     assert all(p.read_bytes() == data for p, data in sources.items())
 
 
+def test_merge_accepts_moderate_vio_drift_when_refined(tmp_path, monkeypatch):
+    names, _ = _captures(tmp_path, monkeypatch, "network")
+    orig_extract = studio.extract
+
+    def drifted_extract(path, registry):
+        out = orig_extract(path, registry)
+        if path.name == MID:
+            c = json.loads(json.dumps(out["corners"]))
+            # Perturb tag 5 relative to tags 3,4 by ~7.2 cm (exceeds 15mm rigid gate, fits 45/80mm VIO drift gate).
+            if "5" in c:
+                c["5"] = (np.asarray(c["5"], float) + np.array([0.060, 0.0, -0.040])).tolist()
+            out["corners"] = c
+        return out
+
+    monkeypatch.setattr(studio, "extract", drifted_extract)
+    with TestClient(studio.create_app(tmp_path)) as client:
+        job, state = _submit(client, tmp_path, names, refine=True)
+        assert state["state"] == "complete", state
+        diag = json.loads((tmp_path / "results" / job / "merge" / "network.json").read_text())
+        assert diag["ready_for_export"] is True
+        assert diag["drift_relaxed_threshold_m"] in (0.045, 0.08)
+
+
 @pytest.mark.parametrize("case, error", [("disconnected", "Disconnected"), ("conflict", "Conflicting shared")])
 def test_merge_rejects_bad_registration(tmp_path, monkeypatch, case, error):
     names, _ = _captures(tmp_path, monkeypatch, case)
