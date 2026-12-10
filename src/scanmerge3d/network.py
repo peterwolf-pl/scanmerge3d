@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
+from .refinement_gate import diagnostic, metric_pose
 from .registration import align_tags, transform_points
 
 def _matrix(v):
@@ -71,6 +72,8 @@ def register_network(sessions, reference, threshold_m=0.015):
                                for e in connected])
     success = True
     evaluations = 0
+    rejected_proposal = None
+    rejection_reason = None
     if free:
         from scipy.sparse import lil_matrix
         # Each residual block depends on at most two session poses.
@@ -87,25 +90,55 @@ def register_network(sessions, reference, threshold_m=0.015):
         opt = least_squares(residual,x0,jac_sparsity=sparsity.tocsr(),
                             loss="soft_l1",f_scale=threshold_m/2,max_nfev=200,
                             ftol=1e-8,xtol=1e-8,gtol=1e-8)
-        poses = unpack(opt.x)
-        success = bool(opt.success)
         evaluations = int(opt.nfev)
+        success = bool(opt.success)
+        if success and np.isfinite(opt.x).all():
+            try:
+                candidate = unpack(opt.x)
+                for T in candidate.values():
+                    metric_pose(T)
+                poses = candidate
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                success = False
+                rejection_reason = f"Optimizer produced invalid SE(3) pose: {exc}"
+                rejected_proposal = {"x": diagnostic(opt.x)}
+        else:
+            success = False
+            rejection_reason = "Network optimizer did not converge" if np.isfinite(opt.x).all() else "Network optimizer produced non-finite parameters"
+            rejected_proposal = {"x": diagnostic(opt.x)}
     diagnostics = []
     for e in connected:
         delta = (transform_points(poses[e["a"]],e["pa"])-
                  transform_points(poses[e["b"]],e["pb"])).reshape(-1,4,3)
         tag_errors = np.sqrt(np.mean(np.sum(delta**2,axis=2),axis=1))
+        g_rmse = float(np.sqrt(np.mean(tag_errors**2)))
+        m_rmse = float(np.max(tag_errors))
+        consistent = bool(np.isfinite(g_rmse) and np.isfinite(m_rmse) and m_rmse <= threshold_m)
         diagnostics.append({"a":e["a"],"b":e["b"],"inlier_tags":e["tags"],
                             "pairwise_rmse_m":e["rmse"],
-                            "global_rmse_m":float(np.sqrt(np.mean(tag_errors**2))),
-                            "max_tag_rmse_m":float(np.max(tag_errors)),
-                            "consistent":bool(np.max(tag_errors)<=threshold_m)})
+                            "global_rmse_m":g_rmse,
+                            "max_tag_rmse_m":m_rmse,
+                            "consistent":consistent})
+    for T in poses.values():
+        metric_pose(T)
     disconnected = sorted(set(ids)-set(poses))
     ready = bool(free and success and not disconnected and all(d["consistent"] for d in diagnostics))
-    return {"reference":reference,"units":"m","T_reference_session":{s:T.tolist() for s,T in poses.items()},
-            "disconnected":disconnected,"edges":diagnostics,"rejected_pairs":rejected,
-            "optimizer_converged":success,"optimizer_evaluations":evaluations,"ready_for_export":ready,
-            "threshold_m":threshold_m}
+    if not ready and rejection_reason is None:
+        if disconnected:
+            rejection_reason = "Disconnected sessions: " + ", ".join(disconnected)
+        elif not free:
+            rejection_reason = "No connected non-reference sessions"
+        elif any(not d["consistent"] for d in diagnostics):
+            rejection_reason = "Inconsistent tag loop exceeding threshold"
+    out = {"reference":reference,"units":"m","T_reference_session":{s:T.tolist() for s,T in poses.items()},
+           "disconnected":disconnected,"edges":diagnostics,"rejected_pairs":rejected,
+           "optimizer_converged":success,"optimizer_evaluations":evaluations,"ready_for_export":ready,
+           "threshold_m":threshold_m}
+    if rejection_reason is not None:
+        out["rejection_reason"] = rejection_reason
+    if rejected_proposal is not None:
+        out["rejected_network_proposal"] = rejected_proposal
+    return out
 
 def read_observation(path):
     data = json.loads(Path(path).read_text())

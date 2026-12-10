@@ -114,3 +114,4 @@ def test_submap_ba_removes_arkit_vio_drift(tmp_path):
     T_last_corrected = frames[-1][3]
     err_pos = np.linalg.norm(T_last_corrected[:3, 3] - np.array([float(xs_cam[-1]), float(ys_cam[-1]), 0.05 * ((idx_global - 1) % 3)]))
     assert err_pos < 0.008
+    assert m["unsupported_submaps"] == []

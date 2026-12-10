@@ -524,9 +524,11 @@ enum RoomCalibrator {
 
 struct RoomSurfacePatch {
     enum State: UInt8 {
-        case red = 0    // Missing (not yet scanned)
-        case yellow = 1 // Observed from 1 angle (needs another angle)
-        case green = 2  // Well scanned (>= 2 viewpoints >= 12° apart & >= 0.15 m baseline)
+        case red = 0    // Expected surface missing geometry
+        case yellow = 1 // Weak or incomplete observations
+        case green = 2  // Sufficiently observed (>= 2 viewpoints >= 12° apart & >= 0.15 m baseline)
+        case blue = 3   // Currently active capture region
+        case gray = 4   // Unknown / unclassified region
     }
 
     let index: Int
@@ -538,6 +540,8 @@ struct RoomSurfacePatch {
     var state: State = .red
     var anchorPoint: SIMD3<Float> = .zero
     var firstCamera: SIMD3<Float>?
+    var metrics = SurfaceRegionMetrics()
+    var isCurrentCaptureRegion: Bool = false
 }
 
 struct RoomCoverageSummary: Equatable {
@@ -546,6 +550,15 @@ struct RoomCoverageSummary: Equatable {
     let yellowCount: Int
     let greenCount: Int
     let revision: Int
+    var blueCount: Int = 0
+    var grayCount: Int = 0
+    var meanConfidence: Double = 0
+    var meanViewingAngleDiversityDeg: Double = 0
+    var meanCameraDistanceM: Double = 0
+    var meanSharpness: Double = 0
+    var photographicRegionsCount: Int = 0
+    var meanGeometricUncertaintyM: Double = 0
+    var missingByTarget: [String: Int] = [:]
 
     var greenPct: Int { totalCount > 0 ? Int(round(Double(greenCount * 100) / Double(totalCount))) : 0 }
     var yellowPct: Int { totalCount > 0 ? Int(round(Double(yellowCount * 100) / Double(totalCount))) : 0 }
@@ -563,7 +576,9 @@ final class RoomSurfaceCoverage {
     }
 
     private(set) var patches: [RoomSurfacePatch]
+    private(set) var unknownRegions: [RoomSurfacePatch] = []
     private var spatialHash: [CellKey: [Int]] = [:]
+    private var unknownCells: Set<CellKey> = []
     private let hashStep: Float
     private var lastFrameIndex = -1
     private(set) var revision = 0
@@ -572,17 +587,19 @@ final class RoomSurfaceCoverage {
     private static let anchorMatchDistance: Double = 0.12
     private static let minimumBaseline: Double = 0.15
     private static let maximumRayCosine = cos(12.0 * Double.pi / 180.0)
+    private static let maxUnknownRegions = 1200
 
     init(geometry: RoomGeometryModel, patchStep: Double = 0.25, maxPatches: Int = 9000) {
         let walls = geometry.buildWallSegments()
         let objects = geometry.buildObjectVolumes()
         var effectiveStep = max(0.15, patchStep)
-        var built = Self.buildPatches(walls: walls, objects: objects, step: effectiveStep)
+        var (built, openingUnknowns) = Self.buildPatches(walls: walls, objects: objects, step: effectiveStep)
         while built.count > maxPatches && effectiveStep < 0.75 {
             effectiveStep *= 1.25
-            built = Self.buildPatches(walls: walls, objects: objects, step: effectiveStep)
+            (built, openingUnknowns) = Self.buildPatches(walls: walls, objects: objects, step: effectiveStep)
         }
         self.patches = built
+        self.unknownRegions = Array(openingUnknowns.prefix(Self.maxUnknownRegions))
         let stepF = Float(max(0.25, effectiveStep))
         self.hashStep = stepF
         for p in patches {
@@ -595,38 +612,148 @@ final class RoomSurfaceCoverage {
             patches[i].state = .red
             patches[i].anchorPoint = .zero
             patches[i].firstCamera = nil
+            patches[i].metrics = SurfaceRegionMetrics()
+            patches[i].isCurrentCaptureRegion = false
         }
+        unknownRegions.removeAll(keepingCapacity: true)
+        unknownCells.removeAll(keepingCapacity: true)
         lastFrameIndex = -1
         revision += 1
     }
 
     var summary: RoomCoverageSummary {
-        var r = 0, y = 0, g = 0
+        var r = 0, y = 0, g = 0, b = 0
+        var photo = 0
+        var confSum = 0.0, angSum = 0.0, distSum = 0.0, sharpSum = 0.0, uncSum = 0.0
+        var obsCount = 0, distCount = 0, sharpCount = 0
+        var missingMap: [String: Int] = [:]
         for p in patches {
+            if p.isCurrentCaptureRegion && p.state != .green { b += 1 }
             switch p.state {
-            case .red: r += 1
-            case .yellow: y += 1
-            case .green: g += 1
+            case .red:
+                r += 1
+                missingMap["\(p.targetKind):\(p.targetID)", default: 0] += 1
+            case .yellow:
+                y += 1
+            case .green:
+                g += 1
+            case .blue:
+                b += 1
+            case .gray:
+                break
+            }
+            if p.metrics.observationCount > 0 {
+                obsCount += 1
+                confSum += p.metrics.meanConfidence
+                angSum += p.metrics.viewingAngleDiversityDeg
+                uncSum += p.metrics.geometricUncertaintyM
+                if p.metrics.photographicCoverageCount > 0 { photo += 1 }
+                if p.metrics.meanDistanceM > 0 {
+                    distSum += p.metrics.meanDistanceM
+                    distCount += 1
+                }
+                if p.metrics.sharpnessSamples > 0 {
+                    sharpSum += p.metrics.meanSharpness
+                    sharpCount += 1
+                }
             }
         }
-        return RoomCoverageSummary(totalCount: patches.count, redCount: r, yellowCount: y, greenCount: g, revision: revision)
+        return RoomCoverageSummary(
+            totalCount: patches.count,
+            redCount: r,
+            yellowCount: y,
+            greenCount: g,
+            revision: revision,
+            blueCount: b,
+            grayCount: unknownRegions.count,
+            meanConfidence: obsCount > 0 ? confSum / Double(obsCount) : 0,
+            meanViewingAngleDiversityDeg: obsCount > 0 ? angSum / Double(obsCount) : 0,
+            meanCameraDistanceM: distCount > 0 ? distSum / Double(distCount) : 0,
+            meanSharpness: sharpCount > 0 ? sharpSum / Double(sharpCount) : 0,
+            photographicRegionsCount: photo,
+            meanGeometricUncertaintyM: obsCount > 0 ? uncSum / Double(obsCount) : 0,
+            missingByTarget: missingMap
+        )
     }
 
-    /// Transforms session-frame LiDAR samples into plan frame and updates Red -> Yellow -> Green patches.
+    /// Prioritizes incomplete/missing expected patches for geometry-driven Next Best View suggestions.
+    func nextBestViewTargets(near cameraPlan: SIMD3<Double>, limit: Int = 96) -> [NextBestViewAdvisor.SurfaceTarget] {
+        var candidates: [(dist: Double, target: NextBestViewAdvisor.SurfaceTarget)] = []
+        candidates.reserveCapacity(min(limit * 2, patches.count))
+        for p in patches where p.state == .red || p.state == .yellow {
+            let c = SIMD3<Double>(p.center)
+            let d = simd_distance(c, cameraPlan)
+            candidates.append((
+                d,
+                NextBestViewAdvisor.SurfaceTarget(
+                    center: c,
+                    normal: SIMD3<Double>(p.normal),
+                    observationCount: p.metrics.observationCount,
+                    isExpectedMissing: p.state == .red,
+                    viewingAngleDiversityDeg: p.metrics.viewingAngleDiversityDeg,
+                    targetLabel: "\(p.targetKind):\(p.targetID)"
+                )
+            ))
+        }
+        candidates.sort {
+            if $0.target.isExpectedMissing != $1.target.isExpectedMissing {
+                return !$0.target.isExpectedMissing // finish 1-angle yellow patches near camera or missing near camera
+            }
+            return $0.dist < $1.dist
+        }
+        return candidates.prefix(limit).map(\.target)
+    }
+
+    /// Legacy simple overload preserved for compatibility.
     @discardableResult
     func record(sessionSamples: [SIMD3<Float>], cameraSession: SIMD3<Float>, T_plan_session: simd_double4x4, frameIndex: Int) -> Bool {
+        let camD = SIMD3<Double>(cameraSession)
+        let details = sessionSamples.map { pt in
+            SurfaceSampleDetail(
+                cell: SurfaceCell(sample: pt),
+                point: pt,
+                confidence: 2,
+                cameraDistanceM: Float(simd_distance(SIMD3<Double>(pt), camD))
+            )
+        }
+        return record(
+            sampleDetails: details,
+            cameraSession: cameraSession,
+            T_plan_session: T_plan_session,
+            sharpness: nil,
+            photographicFrame: true,
+            frameIndex: frameIndex
+        )
+    }
+
+    /// Transforms session-frame LiDAR samples into plan frame, updates 7 region metrics, current capture highlight (Blue), and unknown vs missing distinction.
+    @discardableResult
+    func record(
+        sampleDetails: [SurfaceSampleDetail],
+        cameraSession: SIMD3<Float>,
+        T_plan_session: simd_double4x4,
+        sharpness: Double?,
+        photographicFrame: Bool,
+        frameIndex: Int
+    ) -> Bool {
         guard frameIndex > lastFrameIndex else { return false }
         lastFrameIndex = frameIndex
-        guard !patches.isEmpty, !sessionSamples.isEmpty else { return false }
+        guard !patches.isEmpty, !sampleDetails.isEmpty else { return false }
 
         let camPlanD = RoomCalibrator.transformPoint(T_plan_session, SIMD3<Double>(cameraSession))
         let camPlan = SIMD3<Float>(camPlanD)
         var changed = false
+        var activePatchIndices = Set<Int>()
 
-        for s in sessionSamples {
-            let pPlanD = RoomCalibrator.transformPoint(T_plan_session, SIMD3<Double>(s))
+        for i in patches.indices where patches[i].isCurrentCaptureRegion {
+            patches[i].isCurrentCaptureRegion = false
+        }
+
+        for sample in sampleDetails {
+            let pPlanD = RoomCalibrator.transformPoint(T_plan_session, SIMD3<Double>(sample.point))
             let pPlan = SIMD3<Float>(pPlanD)
             let key = CellKey(pPlan, step: hashStep)
+            var matchedExpected = false
 
             for dx in -1...1 {
                 for dy in -1...1 {
@@ -635,20 +762,33 @@ final class RoomSurfaceCoverage {
                         guard let indices = spatialHash[neighbor] else { continue }
                         for idx in indices {
                             let patch = patches[idx]
-                            guard patch.state != .green else { continue }
                             if simd_distance(patch.center, pPlan) > Self.matchMaxDistance { continue }
 
                             // Require observation from the front side of the wall/furniture face.
                             let viewVec = camPlan - patch.center
                             if simd_dot(viewVec, patch.normal) <= 0.02 { continue }
+                            matchedExpected = true
+                            activePatchIndices.insert(idx)
 
-                            if patch.state == .red {
+                            patches[idx].metrics.observe(
+                                camera: camPlan,
+                                anchor: patch.state == .red ? pPlan : patch.anchorPoint,
+                                firstCamera: patch.firstCamera ?? camPlan,
+                                confidence: sample.confidence,
+                                cameraDistanceM: sample.cameraDistanceM,
+                                sharpness: sharpness,
+                                photographicFrame: photographicFrame
+                            )
+
+                            guard patches[idx].state != .green else { continue }
+                            if patches[idx].state == .red {
                                 patches[idx].state = .yellow
                                 patches[idx].anchorPoint = pPlan
                                 patches[idx].firstCamera = camPlan
                                 changed = true
-                            } else if let firstCam = patch.firstCamera,
-                                      Self.qualifiesSecondAngle(point: pPlan, anchor: patch.anchorPoint,
+                            } else if let firstCam = patches[idx].firstCamera,
+                                      patches[idx].metrics.meanConfidence >= 1.0,
+                                      Self.qualifiesSecondAngle(point: pPlan, anchor: patches[idx].anchorPoint,
                                                                 camera: camPlan, firstCamera: firstCam) {
                                 patches[idx].state = .green
                                 patches[idx].firstCamera = nil
@@ -657,6 +797,35 @@ final class RoomSurfaceCoverage {
                         }
                     }
                 }
+            }
+
+            // Observations that do not fall on expected geometry are recorded as unknown/unclassified geometry (Gray).
+            if !matchedExpected && unknownRegions.count < Self.maxUnknownRegions && unknownCells.insert(key).inserted {
+                let half: Float = 0.08
+                let n = simd_normalize(camPlan - pPlan)
+                let upRef = abs(n.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+                let tangentA = simd_normalize(simd_cross(upRef, n)) * half
+                let tangentB = simd_normalize(simd_cross(n, tangentA)) * half
+                unknownRegions.append(RoomSurfacePatch(
+                    index: unknownRegions.count,
+                    targetKind: "unknown",
+                    targetID: "unclassified",
+                    center: pPlan,
+                    normal: n,
+                    c0: pPlan - tangentA - tangentB,
+                    c1: pPlan + tangentA - tangentB,
+                    c2: pPlan + tangentA + tangentB,
+                    c3: pPlan - tangentA + tangentB,
+                    state: .gray
+                ))
+                changed = true
+            }
+        }
+
+        for idx in activePatchIndices {
+            if !patches[idx].isCurrentCaptureRegion {
+                patches[idx].isCurrentCaptureRegion = true
+                changed = true
             }
         }
 
@@ -708,9 +877,11 @@ final class RoomSurfaceCoverage {
         return normProd > 0 && simd_dot(r1, r2) <= maximumRayCosine * normProd
     }
 
-    private static func buildPatches(walls: [RoomWallSegment], objects: [RoomObjectVolume], step: Double) -> [RoomSurfacePatch] {
+    private static func buildPatches(walls: [RoomWallSegment], objects: [RoomObjectVolume], step: Double) -> (expected: [RoomSurfacePatch], unknownOpenings: [RoomSurfacePatch]) {
         var result: [RoomSurfacePatch] = []
+        var openings: [RoomSurfacePatch] = []
         var nextIdx = 0
+        var nextUnknownIdx = 0
 
         func addQuad(kind: String, id: String, origin: SIMD3<Double>, axisA: SIMD3<Double>, axisB: SIMD3<Double>,
                      normal: SIMD3<Double>, lengthA: Double, lengthB: Double) {
@@ -759,12 +930,22 @@ final class RoomSurfaceCoverage {
                         let inOpening = w.cutoutRects.contains { (lo, hi, oy0, oy1) in
                             tMid >= lo && tMid <= hi && yMid >= oy0 && yMid <= oy1
                         }
-                        if inOpening { continue }
                         let base = SIMD3<Double>(w.startXZ.x, w.yBottom, w.startXZ.y) + offset
                         let p0 = SIMD3<Float>(base + u3 * (Double(i) * du) + yAxis * (Double(j) * dy))
                         let p1 = SIMD3<Float>(base + u3 * (Double(i + 1) * du) + yAxis * (Double(j) * dy))
                         let p2 = SIMD3<Float>(base + u3 * (Double(i + 1) * du) + yAxis * (Double(j + 1) * dy))
                         let p3 = SIMD3<Float>(base + u3 * (Double(i) * du) + yAxis * (Double(j + 1) * dy))
+                        if inOpening {
+                            if side > 0 {
+                                openings.append(RoomSurfacePatch(
+                                    index: nextUnknownIdx, targetKind: "opening", targetID: w.id,
+                                    center: (p0 + p2) * 0.5, normal: normalF, c0: p0, c1: p1, c2: p2, c3: p3,
+                                    state: .gray
+                                ))
+                                nextUnknownIdx += 1
+                            }
+                            continue
+                        }
                         result.append(RoomSurfacePatch(
                             index: nextIdx, targetKind: "wall", targetID: w.id,
                             center: (p0 + p2) * 0.5, normal: normalF, c0: p0, c1: p1, c2: p2, c3: p3
@@ -799,7 +980,7 @@ final class RoomSurfaceCoverage {
                     axisA: -w, axisB: y, normal: -u, lengthA: obj.size.z, lengthB: obj.size.y)
         }
 
-        return result
+        return (result, openings)
     }
 }
 

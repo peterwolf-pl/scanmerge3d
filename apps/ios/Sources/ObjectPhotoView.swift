@@ -3,6 +3,8 @@ import ARKit
 
 struct ObjectPhotoView: View {
     @ObservedObject var capture: ObjectPhotoCapture
+    @ObservedObject var transfer: AutoTransferManager
+    var onOpenTransfer: (() -> Void)? = nil
     @State private var label = ""
     @State private var exportURL: URL?
     private var targetPreview: CoverageProgress.Preview {
@@ -41,10 +43,17 @@ struct ObjectPhotoView: View {
                             }
                             if !capture.active {
                                 Text("Circle at low, level and high angles where accessible. Keep clear of the object; use diffuse light, not coatings.")
-                                if let url = capture.savedURL {
-                                    Button("Export a copy of this take…") { exportURL = url }
+                                Text("Mac sync: \(transfer.status)\(transfer.pendingFolders.isEmpty ? "" : " (\(transfer.pendingFolders.count) pending)")")
+                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    if let url = capture.savedURL {
+                                        Button("Export a copy…") { exportURL = url }
+                                    }
+                                    if let onOpenTransfer {
+                                        Button("Transfer queue (\(transfer.pendingFolders.count))") { onOpenTransfer() }
+                                    }
                                 }
-                                Text("USB: Finder → iPhone → Files → ScanMergeCapture. Copy ObjectSets; copy photos/<take ID> into workspace/photos. Keep metadata with the archive.")
+                                Text("Offline takes stay on iPhone in Documents/ObjectSets and auto-sync to Mac when reachable (or copy via USB Files).")
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }.font(.caption)

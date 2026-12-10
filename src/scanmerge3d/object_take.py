@@ -204,7 +204,10 @@ def catalog(root):
             inputs.append(summary)
         except (ValueError, OSError) as exc:
             warnings.append(f'{p.name}: {exc}')
-    for p in sorted(directory(root / 'photos').iterdir()):
+    photos = root / 'photos'
+    if photos.is_symlink():
+        raise ValueError('Photos folder must not be a link')
+    for p in sorted(directory(photos).iterdir()) if photos.exists() else []:
         if p.name.startswith('.') or not p.is_dir():
             continue
         try:

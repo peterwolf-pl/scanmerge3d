@@ -26,26 +26,41 @@ func imageSharpness(_ image: CVPixelBuffer) throws -> Double {
         stride: CVPixelBufferGetBytesPerRowOfPlane(image, 0))
 }
 
-/// Sparse samples of actual high-confidence depth, in 10 cm session cells.
-/// These are observed surface locations, not complete coverage or a mesh.
-func observedSurfaceSamples(_ frame: ARFrame) -> [SurfaceCell: SIMD3<Float>] {
-    guard let depth = frame.sceneDepth, let confidence = depth.confidenceMap else { return [:] }
+/// Sparse samples of actual depth, in 10 cm session cells, for derived live guidance.
+/// These are observed surface locations, not complete coverage or a mesh; raw saved rasters stay unmodified.
+func observedSurfaceSamples(_ frame: ARFrame, settings: LiDARCaptureSettings = .default) -> [SurfaceCell: SIMD3<Float>] {
+    var result: [SurfaceCell: SIMD3<Float>] = [:]
+    for item in observedSurfaceSampleDetails(frame, settings: settings) {
+        result[item.cell] = item.point
+    }
+    return result
+}
+
+func observedSurfaceSampleDetails(_ frame: ARFrame, settings: LiDARCaptureSettings = .default) -> [SurfaceSampleDetail] {
+    let depthData = settings.recordRawDepth ? (frame.sceneDepth ?? frame.smoothedSceneDepth) : (frame.smoothedSceneDepth ?? frame.sceneDepth)
+    guard let depth = depthData, let confidence = depth.confidenceMap else { return [] }
     let d = depth.depthMap
     guard CVPixelBufferGetPixelFormatType(d) == kCVPixelFormatType_DepthFloat32,
           CVPixelBufferGetPixelFormatType(confidence) == kCVPixelFormatType_OneComponent8,
-          CVPixelBufferLockBaseAddress(d, .readOnly) == kCVReturnSuccess else { return [:] }
+          CVPixelBufferLockBaseAddress(d, .readOnly) == kCVReturnSuccess else { return [] }
     defer { CVPixelBufferUnlockBaseAddress(d, .readOnly) }
-    guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return [:] }
+    guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else { return [] }
     defer { CVPixelBufferUnlockBaseAddress(confidence, .readOnly) }
     let w = CVPixelBufferGetWidth(d), h = CVPixelBufferGetHeight(d)
     guard w>0,h>0, CVPixelBufferGetWidth(confidence)==w, CVPixelBufferGetHeight(confidence)==h,
-          let db = CVPixelBufferGetBaseAddress(d), let cb = CVPixelBufferGetBaseAddress(confidence) else { return [:] }
+          let db = CVPixelBufferGetBaseAddress(d), let cb = CVPixelBufferGetBaseAddress(confidence) else { return [] }
     let ds = CVPixelBufferGetBytesPerRow(d), cs = CVPixelBufferGetBytesPerRow(confidence)
     let rw = CVPixelBufferGetWidth(frame.capturedImage), rh = CVPixelBufferGetHeight(frame.capturedImage)
     let k = frame.camera.intrinsics, T = frame.camera.transform
+    let camPos = SIMD3<Float>(T.columns.3.x, T.columns.3.y, T.columns.3.z)
     let fx = k[0][0], fy = k[1][1], cx = k[2][0], cy = k[2][1]
-    guard fx>0,fy>0 else { return [:] }
-    var result: [SurfaceCell: SIMD3<Float>] = [:]
+    guard fx>0,fy>0 else { return [] }
+    let minConf = UInt8(max(0, min(2, settings.minimumConfidence)))
+    let minZ = Float(settings.minimumDepthM)
+    let maxZ = Float(settings.maximumDepthM)
+    let rejectDiscontinuity = settings.depthDiscontinuityRejection
+    var seen: Set<SurfaceCell> = []
+    var result: [SurfaceSampleDetail] = []
     // Round up the strides to bound each committed frame to 40 × 32 sample sites.
     let xStep = (w + 39) / 40, yStep = (h + 31) / 32
     for y in stride(from: 0, to: h, by: yStep) {
@@ -53,7 +68,14 @@ func observedSurfaceSamples(_ frame: ARFrame) -> [SurfaceCell: SIMD3<Float>] {
         let cr = cb.advanced(by: y*cs).assumingMemoryBound(to: UInt8.self)
         for x in stride(from: 0, to: w, by: xStep) {
             let z = dr[x]
-            guard cr[x]==2, z.isFinite,z>=0.15,z<=5 else { continue }
+            guard cr[x] >= minConf, cr[x] <= 2, z.isFinite, z >= minZ, z <= maxZ else { continue }
+            if rejectDiscontinuity && x > 0 && x + 1 < w && y > 0 && y + 1 < h {
+                let dUp = db.advanced(by: (y - 1) * ds).assumingMemoryBound(to: Float.self)[x]
+                let dDn = db.advanced(by: (y + 1) * ds).assumingMemoryBound(to: Float.self)[x]
+                let dLf = dr[x - 1], dRt = dr[x + 1]
+                let jump = max(max(abs(z - dUp), abs(z - dDn)), max(abs(z - dLf), abs(z - dRt)))
+                if !jump.isFinite || jump > max(0.06, 0.04 * z) { continue }
+            }
             let u = (Float(x)+0.5)*Float(rw)/Float(w)-0.5
             let v = (Float(y)+0.5)*Float(rh)/Float(h)-0.5
             // Same right-handed Y-up ARKit session frame as the live preview.
@@ -62,7 +84,14 @@ func observedSurfaceSamples(_ frame: ARFrame) -> [SurfaceCell: SIMD3<Float>] {
             guard p.x.isFinite,p.y.isFinite,p.z.isFinite,
                   abs(p.x)<10000,abs(p.y)<10000,abs(p.z)<10000 else { continue }
             let cell = SurfaceCell(sample: p)
-            if result[cell] == nil { result[cell] = p }
+            if seen.insert(cell).inserted {
+                result.append(SurfaceSampleDetail(
+                    cell: cell,
+                    point: p,
+                    confidence: cr[x],
+                    cameraDistanceM: simd_distance(camPos, p)
+                ))
+            }
         }
     }
     return result

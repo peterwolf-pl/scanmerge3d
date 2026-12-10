@@ -58,8 +58,13 @@ def align_tags(source, target, threshold_m=0.015, min_inliers=3, max_trials=512)
         rng = np.random.default_rng(42)
         pairs = [pairs[i] for i in rng.choice(len(pairs), max_trials, replace=False)]
     best = None
-    for pair in pairs:
-        T = fit(list(pair))
+    candidates = [list(pair) for pair in pairs]
+    if n >= min_inliers and n <= 12:
+        candidates.append(list(range(n)))
+    if 3 <= n <= 8:
+        candidates.extend(list(tri) for tri in combinations(range(n), 3))
+    for subset in candidates:
+        T = fit(subset)
         r = residual(T)
         mask = r <= threshold_m
         score = (int(mask.sum()), -float(np.sum(np.minimum(r, threshold_m)**2)))

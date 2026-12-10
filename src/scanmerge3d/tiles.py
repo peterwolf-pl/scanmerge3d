@@ -1,7 +1,6 @@
 """Sequential, resumable TSDF tiles on one metric lattice."""
 from collections import OrderedDict
 import argparse
-from contextlib import ExitStack
 import fcntl
 import hashlib
 import itertools
@@ -16,9 +15,27 @@ import cv2
 from .calibration import load_calibration, has_distortion, has_rgb_depth_offset, depth_intrinsics, undistort_image
 from .capture import projection
 from .fusion import Volume, NoSurface, write_mesh
-from .fusion_metal import MetalTSDFClient, find_metal_worker, metal_capability
+from .fusion_metal import (
+    MetalBudgetError,
+    MetalError,
+    MetalSettings,
+    MetalTSDFClient,
+    find_metal_worker,
+    metal_capability,
+)
 from .layout import FRAME, frame_directories
 from .pointcloud import _raster
+from .refinement_gate import metric_pose, validate_saved_network
+from .sparse_tsdf import SparseVolume
+from .spatial_index import index_frames_to_aabbs
+from .submap_ba import interpolate_submap_correction
+from .tile_integrity import (
+    FINGERPRINT_VERSION,
+    check_boundary_consistency,
+    compute_reconstruction_fingerprint,
+    validate_tile_ownership,
+    weld_tile_seams,
+)
 
 
 def plan_tiles(bounds, voxel, cells=96, halo=4):
@@ -79,9 +96,11 @@ def atomic_json(path, data):
     finally: temp.unlink(missing_ok=True)
 
 
-def _submap_matrix(entries, segment, frame_index):
+def _submap_matrix(entries, segment, frame_index, interpolate=False):
     if not entries:
         return None
+    if interpolate:
+        return interpolate_submap_correction(entries, segment, frame_index)
     for entry in entries:
         seg = entry.get('segment', '')
         if (not seg or seg == segment) and int(entry['index_lo']) <= frame_index <= int(entry['index_hi']):
@@ -96,8 +115,19 @@ def index_frames(captures,network,frame_step):
     if len(captures)>1 and network is None:
         raise ValueError('Multiple captures require a successful network')
     transforms={} if network is None else network['T_reference_session']
-    if network is not None and (not network.get('ready_for_export') or any(p.name not in transforms for p in captures)):
-        raise ValueError('Network is not approved or missing a session')
+    if network is not None:
+        if network.get('ready_for_export') is not True or network.get('units', 'm') != 'm' or network.get('disconnected'):
+            raise ValueError('Network is not approved for export')
+        if network.get('optimizer_converged') is False or any(e.get('consistent') is False for e in network.get('edges', [])):
+            raise ValueError('Rejected rigid network optimization')
+        for T in transforms.values():
+            metric_pose(T)
+        if 'reference' in network and not np.allclose(metric_pose(transforms[network['reference']]), np.eye(4), atol=1e-7, rtol=0):
+            raise ValueError('Invalid reference gauge')
+        if 'submap_acceptance' in network or 'submap_validation' in network:
+            validate_saved_network(network)
+        if any(p.name not in transforms for p in captures):
+            raise ValueError('Network is not approved or missing a session')
     submap_map={} if network is None else network.get('submap_corrections',{})
     frames=[]; sources=[]
     for root in captures:
@@ -119,7 +149,7 @@ def index_frames(captures,network,frame_step):
             if not m.get('depth') or not m.get('confidence'): continue
             seg=folder.parent.name if manifest.get('schema_version')==2 else ''
             f_idx=int(m['index']) if 'index' in m else int(FRAME.fullmatch(folder.name)[1])
-            M_sm=_submap_matrix(raw_submaps,seg,f_idx)
+            M_sm=_submap_matrix(raw_submaps,seg,f_idx,interpolate=bool(network and network.get('interpolate_submaps')))
             T_base=A@np.asarray(m['T_arkit_camera'],float)
             T=T_base if M_sm is None else M_sm@T_base
             K=np.asarray(m['intrinsics'],float)
@@ -170,104 +200,412 @@ def _load_rasters(folder, m, snapshots, cache=None, max_cached=128):
     return d, c
 
 
-def _open_metal_backend(backend):
-    if backend not in ('auto', 'metal', 'cpu'):
-        raise ValueError("Invalid TSDF backend; expected 'auto', 'metal', or 'cpu'")
-    if backend == 'cpu':
+def _open_metal_backend(backend, metal_settings=None):
+    b = 'cpu' if backend == 'dense' else backend
+    if b not in ('auto', 'metal', 'cpu', 'sparse'):
+        raise ValueError("Invalid TSDF backend; expected 'auto', 'metal', 'cpu', or 'sparse'")
+    if b in ('cpu', 'sparse'):
         return None
-    if backend == 'metal':
+    if b == 'metal':
         if find_metal_worker() is None:
             raise RuntimeError('Metal TSDF binary not found; run apps/macos-tsdf/build.sh')
-        return MetalTSDFClient()
-    return MetalTSDFClient() if metal_capability().get('available') else None
+        return MetalTSDFClient(settings=metal_settings)
+    return MetalTSDFClient(settings=metal_settings) if metal_capability().get('available') else None
 
 
-def reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,cache=None,metal_client=None,frame_ids=None):
-    low=np.asarray(tile['halo_lo']); high=np.asarray(tile['halo_hi'])
-    vol=Volume.from_grid(origin,low,high,voxel)
-    used=0
+class _MetalSessionManager:
+    """Own a MetalTSDFClient across tiles with safe restart and telemetry aggregation."""
+
+    def __init__(self, backend, metal_settings=None):
+        self.backend = backend
+        self.settings = metal_settings or MetalSettings()
+        self.client = None
+        self.frame_ids = {}
+        self.restarts = 0
+        self.fallbacks = []
+        self._totals = {k: 0 for k in ('hits', 'misses', 'evictions', 'registrations', 'batches')}
+        self._peaks = {k: 0 for k in (
+            'peak_frames', 'peak_frame_bytes', 'peak_workspace_bytes',
+            'peak_resource_bytes', 'peak_device_allocated_bytes',
+        )}
+        self._last_info = {}
+
+    def __enter__(self):
+        self.client = _open_metal_backend(self.backend, self.settings)
+        if self.client is not None:
+            self.client.__enter__()
+            self._capture_info(self.client)
+        return self
+
+    def __exit__(self, *_exc):
+        self.disable()
+
+    def _capture_info(self, client):
+        t = client.telemetry()
+        self._last_info = {
+            'protocol': t['protocol'],
+            'device': t['device'],
+            'pressure': t['pressure'],
+            'effective_budget_bytes': t['effective_budget_bytes'],
+            'recommended_working_set': t['recommended_working_set'],
+            'physical_memory': t['physical_memory'],
+        }
+
+    def _absorb_and_close(self):
+        c, self.client = self.client, None
+        self.frame_ids.clear()
+        if c is not None:
+            for k in self._totals:
+                self._totals[k] += c.stats[k]
+            for k in self._peaks:
+                self._peaks[k] = max(self._peaks[k], c.stats[k])
+            if c.caps:
+                self._capture_info(c)
+            c.close()
+
+    def disable(self):
+        self._absorb_and_close()
+
+    def restart(self):
+        self._absorb_and_close()
+        self.restarts += 1
+        c = _open_metal_backend(self.backend, self.settings)
+        if c is None:
+            raise MetalError('Metal worker became unavailable during restart')
+        c.__enter__()
+        self.client = c
+        self._capture_info(c)
+
+    def telemetry(self):
+        totals = dict(self._totals)
+        peaks = dict(self._peaks)
+        info = dict(self._last_info)
+        if self.client is not None:
+            for k in totals:
+                totals[k] += self.client.stats[k]
+            for k in peaks:
+                peaks[k] = max(peaks[k], self.client.stats[k])
+            info = {
+                'protocol': self.client.caps['protocol'],
+                'device': self.client.caps['device'],
+                'pressure': self.client.pressure,
+                'effective_budget_bytes': self.client.limit,
+                'recommended_working_set': self.client.caps['recommended_working_set'],
+                'physical_memory': self.client.caps['physical_memory'],
+            }
+        if not info:
+            return None
+        return {
+            **info,
+            **totals,
+            **peaks,
+            'restarts': self.restarts,
+            'fallback_count': len(self.fallbacks),
+            'fallbacks': list(self.fallbacks),
+        }
+
+
+def _reconstruct_tile_metal(origin, vol, frames, confidence, cache, metal_client, frame_ids):
+    low = np.asarray(vol.lower)
+    high = low + np.asarray(vol.shape) * vol.voxel
+    visible_specs = []
+    for folder, m, K, T, P, w, h, snapshots in frames:
+        P_d = m.get('_P_depth', P)
+        if not visible(P_d, w, h, low, high, vol.trunc):
+            continue
+        desc = m['depth']
+        wd, hd = int(desc['width']), int(desc['height'])
+        fid = frame_ids.get(folder)
+        if fid is None:
+            fid = len(frame_ids) + 1
+            frame_ids[folder] = fid
+        visible_specs.append((fid, folder, m, K, m.get('_T_depth', T), w, h, wd, hd, snapshots))
+    if not visible_specs:
+        return 0
+
+    # Prepare/reset the reusable tile workspace first so available frame budget is exact.
+    metal_client.begin_tile(vol)
+    avail = metal_client.limit - metal_client.workspace
+    max_views = int(metal_client.caps['max_views'])
+
+    batches = []
+    current = []
+    seen_in_batch = {}
+    batch_bytes = 0
+    for item in visible_specs:
+        fid, _, _, _, _, _, _, wd, hd, _ = item
+        cost = metal_client.frame_charge(wd, hd)
+        if cost > avail:
+            raise MetalBudgetError('Single frame exceeds available Metal working-set budget')
+        add_bytes = 0 if fid in seen_in_batch else cost
+        if current and (len(current) >= max_views or batch_bytes + add_bytes > avail):
+            batches.append(current)
+            current = []
+            seen_in_batch = {}
+            batch_bytes = 0
+            add_bytes = cost
+        current.append(item)
+        seen_in_batch[fid] = cost
+        batch_bytes += add_bytes
+    if current:
+        batches.append(current)
+
+    for batch in batches:
+        reg_entries = []
+        batch_fids = set()
+        view_specs = []
+        for fid, folder, m, K, T_d, w, h, wd, hd, snapshots in batch:
+            if fid not in batch_fids:
+                batch_fids.add(fid)
+                reg_entries.append((
+                    fid, wd, hd,
+                    lambda f=folder, meta=m, sn=snapshots: _load_rasters(f, meta, sn, cache),
+                ))
+            view_specs.append((fid, K, T_d, w, h, wd, hd))
+        metal_client.register_batch(reg_entries)
+        metal_client.accumulate(vol, view_specs, confidence)
+
+    metal_client.finish_tile(vol, len(visible_specs))
+    return len(visible_specs)
+
+
+def reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, cache=None, metal_client=None, frame_ids=None, backend='dense', sparse_out_of_core=False):
+    low = np.asarray(tile['halo_lo'])
+    high = np.asarray(tile['halo_hi'])
+    used = 0
+    if backend == 'sparse' and metal_client is None:
+        svol = SparseVolume.from_grid(origin, low, high, voxel, out_of_core=sparse_out_of_core)
+        try:
+            for folder, m, K, T, P, w, h, snapshots in frames:
+                P_d = m.get('_P_depth', P)
+                if not visible(P_d, w, h, origin + low * voxel, origin + high * voxel, svol.trunc):
+                    continue
+                d, c = _load_rasters(folder, m, snapshots, cache)
+                svol.integrate(d, c, K, m.get('_T_depth', T), (w, h), confidence)
+                used += 1
+            try:
+                v, f = svol.mesh(min_weight, grid_coordinates=True)
+            except NoSurface:
+                return np.empty((0, 3)), np.empty((0, 3), int), used
+            v, f = select_faces(v + low, f, tile['lo'], tile['hi'], shape)
+            return origin + v * voxel, f, used
+        finally:
+            svol.close()
+
+    vol = Volume.from_grid(origin, low, high, voxel)
     if metal_client is not None:
-        views=[]
         if frame_ids is None:
-            frame_ids={}
-        for folder,m,K,T,P,w,h,snapshots in frames:
-            P_d=m.get('_P_depth',P)
-            if not visible(P_d,w,h,origin+low*voxel,origin+high*voxel,vol.trunc): continue
-            d,c=_load_rasters(folder,m,snapshots,cache)
-            fid=frame_ids.get(folder)
-            if fid is None:
-                fid=len(frame_ids)+1
-                frame_ids[folder]=fid
-            metal_client.register_frame(fid,d,c)
-            views.append((fid,K,m.get('_T_depth',T),w,h,d.shape[1],d.shape[0]))
-            used+=1
-        if views:
-            metal_client.integrate_into_volume(vol,views,min_confidence=confidence)
+            frame_ids = {}
+        used = _reconstruct_tile_metal(origin, vol, frames, confidence, cache, metal_client, frame_ids)
     else:
-        for folder,m,K,T,P,w,h,snapshots in frames:
-            P_d=m.get('_P_depth',P)
-            if not visible(P_d,w,h,origin+low*voxel,origin+high*voxel,vol.trunc): continue
-            d,c=_load_rasters(folder,m,snapshots,cache)
-            vol.integrate(d,c,K,m.get('_T_depth',T),(w,h),confidence);used+=1
-    try: v,f=vol.mesh(min_weight,grid_coordinates=True)
-    except NoSurface: return np.empty((0,3)),np.empty((0,3),int),used
-    v,f=select_faces(v+low,f,tile['lo'],tile['hi'],shape)
-    return origin+v*voxel,f,used
+        for folder, m, K, T, P, w, h, snapshots in frames:
+            P_d = m.get('_P_depth', P)
+            if not visible(P_d, w, h, origin + low * voxel, origin + high * voxel, vol.trunc):
+                continue
+            d, c = _load_rasters(folder, m, snapshots, cache)
+            vol.integrate(d, c, K, m.get('_T_depth', T), (w, h), confidence)
+            used += 1
+    try:
+        v, f = vol.mesh(min_weight, grid_coordinates=True)
+    except NoSurface:
+        return np.empty((0, 3)), np.empty((0, 3), int), used
+    v, f = select_faces(v + low, f, tile['lo'], tile['hi'], shape)
+    return origin + v * voxel, f, used
 
 
-def run(captures,output,bounds,voxel=.02,cells=96,halo=4,network=None,confidence=2,min_weight=2.,frame_step=1,progress=None,backend='auto'):
-    if confidence not in (0,1,2) or not math.isfinite(min_weight) or min_weight<=0:
+def _reconstruct_tile_managed(origin, shape, tile, voxel, frames, confidence, min_weight, cache, manager, sparse_out_of_core=False):
+    if manager.backend == 'sparse':
+        v, f, used = reconstruct_tile(
+            origin, shape, tile, voxel, frames, confidence, min_weight, cache,
+            backend='sparse', sparse_out_of_core=sparse_out_of_core,
+        )
+        return v, f, used, 'sparse', None
+    if manager.client is None:
+        v, f, used = reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, cache)
+        return v, f, used, 'cpu', None
+    try:
+        v, f, used = reconstruct_tile(
+            origin, shape, tile, voxel, frames, confidence, min_weight, cache,
+            metal_client=manager.client, frame_ids=manager.frame_ids,
+        )
+        return v, f, used, 'metal', None
+    except MetalBudgetError as exc:
+        if manager.backend == 'metal':
+            raise
+        reason = str(exc)
+    except MetalError as exc:
+        first_reason = str(exc)
+        try:
+            manager.restart()
+            v, f, used = reconstruct_tile(
+                origin, shape, tile, voxel, frames, confidence, min_weight, cache,
+                metal_client=manager.client, frame_ids=manager.frame_ids,
+            )
+            return v, f, used, 'metal', None
+        except MetalBudgetError as exc2:
+            if manager.backend == 'metal':
+                raise
+            reason = str(exc2)
+        except MetalError as exc2:
+            if manager.backend == 'metal':
+                raise
+            manager.disable()
+            reason = f'{first_reason}; retry failed: {exc2}'
+    manager.fallbacks.append({'tile_id': tile['id'], 'reason': reason})
+    v, f, used = reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, cache)
+    return v, f, used, 'cpu', reason
+
+
+def _tileset_backend(manager, computed_backends):
+    if manager.fallbacks:
+        return 'metal_with_cpu_fallback'
+    if 'sparse' in computed_backends:
+        return 'sparse'
+    if 'metal' in computed_backends or manager.client is not None:
+        return 'metal'
+    return 'cpu'
+
+
+def _verify_existing_tile(folder, tile, expected_fingerprint=None):
+    meta = folder / 'tile.json'
+    r = json.loads(meta.read_text())
+    if any(r[k] != v for k, v in tile.items()):
+        raise ValueError('Existing tile metadata mismatch')
+    if expected_fingerprint is not None and 'reconstruction_fingerprint' in r:
+        if r['reconstruction_fingerprint'] != expected_fingerprint:
+            raise ValueError('Existing tile fingerprint mismatch (inputs/alignment changed)')
+    if r['state'] == 'mesh':
+        if sha(folder / 'mesh.ply') != r['sha256']:
+            raise ValueError('Existing tile checksum mismatch')
+    elif r['state'] != 'empty':
+        raise ValueError('Invalid tile state')
+    return r
+
+
+def run(captures, output, bounds, voxel=.02, cells=96, halo=4, network=None, confidence=2, min_weight=2., frame_step=1, progress=None, backend='auto', metal_settings=None, profile_provenance=None, weld_seams=False, sparse_out_of_core=False):
+    if confidence not in (0, 1, 2) or not math.isfinite(min_weight) or min_weight <= 0:
         raise ValueError('Invalid confidence or weight')
-    captures=[Path(p).resolve() for p in captures];output=Path(output).resolve()
-    if any(output==p or p in output.parents for p in captures): raise ValueError('Output must be outside source captures')
-    origin,shape,tiles=plan_tiles(bounds,voxel,cells,halo)
-    output.mkdir(parents=True,exist_ok=True)
-    with (output/'.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        frames,sources=index_frames(captures,network,frame_step)
-        config={'schema_version':1,'origin_m':origin.tolist(),'cell_shape':shape.tolist(),
-                'voxel_m':voxel,'tile_cells':cells,'halo_cells':halo,'confidence':confidence,
-                'min_weight':min_weight,'frame_step':frame_step,'sources':sources,
-                'reference':network['reference'] if network else captures[0].name}
-        p=output/'config.json'
+    captures = [Path(p).resolve() for p in captures]
+    output = Path(output).resolve()
+    if any(output == p or p in output.parents for p in captures):
+        raise ValueError('Output must be outside source captures')
+    origin, shape, tiles = plan_tiles(bounds, voxel, cells, halo)
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        frames, sources = index_frames(captures, network, frame_step)
+        norm_backend = 'cpu' if backend == 'dense' else backend
+        backend_prov = {'requested_backend': backend, 'resolved_preference': norm_backend}
+        config = {
+            'schema_version': 1, 'origin_m': origin.tolist(), 'cell_shape': shape.tolist(),
+            'voxel_m': voxel, 'tile_cells': cells, 'halo_cells': halo, 'confidence': confidence,
+            'min_weight': min_weight, 'frame_step': frame_step, 'sources': sources,
+            'reference': network['reference'] if network else captures[0].name,
+        }
+        if profile_provenance is not None:
+            config['config_provenance'] = profile_provenance
+        cfg_fp = compute_reconstruction_fingerprint(config, backend_provenance={'backend': norm_backend})
+        p = output / 'config.json'
         if p.exists():
-            if json.loads(p.read_text())!=config: raise ValueError('Inputs/settings changed; use a new output directory')
-        else: atomic_json(p,config)
-        records=[]
-        raster_cache=OrderedDict()
-        frame_ids={}
-        with ExitStack() as stack:
-            client_ctx=_open_metal_backend(backend)
-            metal_client=stack.enter_context(client_ctx) if client_ctx is not None else None
-            used_backend='metal' if metal_client is not None else 'cpu'
-            for idx,tile in enumerate(tiles,1):
-                folder=output/tile['id']; meta=folder/'tile.json'
+            old_cfg = json.loads(p.read_text())
+            if old_cfg != config:
+                raise ValueError('Inputs/settings changed; use a new output directory')
+        else:
+            atomic_json(p, config)
+
+        tileset_path = output / 'tileset.json'
+        if tileset_path.is_file() and all((output / tile['id']).exists() for tile in tiles):
+            for tile in tiles:
+                tile_fp = compute_reconstruction_fingerprint(config, tile=tile, backend_provenance={'backend': norm_backend})
+                _verify_existing_tile(output / tile['id'], tile, expected_fingerprint=tile_fp)
+            existing = json.loads(tileset_path.read_text())
+            if backend in ('metal', 'cpu', 'sparse') and existing.get('backend') != backend:
+                raise ValueError('Existing tileset backend mismatch; use a new output directory')
+            return existing
+
+        trunc = 4.0 * float(voxel)
+        halo_aabbs = [
+            (origin + np.asarray(t['halo_lo'], float) * voxel, origin + np.asarray(t['halo_hi'], float) * voxel)
+            for t in tiles
+        ]
+        tile_frame_map = index_frames_to_aabbs(
+            frames, halo_aabbs, trunc, visible,
+            P_getter=lambda fr: fr[1].get('_P_depth', fr[4]),
+        )
+
+        records = []
+        computed_backends = []
+        raster_cache = OrderedDict()
+        with _MetalSessionManager(norm_backend, metal_settings) as manager:
+            for idx, tile in enumerate(tiles, 1):
+                folder = output / tile['id']
+                cand_frames = [frames[fi] for fi in tile_frame_map[idx - 1]]
                 if folder.exists():
-                    r=json.loads(meta.read_text())
-                    if any(r[k]!=v for k,v in tile.items()): raise ValueError('Existing tile metadata mismatch')
-                    if r['state']=='mesh':
-                        if sha(folder/'mesh.ply')!=r['sha256']: raise ValueError('Existing tile checksum mismatch')
-                    elif r['state']!='empty': raise ValueError('Invalid tile state')
+                    r = _verify_existing_tile(folder, tile)
+                    tile_backend = r.get('backend', 'cpu')
+                    computed_backends.append(tile_backend)
                 else:
-                    stage=output/('.'+tile['id']+'-'+uuid4().hex);stage.mkdir()
+                    stage = output / ('.' + tile['id'] + '-' + uuid4().hex)
+                    stage.mkdir()
                     try:
-                        v,f,used=reconstruct_tile(origin,shape,tile,voxel,frames,confidence,min_weight,raster_cache,metal_client,frame_ids)
-                        r={**tile,'state':'mesh' if len(f) else 'empty','frames_integrated':used,
-                           'vertices':len(v),'triangles':len(f), 'bounds_m':(origin+np.array([tile['lo'],tile['hi']])*voxel).tolist()}
+                        v, f, used, tile_backend, fb_reason = _reconstruct_tile_managed(
+                            origin, shape, tile, voxel, cand_frames, confidence, min_weight,
+                            raster_cache, manager, sparse_out_of_core=sparse_out_of_core,
+                        )
+                        computed_backends.append(tile_backend)
+                        own = validate_tile_ownership(v, f, tile, origin, shape, voxel)
+                        tile_fp = compute_reconstruction_fingerprint(
+                            config, tile=tile, backend_provenance={'backend': norm_backend},
+                        )
+                        r = {
+                            **tile, 'state': 'mesh' if len(f) else 'empty', 'frames_integrated': used,
+                            'vertices': len(v), 'triangles': len(f),
+                            'bounds_m': (origin + np.array([tile['lo'], tile['hi']]) * voxel).tolist(),
+                            'backend': tile_backend,
+                            'fingerprint_version': FINGERPRINT_VERSION,
+                            'reconstruction_fingerprint': tile_fp,
+                            'ownership_valid': bool(own['valid']),
+                        }
+                        if fb_reason:
+                            r['fallback_reason'] = fb_reason
                         if len(f):
-                            write_mesh(stage/'mesh.ply',v,f);r['sha256']=sha(stage/'mesh.ply');r['uri']=tile['id']+'/mesh.ply'
-                        atomic_json(stage/'tile.json',r);stage.rename(folder)
-                    finally: shutil.rmtree(stage,ignore_errors=True)
+                            write_mesh(stage / 'mesh.ply', v, f)
+                            r['sha256'] = sha(stage / 'mesh.ply')
+                            r['uri'] = tile['id'] + '/mesh.ply'
+                        atomic_json(stage / 'tile.json', r)
+                        stage.rename(folder)
+                    finally:
+                        shutil.rmtree(stage, ignore_errors=True)
                 records.append(r)
                 if progress is not None:
-                    progress(idx, len(tiles), f"TSDF tile {idx}/{len(tiles)} [{used_backend}] ({r['state']})")
-                print(tile['id'],r['state'],r['triangles'],flush=True)
-        result={**config,'state':'complete','backend':used_backend,'tiles':records,'triangles':sum(r['triangles'] for r in records)}
-        atomic_json(output/'tileset.json',result)
+                    progress(idx, len(tiles), f"TSDF tile {idx}/{len(tiles)} [{tile_backend}] ({r['state']})")
+                print(tile['id'], r['state'], r['triangles'], flush=True)
+            used_backend = _tileset_backend(manager, computed_backends)
+            telemetry = manager.telemetry()
+        result = {
+            **config, 'state': 'complete', 'backend': used_backend,
+            'fingerprint_version': FINGERPRINT_VERSION,
+            'reconstruction_fingerprint': cfg_fp,
+            'backend_provenance': {**backend_prov, 'executed_backend': used_backend},
+            'tiles': records, 'triangles': sum(r['triangles'] for r in records),
+        }
+        if telemetry is not None:
+            result['metal_settings'] = {
+                'policy': manager.settings.policy,
+                'budget_mib': manager.settings.budget_mib,
+                'timeout_s': manager.settings.timeout_s,
+            }
+            result['metal_telemetry'] = telemetry
+        atomic_json(tileset_path, result)
+        if weld_seams:
+            result['seam_welding'] = weld_tile_seams(output)
+            result = json.loads(tileset_path.read_text())
+        result['boundary_consistency'] = check_boundary_consistency(output)
+        atomic_json(tileset_path, result)
         return result
 
 
-def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progress=None, backend='auto'):
+def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progress=None, backend='auto', metal_settings=None):
     """Incrementally integrate new capture(s) onto an existing verified TSDF tileset.
 
     Untouched tiles whose halo AABB is not intersected by any new frame are reused
@@ -354,22 +692,32 @@ def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progre
             'reference': network['reference'] if network else ordered_captures[0].name,
         }
         atomic_json(output / 'config.json', config)
+        norm_backend = 'cpu' if backend == 'dense' else backend
+        cfg_fp = compute_reconstruction_fingerprint(config, backend_provenance={'backend': norm_backend})
+        halo_aabbs = [
+            (origin + np.asarray(t['halo_lo'], float) * voxel, origin + np.asarray(t['halo_hi'], float) * voxel)
+            for t in tiles
+        ]
+        touched_new_map = index_frames_to_aabbs(
+            new_frames, halo_aabbs, trunc, visible,
+            P_getter=lambda fr: fr[1].get('_P_depth', fr[4]),
+        )
+        all_tile_frame_map = index_frames_to_aabbs(
+            frames, halo_aabbs, trunc, visible,
+            P_getter=lambda fr: fr[1].get('_P_depth', fr[4]),
+        )
         records = []
         reused = 0
         recomputed = 0
+        computed_backends = []
         raster_cache = OrderedDict()
-        frame_ids = {}
-        with ExitStack() as stack:
-            client_ctx = _open_metal_backend(backend)
-            metal_client = stack.enter_context(client_ctx) if client_ctx is not None else None
-            used_backend = 'metal' if metal_client is not None else 'cpu'
+        with _MetalSessionManager(norm_backend, metal_settings) as manager:
             for idx, tile in enumerate(tiles, 1):
                 folder = output / tile['id']
-                halo_lo_m = origin + np.asarray(tile['halo_lo']) * voxel
-                halo_hi_m = origin + np.asarray(tile['halo_hi']) * voxel
                 bounds_m = (origin + np.array([tile['lo'], tile['hi']]) * voxel).tolist()
                 bkey = tuple(np.rint(np.asarray(bounds_m, float).ravel() * 10000).astype(int))
-                touched_by_new = any(visible(P, w, h, halo_lo_m, halo_hi_m, trunc) for _, _, _, _, P, w, h, _ in new_frames)
+                touched_by_new = bool(touched_new_map[idx - 1])
+                cand_frames = [frames[fi] for fi in all_tile_frame_map[idx - 1]]
                 bt = base_tile_map.get(bkey)
                 can_reuse = (
                     not touched_by_new
@@ -383,10 +731,14 @@ def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progre
                 stage.mkdir()
                 try:
                     if can_reuse:
+                        tile_backend = bt.get('backend', base.get('backend', 'cpu'))
                         r = {
                             **tile, 'state': bt['state'], 'frames_integrated': bt['frames_integrated'],
                             'vertices': bt['vertices'], 'triangles': bt['triangles'], 'bounds_m': bounds_m,
+                            'backend': tile_backend,
                         }
+                        if bt.get('fallback_reason'):
+                            r['fallback_reason'] = bt['fallback_reason']
                         if bt['state'] == 'mesh':
                             src_ply = base_dir / bt['id'] / 'mesh.ply'
                             if sha(src_ply) != bt['sha256']:
@@ -398,11 +750,21 @@ def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progre
                         stage.rename(folder)
                         reused += 1
                     else:
-                        v, f, used = reconstruct_tile(origin, shape, tile, voxel, frames, confidence, min_weight, raster_cache, metal_client, frame_ids)
+                        v, f, used, tile_backend, fb_reason = _reconstruct_tile_managed(
+                            origin, shape, tile, voxel, cand_frames, confidence, min_weight, raster_cache, manager,
+                        )
+                        computed_backends.append(tile_backend)
                         r = {
                             **tile, 'state': 'mesh' if len(f) else 'empty', 'frames_integrated': used,
                             'vertices': len(v), 'triangles': len(f), 'bounds_m': bounds_m,
+                            'backend': tile_backend,
+                            'fingerprint_version': FINGERPRINT_VERSION,
+                            'reconstruction_fingerprint': compute_reconstruction_fingerprint(
+                                config, tile=tile, backend_provenance={'backend': norm_backend},
+                            ),
                         }
+                        if fb_reason:
+                            r['fallback_reason'] = fb_reason
                         if len(f):
                             write_mesh(stage / 'mesh.ply', v, f)
                             r['sha256'] = sha(stage / 'mesh.ply')
@@ -414,29 +776,55 @@ def extend_tiles(base_tiles, captures, output, bounds=None, network=None, progre
                     shutil.rmtree(stage, ignore_errors=True)
                 records.append(r)
                 if progress is not None:
-                    progress(idx, len(tiles), f"Extending TSDF tile {idx}/{len(tiles)} [{used_backend}] ({'reused' if can_reuse else r['state']})")
+                    progress(idx, len(tiles), f"Extending TSDF tile {idx}/{len(tiles)} [{tile_backend}] ({'reused' if can_reuse else r['state']})")
+            used_backend = _tileset_backend(manager, computed_backends)
+            telemetry = manager.telemetry()
         result = {
             **config, 'state': 'complete', 'backend': used_backend, 'tiles': records,
+            'fingerprint_version': FINGERPRINT_VERSION,
+            'reconstruction_fingerprint': cfg_fp,
             'triangles': sum(r['triangles'] for r in records),
             'base_tileset_sha256': sha(base_manifest),
             'reused_tiles': reused, 'recomputed_tiles': recomputed,
         }
+        if telemetry is not None:
+            result['metal_settings'] = {
+                'policy': manager.settings.policy,
+                'budget_mib': manager.settings.budget_mib,
+                'timeout_s': manager.settings.timeout_s,
+            }
+            result['metal_telemetry'] = telemetry
+        atomic_json(output / 'tileset.json', result)
+        result['boundary_consistency'] = check_boundary_consistency(output)
         atomic_json(output / 'tileset.json', result)
         return result
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('captures',nargs='+',type=Path)
-    parser.add_argument('--network',type=Path)
-    parser.add_argument('--bounds',nargs=6,type=float,required=True)
-    parser.add_argument('--voxel-mm',type=float,default=20)
-    parser.add_argument('--tile-cells',type=int,default=96)
-    parser.add_argument('--frame-step',type=int,default=1)
-    parser.add_argument('--backend',choices=['auto','metal','cpu'],default='auto')
-    parser.add_argument('--output',type=Path,required=True)
-    args=parser.parse_args()
-    network=json.loads(args.network.read_text()) if args.network else None
-    run(args.captures,args.output,args.bounds,args.voxel_mm/1000,args.tile_cells,network=network,frame_step=args.frame_step,backend=args.backend)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('captures', nargs='+', type=Path)
+    parser.add_argument('--network', type=Path)
+    parser.add_argument('--bounds', nargs=6, type=float, required=True)
+    parser.add_argument('--voxel-mm', type=float, default=20)
+    parser.add_argument('--tile-cells', type=int, default=96)
+    parser.add_argument('--halo-cells', type=int, default=4)
+    parser.add_argument('--frame-step', type=int, default=1)
+    parser.add_argument('--confidence', type=int, choices=[0, 1, 2], default=2)
+    parser.add_argument('--backend', choices=['auto', 'metal', 'cpu', 'sparse', 'dense'], default='auto')
+    parser.add_argument('--weld-seams', action='store_true')
+    parser.add_argument('--metal-policy', choices=['Automatic', 'Conservative', 'Balanced', 'Performance', 'Custom'], default='Automatic')
+    parser.add_argument('--metal-budget-mib', type=float, default=None)
+    parser.add_argument('--metal-timeout', type=float, default=30.0)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    network = json.loads(args.network.read_text()) if args.network else None
+    if network is not None:
+        validate_saved_network(network)
+    ms = MetalSettings(policy=args.metal_policy, budget_mib=args.metal_budget_mib, timeout_s=args.metal_timeout)
+    run(
+        args.captures, args.output, args.bounds, args.voxel_mm / 1000, args.tile_cells, halo=args.halo_cells,
+        confidence=args.confidence, network=network, frame_step=args.frame_step,
+        backend=args.backend, metal_settings=ms, weld_seams=args.weld_seams,
+    )
 
 if __name__=='__main__': main()

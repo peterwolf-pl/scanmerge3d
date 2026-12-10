@@ -10,6 +10,8 @@ enum RoomPalette {
     static let red = UIColor(red: 0.95, green: 0.24, blue: 0.24, alpha: 1.0)
     static let yellow = UIColor(red: 1.0, green: 0.78, blue: 0.14, alpha: 1.0)
     static let green = UIColor(red: 0.20, green: 0.85, blue: 0.42, alpha: 1.0)
+    static let blue = UIColor(red: 0.20, green: 0.62, blue: 1.0, alpha: 1.0)
+    static let gray = UIColor(white: 0.58, alpha: 0.65)
     static let wireframe = UIColor(white: 0.95, alpha: 0.55)
     static let landmarkPending = UIColor.systemCyan
     static let landmarkSelected = UIColor.systemBlue
@@ -19,22 +21,36 @@ enum RoomPalette {
 }
 
 enum RoomSceneBuilder {
-    static func buildPatchBuckets(patches: [RoomSurfacePatch], alpha: CGFloat, doubleSided: Bool) -> (red: SCNGeometry?, yellow: SCNGeometry?, green: SCNGeometry?) {
+    static func buildPatchBuckets(
+        patches: [RoomSurfacePatch],
+        unknownRegions: [RoomSurfacePatch] = [],
+        alpha: CGFloat,
+        doubleSided: Bool
+    ) -> (red: SCNGeometry?, yellow: SCNGeometry?, green: SCNGeometry?, blue: SCNGeometry?, gray: SCNGeometry?) {
         var rPatches: [RoomSurfacePatch] = []
         var yPatches: [RoomSurfacePatch] = []
         var gPatches: [RoomSurfacePatch] = []
+        var bPatches: [RoomSurfacePatch] = []
         rPatches.reserveCapacity(patches.count)
         for p in patches {
+            if p.isCurrentCaptureRegion && p.state != .green {
+                bPatches.append(p)
+                continue
+            }
             switch p.state {
             case .red: rPatches.append(p)
             case .yellow: yPatches.append(p)
             case .green: gPatches.append(p)
+            case .blue: bPatches.append(p)
+            case .gray: break
             }
         }
         return (
             makeQuadMesh(rPatches, color: RoomPalette.red.withAlphaComponent(alpha), doubleSided: doubleSided),
             makeQuadMesh(yPatches, color: RoomPalette.yellow.withAlphaComponent(alpha), doubleSided: doubleSided),
-            makeQuadMesh(gPatches, color: RoomPalette.green.withAlphaComponent(alpha), doubleSided: doubleSided)
+            makeQuadMesh(gPatches, color: RoomPalette.green.withAlphaComponent(alpha), doubleSided: doubleSided),
+            makeQuadMesh(bPatches, color: RoomPalette.blue.withAlphaComponent(min(0.95, alpha + 0.15)), doubleSided: doubleSided),
+            makeQuadMesh(unknownRegions, color: RoomPalette.gray.withAlphaComponent(min(0.55, alpha)), doubleSided: true)
         )
     }
 
@@ -267,6 +283,8 @@ struct RoomOverview3DView: UIViewRepresentable {
         let redNode = SCNNode()
         let yellowNode = SCNNode()
         let greenNode = SCNNode()
+        let blueNode = SCNNode()
+        let grayNode = SCNNode()
         let markersNode = SCNNode()
         let cameraMarkerNode = SCNNode()
         var lastGeometryKey: String?
@@ -327,6 +345,8 @@ struct RoomOverview3DView: UIViewRepresentable {
         c.rootRoomNode.addChildNode(c.redNode)
         c.rootRoomNode.addChildNode(c.yellowNode)
         c.rootRoomNode.addChildNode(c.greenNode)
+        c.rootRoomNode.addChildNode(c.blueNode)
+        c.rootRoomNode.addChildNode(c.grayNode)
         c.rootRoomNode.addChildNode(c.wireNode)
         c.rootRoomNode.addChildNode(c.markersNode)
         scene.rootNode.addChildNode(c.rootRoomNode)
@@ -379,10 +399,17 @@ struct RoomOverview3DView: UIViewRepresentable {
         let rev = guide.coverageSummary.revision
         if rev != c.lastRevision, let cov = guide.coverage {
             c.lastRevision = rev
-            let buckets = RoomSceneBuilder.buildPatchBuckets(patches: cov.patches, alpha: 0.90, doubleSided: true)
+            let buckets = RoomSceneBuilder.buildPatchBuckets(
+                patches: cov.patches,
+                unknownRegions: cov.unknownRegions,
+                alpha: 0.90,
+                doubleSided: true
+            )
             c.redNode.geometry = buckets.red
             c.yellowNode.geometry = buckets.yellow
             c.greenNode.geometry = buckets.green
+            c.blueNode.geometry = buckets.blue
+            c.grayNode.geometry = buckets.gray
         }
 
         let activeKey = guide.activePlanTarget.map { "\($0.id):\(Int($0.positionPlan.x*100)),\(Int($0.positionPlan.y*100)),\(Int($0.positionPlan.z*100))" } ?? ""

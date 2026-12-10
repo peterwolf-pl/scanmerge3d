@@ -31,3 +31,10 @@ Raw LiDAR uses the workspace served by Studio at `http://127.0.0.1:8765`, which 
 Build from the repository root with `bash apps/macos-app/build.sh` (macOS 14+, Apple Silicon). Set `DEVELOPER_DIR` to select an Xcode installation and `BUILD_DIR` to an absolute output directory to avoid replacing an existing build. Build only; the script does not launch or install the app.
 
 Run `bash apps/macos-app/test-preview.sh` for synthetic binary, bounds, and SceneKit camera checks. Add `--render` for a synthetic offscreen color render, or `--studio-smoke` for read-only GETs against an already-running Studio with at least one LiDAR capture. For interactive verification, switch quickly between two captures, orbit and zoom, reset with **Fit View**, then return to the existing USDZ pane.
+
+## Phase 8 Native macOS Studio Sections, Queue & 3D Inspection
+
+- **Main sections (`ScanMergeMacApp.swift`, `WorkspaceSectionsViews.swift`):** Sidebar exposes `Projects`, `Captures`, `AprilTag network`, `Floor plans`, `Registration`, `Reconstruction`, `Objects`, `Textures`, `Scene composition`, `3D Inspector`, `Measurements`, `Diagnostics`, `Exports`, and `Settings`.
+- **Diagnostics & persistent SQLite queue (`DiagnosticsAndJobsView.swift`, `StudioBackendClient.swift`):** Displays real host/GPU/memory/storage/pipeline metrics (unavailable metrics shown explicitly as `Unavailable`), persistent job history, stage timings, checkpoint counters, logs, and Pause / Cancel / Resume controls.
+- **Interactive 3D inspector (`SceneInspectionView.swift`):** Supports before/after registration toggle, point-cloud and wireframe mesh inspection, camera trajectory and AprilTag anchors, error heatmap / confidence / coverage overlays, interactive 2-point distance and 3-point angle picking, and adjustable horizontal/vertical cross-section clipping planes.
+- **Build host note:** Full `.app` linking with `apps/macos-app/build.sh` requires a full Xcode installation (`SwiftUIMacros` plugin); CommandLineTools-only hosts can still typecheck and run standalone Swift tests on the non-macro logic modules (`StudioBackendClient.swift`, `SceneInspectionView.swift` geometry math).

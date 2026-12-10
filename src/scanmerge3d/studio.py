@@ -21,16 +21,38 @@ from .appearance import export as export_colored_scene
 from .assets import list_assets, publish as publish_asset
 from .calibration import load_calibration, save_calibration
 from .capture import extract
+from .capture_settings import validate_capture_settings
 from .compose_scene import compose_streaming_scene
+from .estimator import estimate_reconstruction_workload
+from .exporters import ALL_EXPORT_FORMATS, export_scene_bundle
+from .external_camera_textures import (
+    DATASET_NAME_RE,
+    bake_external_photos_onto_scene,
+    import_external_camera_photos,
+    redetect_external_dataset_tags,
+)
+from .field_validation import create_two_room_protocol_template, evaluate_two_room_validation
 from .fusion_metal import find_objectcapture_worker, metal_capability
+from .gaussian_splats import build_experimental_splats, load_splat_preview_bytes
 from .geometry_merge import GeometryRejected, MAX_MANUAL_PAIRS, MIN_MANUAL_PAIRS, register_geometry, sample_session
+from .inventory_baza import ReadOnlyInventoryAdapter
+from .job_store import JobCancelledError, JobPausedError, PersistentJobStore
 from .layout import frame_directories
 from .lod import export_lod
+from .marker_network import build_connectivity_graph
+from .museum_hierarchy import MuseumHierarchyStore, compose_hybrid_room_scene
+from .refinement_gate import apply_submap_proposal, metric_pose, validate_saved_network
 from .registration import align_tags, rigid_fit, transform_points
+from .streaming_planner import SpatialSceneStreamer
 from .network import register_network
+from .reconstruction_profiles import OPERATION_MODES, list_profiles_payload, resolve_reconstruction_profile
+from .uv_texture import BakingCancelledError, evaluate_metal_texturing, normalize_tag_mask_mode
 from .registry import Registry
 from .pointcloud import VERTEX, export_capture
 from .cad import read_plan
+from .cad_registration import build_cad_visual_comparison, register_cad_to_scan
+from .capture_import import CaptureImportManager
+from .diagnostics import collect_system_diagnostics
 from .floorplan import (
     align_rooms_by_door,
     export_dxf,
@@ -52,8 +74,9 @@ from .preview import estimate_bounds, sample_capture, sample_capture_vertices, s
 from .refine import check_tags, refine
 from .quality import inspect_capture
 from .scenes import NAME as SCENE_NAME, mount_scenes
-from .submap_ba import optimize_submaps
+from .submap_ba import hierarchical_optimize_submaps, optimize_submaps
 from .tiles import extend_tiles, run as run_tiles, sha as file_sha
+from .validation_workspace import ValidationWorkspace, generate_validation_report
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -63,6 +86,36 @@ class NetworkRequest(BaseModel):
     allow_assisted: bool = False
     bundle_adjust: bool = True
     base_job: str | None = None
+    checkpoints: list[dict] = []
+    ba_level: Literal["submap", "session", "room", "floor", "building"] = "session"
+    adaptive_submaps: bool = False
+    frames_per_submap: int = Field(default=25, ge=5, le=120)
+    interpolate_submaps: bool = False
+
+
+class CADRegisterRequest(BaseModel):
+    plan_name: str | None = None
+    meters_per_unit: float | None = None
+    controls: list[dict]
+    checkpoints: list[dict] = []
+    planar_2d: bool = True
+    allow_similarity: bool = False
+    uncalibrated_drawing: bool = False
+    threshold_mm: float = 50.0
+
+
+class CADCompareRequest(BaseModel):
+    plan_name: str | None = None
+    meters_per_unit: float | None = None
+    T_scan_cad: list[list[float]] | None = None
+    lidar_floorplan_stem: str | None = None
+    roomplan_name: str | None = None
+    scene_name: str | None = None
+
+
+class ValidationReportRequest(BaseModel):
+    network_job: str | None = None
+    cad_registration: dict | None = None
 
 PreviewIndex = Annotated[int, Field(strict=True, ge=0, lt=100_000)]
 
@@ -92,19 +145,50 @@ class MergeRequest(BaseModel):
 class ReconstructRequest(BaseModel):
     sessions: list[str] = []
     scene_name: str
+    profile: str | None = None
+    operation_mode: str = "full"
     voxel_mm: float = 20.0
+    tile_cells: int | None = None
+    halo_cells: int | None = None
     frame_step: int = 1
+    min_confidence: int | None = None
     colorize: bool = True
     appearance_mode: str = "uv"
     atlas_size: int = 1024
     mask_tags: bool = True
+    tag_mask_mode: str | None = None
+    block_size: int = 256
     harmonize: bool = True
+    white_balance: bool = True
+    multi_band: bool = False
+    compress_ktx2: bool = False
     bundle_adjust: bool = True
     tsdf_backend: str = "auto"
+    weld_seams: bool = False
     network_job: str | None = None
     base_scene: str | None = None
     building: str = ""
     floor: str = ""
+    room: str = ""
+    bounds: list[float] | None = None
+
+
+class EstimateRequest(BaseModel):
+    sessions: list[str] = []
+    profile: str | None = None
+    operation_mode: str = "full"
+    voxel_mm: float = 20.0
+    tile_cells: int | None = None
+    halo_cells: int | None = None
+    frame_step: int = 1
+    min_confidence: int | None = None
+    colorize: bool = True
+    appearance_mode: str = "uv"
+    atlas_size: int = 1024
+    bundle_adjust: bool = True
+    tsdf_backend: str = "auto"
+    network_job: str | None = None
+    base_scene: str | None = None
     room: str = ""
     bounds: list[float] | None = None
 
@@ -130,6 +214,128 @@ class ComposeSceneRequest(BaseModel):
     scene_name: str
     objects: list[ComposeObjectItem]
     review_note: str
+    coexistence_mode: Literal["replace", "coexist"] = "replace"
+    building_context: dict | None = None
+    mechanical_details: list[dict] = []
+
+
+class HierarchyBuildingRequest(BaseModel):
+    name: str
+    building_uuid: str | None = None
+    metric_reference: str = "ARKit/Total-Station metric reference, Y up"
+    local_origin_m: list[float] | None = None
+    T_project_building: list | None = None
+    visible: bool = True
+
+
+class HierarchyFloorRequest(BaseModel):
+    building_uuid: str
+    name: str
+    floor_uuid: str | None = None
+    elevation_m: float = 0.0
+    local_origin_m: list[float] | None = None
+    T_building_floor: list | None = None
+    visible: bool = True
+
+
+class HierarchyRoomRequest(BaseModel):
+    building_uuid: str
+    floor_uuid: str
+    name: str
+    room_uuid: str | None = None
+    local_origin_m: list[float] | None = None
+    T_floor_room: list | None = None
+    bounds_m: list[list[float]] | None = None
+    visible: bool = True
+
+
+class HierarchyObjectRequest(BaseModel):
+    room_uuid: str
+    object_id: str
+    object_uuid: str | None = None
+    coexistence_mode: Literal["replace", "coexist"] = "coexist"
+    local_origin_m: list[float] | None = None
+    T_room_object: list | None = None
+    visible: bool = True
+    object_version: dict | None = None
+    photogrammetry: dict | None = None
+    textures: dict | None = None
+    detail_version: dict | None = None
+    inventory_id: str | None = None
+    inventory_metadata: dict | None = None
+
+
+class HierarchyVisibilityRequest(BaseModel):
+    visible: bool
+    building_uuid: str | None = None
+    floor_uuid: str | None = None
+    room_uuid: str | None = None
+    object_uuid: str | None = None
+
+
+class HierarchyStreamRequest(BaseModel):
+    building_uuid: str | None = None
+    floor_uuid: str | None = None
+    room_uuid: str | None = None
+    object_uuids: list[str] | None = None
+    layers: list[str] | None = None
+    bounds_m: list[float] | None = None
+    visible_only: bool = True
+
+
+class SceneExportRequest(BaseModel):
+    formats: list[str] | None = None
+    output_name: str | None = None
+    section_axis: Literal["x", "y", "z"] = "y"
+    section_coord_m: float = 0.0
+
+
+class StreamPlanRequest(BaseModel):
+    eye: list[float]
+    target: list[float]
+    viewport_height: int = 720
+    aspect: float = 16.0 / 9.0
+    fov_deg: float = 60.0
+    max_sse_px: float = 2.5
+    memory_budget_bytes: int = 384 * 1024 * 1024
+    max_assets: int = 48
+
+
+class ExperimentalSplatsRequest(BaseModel):
+    name: str
+    sessions: list[str] = []
+    network_job: str | None = None
+    frame_step: int = 2
+    max_gaussians: int = 120_000
+    min_confidence: int = 2
+
+
+class ExternalPhotosImportRequest(BaseModel):
+    dataset_name: str
+    paths: list[str]
+    reference_session: str | None = None
+    network_job: str | None = None
+    fov_deg: float = 60.0
+    max_reproj_rmse_px: float = 8.0
+
+
+class ExternalPhotosDetectRequest(BaseModel):
+    reference_session: str | None = None
+    network_job: str | None = None
+    max_reproj_rmse_px: float = 8.0
+
+
+class ExternalPhotosBakeRequest(BaseModel):
+    target_scene: str
+    output_scene: str
+    atlas_size: int = 2048
+    block_size: int = 256
+    tag_mask_mode: Literal["archival", "prefer_clean", "strict_clean"] = "prefer_clean"
+    white_balance: bool = True
+    harmonize: bool = True
+    multi_band: bool = False
+    compress_ktx2: bool = False
+    depth_tolerance_m: float = 0.08
 
 class MarkerInput(BaseModel):
     tag_id: int
@@ -141,6 +347,7 @@ class MarkerInput(BaseModel):
     z_m: float | None = None
     yaw_deg: float | None = None
     note: str = ""
+    is_checkpoint: bool = False
 
 class Pair(BaseModel):
     source: str
@@ -222,6 +429,8 @@ class TextureFloorPlanRequest(BaseModel):
     frame_step: int = Field(default=2, ge=1, le=8)
     include_objects_3d: bool = True
     mask_tags: bool = True
+    tag_mask_mode: str | None = None
+    block_size: int = 256
     harmonize: bool = True
     scene_name: str = ""
 
@@ -238,8 +447,42 @@ def create_app(workspace, objectcapture_worker=None):
     worker = Path(objectcapture_worker).expanduser().resolve() if objectcapture_worker else None
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     executor = ThreadPoolExecutor(max_workers=1)
+    job_store = PersistentJobStore(output / "jobs.db")
+    job_store.recover_interrupted_jobs()
     jobs = {}
+    job_events = {}
     registry_db = Registry(root / "markers.sqlite3")
+    validation_db = ValidationWorkspace(root / "validation_measurements.json")
+    hierarchy_db = MuseumHierarchyStore(root)
+    inventory_adapter = ReadOnlyInventoryAdapter(store_path=root / "inventory_adapter.json")
+    import_manager = CaptureImportManager(root)
+
+    def _sync_create_job(job_id: str, *, kind: str, payload: dict | None = None, **extra):
+        rec = job_store.create_job(job_id, kind=kind, state=extra.get("state", "queued"), stage=extra.get("stage", "Queued"), payload=payload, meta=extra)
+        jobs[job_id] = rec
+        from threading import Event
+        job_events[job_id] = {"cancel": Event(), "pause": Event(), "kill": Event(), "processes": []}
+        return rec
+
+    def _register_process(job_id: str, proc) -> None:
+        with lock:
+            evs = job_events.get(job_id)
+            if evs is not None:
+                evs.setdefault("processes", []).append(proc)
+
+    def _unregister_process(job_id: str, proc) -> None:
+        with lock:
+            evs = job_events.get(job_id)
+            if evs is not None and proc in evs.get("processes", []):
+                evs["processes"].remove(proc)
+
+    def _check_job_control(job_id: str) -> None:
+        evs = job_events.get(job_id)
+        if evs is not None:
+            if evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set():
+                raise JobCancelledError("Cancelled by operator")
+            if evs["pause"].is_set():
+                raise JobPausedError("Paused by operator at checkpoint")
 
     def load_registry():
         markers = registry_db.as_capture_registry()
@@ -559,6 +802,8 @@ def create_app(workspace, objectcapture_worker=None):
         depth_tolerance_mm: float = 80.0,
         frame_step: int = 2,
         mask_tags: bool = True,
+        tag_mask_mode: str | None = None,
+        block_size: int = 256,
         harmonize: bool = True,
     ):
         raw_scene = (scene_name or f"{stem}-walls").strip()
@@ -578,6 +823,8 @@ def create_app(workspace, objectcapture_worker=None):
             depth_tolerance=depth_tolerance_mm / 1000.0,
             frame_step=frame_step,
             mask_tags=mask_tags,
+            tag_mask_mode=tag_mask_mode,
+            block_size=block_size,
             harmonize=harmonize,
             room=clean_scene,
         )
@@ -821,6 +1068,8 @@ def create_app(workspace, objectcapture_worker=None):
                 depth_tolerance_mm=req.depth_tolerance_mm,
                 frame_step=req.frame_step,
                 mask_tags=req.mask_tags,
+                tag_mask_mode=req.tag_mask_mode,
+                block_size=req.block_size,
                 harmonize=req.harmonize,
             )
             return {"stem": safe, "scene_name": clean_scene, **res}
@@ -900,6 +1149,7 @@ def create_app(workspace, objectcapture_worker=None):
             "metal_tsdf": mc["available"],
             "metal_device": mc.get("device"),
             "object_capture": bool(worker and worker.is_file()),
+            "texturing": evaluate_metal_texturing(),
         }
 
     @app.get("/api/transfer/status")
@@ -1032,28 +1282,39 @@ def create_app(workspace, objectcapture_worker=None):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", bufsize=1
             ) as process:
-                for line in process.stdout:
-                    log.write(line); log.flush()
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event,dict):
-                        continue
-                    if event.get("event") == "progress":
-                        update(job,progress=event.get("fraction"))
-                    elif event.get("event") == "finished":
-                        finished = True
-                    elif event.get("event") in ("invalidSample","skippedSample","automaticDownsampling"):
-                        update(job,last_warning=event)
-                    elif event.get("event") == "error":
-                        update(job,worker_error=event.get("message"))
-                code = process.wait()
+                _register_process(job, process)
+                try:
+                    for line in process.stdout:
+                        evs = job_events.get(job)
+                        if evs is not None and (evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set()):
+                            process.terminate()
+                            raise JobCancelledError("Cancelled by operator")
+                        log.write(line); log.flush()
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(event,dict):
+                            continue
+                        if event.get("event") == "progress":
+                            update(job,progress=event.get("fraction"))
+                        elif event.get("event") == "finished":
+                            finished = True
+                        elif event.get("event") in ("invalidSample","skippedSample","automaticDownsampling"):
+                            update(job,last_warning=event)
+                        elif event.get("event") == "error":
+                            update(job,worker_error=event.get("message"))
+                    code = process.wait()
+                finally:
+                    _unregister_process(job, process)
+            _check_job_control(job)
             model = folder / "model.usdz"
             if code != 0 or not finished or model.is_symlink() or not model.is_file() or model.stat().st_size == 0:
                 raise RuntimeError(f"Object Capture did not complete (exit {code}); inspect local log")
             update(job,state="complete",stage="Model generated; placement not validated",
                    progress=1,model_path=str(model),files=["model.usdz","objectcapture.jsonl"])
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e),files=["objectcapture.jsonl"])
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e),files=["objectcapture.jsonl"])
 
@@ -1074,8 +1335,8 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job=uuid4().hex
             (output/job).mkdir()
-            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[],
-                       "folder":spec.folder,"kind":spec.kind,"detail":spec.detail}
+            _sync_create_job(job, kind="objectcapture", files=[],
+                             folder=spec.folder, kind_spec=spec.kind, detail=spec.detail)
         executor.submit(run_photo,job,spec)
         return {"id":job}
 
@@ -1099,9 +1360,15 @@ def create_app(workspace, objectcapture_worker=None):
                     if not has_depth:
                         meta = json.loads((f / "frame.json").read_text())
                         has_depth = bool(meta.get("depth") and meta.get("confidence"))
-                result.append({"name":p.name,"label":m.get("label"),"frames":len(frames),
-                               "state":m.get("state"),"lidar":m.get("lidar_enabled"),
-                               "has_depth":has_depth,"tags":sorted(tags)})
+                entry = {"name":p.name,"label":m.get("label"),"frames":len(frames),
+                         "state":m.get("state"),"lidar":m.get("lidar_enabled"),
+                         "has_depth":has_depth,"tags":sorted(tags)}
+                if m.get("capture_settings") is not None:
+                    try:
+                        entry["effective_configuration"] = validate_capture_settings(m["capture_settings"])
+                    except ValueError as exc:
+                        entry["configuration_warning"] = str(exc)
+                result.append(entry)
             except (ValueError, OSError, TypeError) as e:
                 result.append({"name":p.name,"error":str(e)})
         return result
@@ -1117,7 +1384,18 @@ def create_app(workspace, objectcapture_worker=None):
 
     def update(job, **values):
         with lock:
-            jobs[job].update(values)
+            cur = jobs.get(job) or job_store.get_job(job)
+            evs = job_events.get(job)
+            if cur is not None and cur.get("state") == "cancelled" and values.get("state") != "queued":
+                if evs is not None and (evs["cancel"].is_set() or evs.get("kill", evs["cancel"]).is_set()):
+                    return
+            updated = job_store.update_job(job, **values)
+            if job in jobs:
+                jobs[job].update(values)
+                if updated is not None:
+                    jobs[job] = updated
+            elif updated is not None:
+                jobs[job] = updated
 
     def _assisted_align(source_cap, target_cap, source_tags, target_tags):
         shared = sorted(set(source_tags) & set(target_tags))
@@ -1192,8 +1470,9 @@ def create_app(workspace, objectcapture_worker=None):
         manifest = json.loads((capture_path / "manifest.json").read_text())
         frames = frame_directories(capture_path, manifest)
         cal = load_calibration(capture_path)
-        sizes_sig = sorted((int(m["tag_id"]), m.get("measured_size_m")) for m in registry["markers"])
+        sizes_sig = sorted((int(m["tag_id"]), m.get("measured_size_m"), bool(m.get("is_checkpoint", False))) for m in registry["markers"])
         key_payload = json.dumps({
+            "v": 4,
             "name": capture_path.name,
             "session_id": manifest.get("session_id"),
             "state": manifest.get("state"),
@@ -1277,9 +1556,10 @@ def create_app(workspace, objectcapture_worker=None):
     def run(job, pair):
         folder = output / job
         try:
+            _check_job_control(job)
             if pair.mode == "geometry":
                 a, b = scan(pair.source), scan(pair.target)
-                update(job, state="running", stage="Sampling LiDAR geometry")
+                update(job, state="running", stage="Sampling LiDAR geometry", progress=0.15)
                 alignment, provenance = _compute_geometry_pair(
                     job, pair.source, pair.target, manual_start=pair.manual_start)
                 alignment = {
@@ -1293,16 +1573,21 @@ def create_app(workspace, objectcapture_worker=None):
                 (folder / "alignment.json").write_text(json.dumps(alignment, indent=2, allow_nan=False))
                 files = ["target.ply", "source-aligned.ply", "alignment.json"]
             else:
-                update(job, state="running", stage="Extracting AprilTags")
+                update(job, state="running", stage="Extracting AprilTags", progress=0.15)
                 a, b, alignment = _compute_pairwise(
                     folder, job, pair.source, pair.target,
                     allow_assisted=pair.allow_assisted, use_icp=pair.use_icp)
                 files = ["target.ply", "source-aligned.ply", "alignment.json", "source.json", "target.json"]
-            update(job, stage="Exporting point clouds")
+            _check_job_control(job)
+            update(job, stage="Exporting point clouds", progress=0.75)
             reports = {}
-            for name,p,T in [("target",b,None),("source-aligned",a,alignment["T_target_source"])]:
+            for idx, (name,p,T) in enumerate([("target",b,None),("source-aligned",a,alignment["T_target_source"])]):
+                _check_job_control(job)
                 reports[name] = export_capture(p,folder/(name+".ply"),stride=4,alignment=T)
-            update(job,state="complete",stage="Finished",alignment=alignment,reports=reports,files=files)
+                update(job, progress=round(0.75 + 0.2 * (idx + 1) / 2, 3))
+            update(job,state="complete",stage="Finished",progress=1.0,alignment=alignment,reports=reports,files=files)
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e))
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e))
 
@@ -1327,7 +1612,7 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job = uuid4().hex
             (output/job).mkdir()
-            jobs[job] = {"id":job,"state":"queued","stage":"Queued"}
+            _sync_create_job(job, kind="pairwise")
         executor.submit(run,job,pair)
         return {"id":job}
 
@@ -1392,7 +1677,8 @@ def create_app(workspace, objectcapture_worker=None):
         return assisted_edges
 
     def _compute_network(folder, job, sessions, reference, allow_assisted=False, bundle_adjust=True,
-                         strict_merge=False):
+                         strict_merge=False, checkpoints=(), ba_level="session", adaptive_submaps=False,
+                         frames_per_submap=25, interpolate_submaps=False):
         registry = load_registry()
         observations, extracted = {}, {}
         for i, name in enumerate(sessions):
@@ -1401,16 +1687,29 @@ def create_app(workspace, objectcapture_worker=None):
             extracted[name] = data
             observations[name] = data["corners"]
             (folder / f"session-{i:03d}.json").write_text(json.dumps(data, indent=2, allow_nan=False))
+        def _strict_conflicts(net):
+            c = [[e["a"], e["b"]] for e in net["rejected_pairs"]]
+            for e in net["edges"]:
+                shared = set(observations[e["a"]]) & set(observations[e["b"]])
+                if shared != set(e["inlier_tags"]):
+                    c.append([e["a"], e["b"]])
+            return c
+
         update(job, stage="Optimizing session network")
         network = register_network(observations, reference)
+        conflicts = _strict_conflicts(network) if strict_merge else []
+        if (not network["ready_for_export"] or conflicts) and (bundle_adjust or allow_assisted):
+            for drift_thr in (0.045, 0.08):
+                cand_net = register_network(observations, reference, threshold_m=drift_thr)
+                cand_conflicts = _strict_conflicts(cand_net) if strict_merge else []
+                if cand_net["ready_for_export"] and not cand_net["rejected_pairs"] and not cand_conflicts:
+                    cand_net["drift_relaxed_threshold_m"] = drift_thr
+                    network = cand_net
+                    conflicts = []
+                    break
         if strict_merge:
             # Do not silently drop a conflicting direct tag link (or a competing
             # consensus) even if an alternate path can connect the same captures.
-            conflicts = [[e["a"], e["b"]] for e in network["rejected_pairs"]]
-            for e in network["edges"]:
-                shared = set(observations[e["a"]]) & set(observations[e["b"]])
-                if shared != set(e["inlier_tags"]):
-                    conflicts.append([e["a"], e["b"]])
             network["merge_conflicting_links"] = conflicts
             if conflicts:
                 network["ready_for_export"] = False
@@ -1427,23 +1726,50 @@ def create_app(workspace, objectcapture_worker=None):
                 network["ready_for_export"] = True
         if network["ready_for_export"] and bundle_adjust:
             update(job, stage="Checking submap refinement" if strict_merge else
-                   "Running submap pose-graph & bundle adjustment (removing ARKit drift)")
-            ba = optimize_submaps(
-                {s: scan(s) for s in network["T_reference_session"]},
-                {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()},
-                registry,
-                reference,
-            )
-            metrics = ba["metrics"]
-            network["submap_metrics"] = metrics
-            if strict_merge and not (metrics["converged"] and metrics.get("active_tags", 0) >= 3
-                                     and metrics["final_reproj_rmse_px"] <= metrics["initial_reproj_rmse_px"]):
-                network["merge_refinement_warning"] = (
-                    "Submap refinement was not supported or did not pass its checks; kept the rigid tag network.")
+                   f"Running {ba_level}-level submap pose-graph & bundle adjustment")
+            s_paths = {s: scan(s) for s in network["T_reference_session"]}
+            s_poses = {s: np.asarray(T, float) for s, T in network["T_reference_session"].items()}
+            if ba_level in ("room", "floor", "building"):
+                hier_meta = {}
+                reg_rows = registry_db.list()
+                for s in s_paths:
+                    m_info = json.loads((s_paths[s] / "manifest.json").read_text())
+                    tags = set(extracted.get(s, {}).get("corners", {}).keys())
+                    match_m = next((r for r in reg_rows if str(r["tag_id"]) in tags and (r.get("room") or r.get("floor"))), None)
+                    hier_meta[s] = {
+                        "room": (match_m or {}).get("room") or m_info.get("label") or s,
+                        "floor": (match_m or {}).get("floor") or "default_floor",
+                        "building": "default_building",
+                    }
+                ba = hierarchical_optimize_submaps(
+                    s_paths, s_poses, registry, reference,
+                    level=ba_level, hierarchy_metadata=hier_meta,
+                    frames_per_submap=frames_per_submap, adaptive_partition=adaptive_submaps,
+                )
             else:
-                network["submap_corrections"] = ba["submap_corrections"]
-                network["landmarks"] = ba["landmarks"]
-        (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
+                ba = optimize_submaps(
+                    s_paths, s_poses, registry, reference,
+                    frames_per_submap=frames_per_submap, adaptive_partition=adaptive_submaps,
+                    level=ba_level,
+                )
+            if interpolate_submaps:
+                network["interpolate_submaps"] = True
+            if not apply_submap_proposal(network, ba, checkpoints=checkpoints):
+                reason = network["submap_validation"].get("reason") or "Submap refinement rejected"
+                if strict_merge:
+                    network["merge_refinement_warning"] = (
+                        f"Submap refinement was not supported or did not pass its checks ({reason}); kept the rigid tag network."
+                    )
+                else:
+                    network["refinement_warning"] = (
+                        f"Submap refinement rejected ({reason}); kept the rigid tag network."
+                    )
+        def _attach_connectivity_graph(net, extracted_map):
+            graph = build_connectivity_graph(extracted_map, registry, network=net)
+            net["marker_connectivity"] = graph
+            net["independent_validation"] = graph["independent_validation"]
+            return net
+
         if not network["ready_for_export"]:
             summary = "; ".join(
                 f"{s[:8]} accepted={sorted(extracted[s]['corners'].keys())}"
@@ -1451,6 +1777,8 @@ def create_app(workspace, objectcapture_worker=None):
                 for s in sessions
             )
             network["diagnostic_summary"] = summary
+        _attach_connectivity_graph(network, extracted)
+        (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         return network
 
     def resolve_manual_marks(selection):
@@ -1552,19 +1880,23 @@ def create_app(workspace, objectcapture_worker=None):
 
             clouds = []
             for i, name in enumerate(spec.sessions):
-                update(job, stage=f"Exporting {i+1}/{len(spec.sessions)}: {name}")
+                _check_job_control(job)
+                update(job, stage=f"Exporting {i+1}/{len(spec.sessions)}: {name}", progress=round(0.55 + 0.35 * i / max(1, len(spec.sessions)), 3))
                 filename = f"cloud-{i:03d}.ply"
                 report = export_capture(scan(name), folder / filename, stride=4,
                                         alignment=transforms[name], submap_corrections=corrections.get(name))
                 clouds.append({"capture": name, "file": filename, "vertices": report["vertices"]})
-            update(job, stage="Combining aligned point clouds")
+            _check_job_control(job)
+            update(job, stage="Combining aligned point clouds", progress=0.95)
             (folder / "merge.json").write_text(json.dumps({
                 "schema_version": 1, "units": "m", "frame": "reference session (ARKit Y-up)",
                 "reference": spec.reference, "method": "aligned aggregation (no deduplication)",
                 "mode": spec.mode, "diagnostic": diagnostic, "clouds": clouds, "notices": notices,
             }, indent=2, allow_nan=False))
             vertices = aggregate_aligned_clouds([folder / c["file"] for c in clouds], folder / "merged.ply")
-            update(job, state="complete", stage="Finished", vertices=vertices, notices=notices)
+            update(job, state="complete", stage="Finished", progress=1.0, vertices=vertices, notices=notices)
+        except JobCancelledError as exc:
+            update(job, state="cancelled", stage="Cancelled", error=str(exc))
         except Exception as exc:
             update(job, state="failed", stage="Stopped", error=str(exc))
 
@@ -1605,7 +1937,7 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409, "A reconstruction is already active")
             job = uuid4().hex
             (output / job / "merge").mkdir(parents=True)
-            jobs[job] = {"id": job, "state": "queued", "stage": "Queued"}
+            _sync_create_job(job, kind="merge")
         executor.submit(run_merge, job, spec)
         return {"id": job}
 
@@ -1632,7 +1964,7 @@ def create_app(workspace, objectcapture_worker=None):
     def merge_download(job: str):
         return FileResponse(completed_merge(job) / "merged.ply", filename=f"merged-{job}.ply")
 
-    def _run_extend_network(folder, job, base_job, requested_sessions, allow_assisted, bundle_adjust=True):
+    def _run_extend_network(folder, job, base_job, requested_sessions, allow_assisted, bundle_adjust=True, checkpoints=()):
         base_dir = output / base_job
         base_net = _load_alignment_as_network(base_job)
         base_poses = {s: np.asarray(T, float) for s, T in base_net["T_reference_session"].items()}
@@ -1715,10 +2047,16 @@ def create_app(workspace, objectcapture_worker=None):
             "ready_for_export": ready,
             "threshold_m": base_net.get("threshold_m", 0.015),
         }
+        for key in ("submap_corrections", "landmarks", "submap_metrics", "submap_acceptance"):
+            if key in base_net:
+                network[key] = base_net[key]
         if not ready:
             network["diagnostic_summary"] = "; ".join(
                 f"{s[:8]} accepted={sorted(extracted[s]['corners'].keys())}" for s in all_sessions
             )
+            graph = build_connectivity_graph(extracted, registry, network=network)
+            network["marker_connectivity"] = graph
+            network["independent_validation"] = graph["independent_validation"]
             (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
             update(job, network=network, state="failed", stage="Incremental network rejected",
                    error=network["diagnostic_summary"], files=["network.json"])
@@ -1730,9 +2068,14 @@ def create_app(workspace, objectcapture_worker=None):
                 fixed_sessions=set(base_poses.keys()),
                 existing_corrections=base_net.get("submap_corrections"),
             )
-            network["submap_corrections"] = ba["submap_corrections"]
-            network["submap_metrics"] = ba["metrics"]
-            network["landmarks"] = ba["landmarks"]
+            if not apply_submap_proposal(network, ba, fixed_sessions=set(base_poses.keys()), checkpoints=checkpoints):
+                reason = network["submap_validation"].get("reason") or "Submap refinement rejected"
+                network["refinement_warning"] = (
+                    f"Incremental submap refinement rejected ({reason}); preserved previously accepted alignment."
+                )
+        graph = build_connectivity_graph(extracted, registry, network=network)
+        network["marker_connectivity"] = graph
+        network["independent_validation"] = graph["independent_validation"]
         (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
         for j_idx, name in enumerate(new_sessions):
             idx = len(base_order) + j_idx
@@ -1751,10 +2094,16 @@ def create_app(workspace, objectcapture_worker=None):
         try:
             update(job,state="running",stage="Extracting markers")
             if request.base_job:
-                _run_extend_network(folder, job, request.base_job, request.sessions, request.allow_assisted, bundle_adjust=request.bundle_adjust)
+                _run_extend_network(folder, job, request.base_job, request.sessions, request.allow_assisted,
+                                    bundle_adjust=request.bundle_adjust, checkpoints=request.checkpoints)
                 return
             network = _compute_network(folder, job, request.sessions, request.reference,
-                                       allow_assisted=request.allow_assisted, bundle_adjust=request.bundle_adjust)
+                                       allow_assisted=request.allow_assisted, bundle_adjust=request.bundle_adjust,
+                                       checkpoints=request.checkpoints,
+                                       ba_level=request.ba_level,
+                                       adaptive_submaps=request.adaptive_submaps,
+                                       frames_per_submap=request.frames_per_submap,
+                                       interpolate_submaps=request.interpolate_submaps)
             update(job,network=network)
             if not network["ready_for_export"]:
                 update(job,state="failed",stage="Network rejected; inspect diagnostics",
@@ -1762,13 +2111,16 @@ def create_app(workspace, objectcapture_worker=None):
                 return
             reports,files = {},["network.json"]
             for i,name in enumerate(request.sessions):
-                update(job,stage=f"Exporting {i+1}/{len(request.sessions)}: {name}")
+                _check_job_control(job)
+                update(job,stage=f"Exporting {i+1}/{len(request.sessions)}: {name}",progress=round(0.6 + 0.35 * i / max(1, len(request.sessions)), 3))
                 filename=f"cloud-{i:03d}.ply"
                 reports[name]=export_capture(scan(name),folder/filename,stride=4,
                                   alignment=network["T_reference_session"][name],
                                   submap_corrections=network.get("submap_corrections",{}).get(name))
                 files.append(filename)
-            update(job,state="complete",stage="Finished",reports=reports,files=files)
+            update(job,state="complete",stage="Finished",progress=1.0,reports=reports,files=files)
+        except JobCancelledError as e:
+            update(job,state="cancelled",stage="Cancelled",error=str(e))
         except Exception as e:
             update(job,state="failed",stage="Stopped",error=str(e))
 
@@ -1804,24 +2156,58 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409,"A reconstruction is already active")
             job=uuid4().hex
             (output/job).mkdir()
-            jobs[job]={"id":job,"state":"queued","stage":"Queued","files":[]}
+            _sync_create_job(job, kind="network", files=[])
         executor.submit(run_network,job,request)
         return {"id":job}
+
+    @app.get("/api/network/graph")
+    def network_graph(sessions: str = "", job_id: str | None = None):
+        try:
+            net = _load_alignment_as_network(job_id) if job_id else None
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        try:
+            registry = load_registry()
+        except OSError:
+            registry = {"markers": []}
+        requested = [s.strip() for s in sessions.split(",") if s.strip()]
+        if not requested:
+            if net and isinstance(net.get("T_reference_session"), dict):
+                requested = list(net["T_reference_session"].keys())
+            else:
+                requested = [
+                    item["name"]
+                    for item in _scan_catalog(include_tags=False)
+                    if item.get("state") == "complete"
+                ][:100]
+        try:
+            extracted = {name: extract_cached(scan(name), registry) for name in requested}
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        graph = build_connectivity_graph(extracted, registry, network=net)
+        graph["job_id"] = job_id
+        graph["session_marker_reports"] = {
+            name: extracted[name].get("marker_reports", {}) for name in requested
+        }
+        return graph
 
     def _load_alignment_as_network(job_id):
         net_path = output / job_id / "network.json"
         align_path = output / job_id / "alignment.json"
         if net_path.is_file() and not net_path.is_symlink():
             net = json.loads(net_path.read_text())
-            if not net.get("ready_for_export"):
-                raise ValueError("Network alignment is not approved for export")
+            validate_saved_network(net)
             return net
         if align_path.is_file() and not align_path.is_symlink():
             al = json.loads(align_path.read_text())
             if "source" not in al or "target" not in al or "T_target_source" not in al:
                 raise ValueError("Pairwise alignment missing session identifiers")
+            if al["source"] == al["target"]:
+                raise ValueError("Pairwise alignment sessions must be distinct")
+            metric_pose(al["T_target_source"])
             return {
                 "ready_for_export": True,
+                "units": "m",
                 "reference": al["target"],
                 "T_reference_session": {
                     al["target"]: np.eye(4).tolist(),
@@ -1853,17 +2239,77 @@ def create_app(workspace, objectcapture_worker=None):
                     return base_scene_dir, p
         raise ValueError("Base scene does not have matching TSDF tiles on disk")
 
-    def run_reconstruct(job, req, network, base_info=None):
+    def _resolve_reconstruct_settings(req, allow_bounds_volume=None):
+        op_mode = str(req.operation_mode or "full").strip().lower()
+        if op_mode not in OPERATION_MODES:
+            raise ValueError(f"Invalid operation_mode; expected one of {OPERATION_MODES}")
+        if op_mode == "selected_region" and req.bounds is None:
+            raise ValueError("Selected-region reconstruction requires 6-element metric bounds")
+        if op_mode == "selected_room" and not str(req.room or "").strip():
+            raise ValueError("Selected-room reconstruction requires a room name")
+        if op_mode in ("texture_only", "incremental") and not req.base_scene:
+            raise ValueError(f"{op_mode} mode requires an existing base_scene")
+
+        fset = getattr(req, "model_fields_set", set())
+        overrides = {}
+        for key in ("voxel_mm", "tile_cells", "halo_cells", "frame_step", "min_confidence", "atlas_size", "bundle_adjust", "tsdf_backend"):
+            val = getattr(req, key, None)
+            if val is not None and (req.profile is None or key in fset):
+                overrides[key] = val
+        resolved = resolve_reconstruction_profile(
+            profile=req.profile or "custom",
+            overrides=overrides,
+            bounds_volume_m3=allow_bounds_volume,
+        )
+        appearance_mode = "none" if (op_mode == "geometry_only" or not req.colorize) else req.appearance_mode
+        if appearance_mode not in ("uv", "vertex", "none"):
+            raise ValueError("Invalid appearance mode")
+        if op_mode == "texture_only" and appearance_mode == "none":
+            appearance_mode = "uv"
+        return op_mode, resolved, appearance_mode
+
+    def _select_room_sessions(room_name: str) -> list[str]:
+        target_low = room_name.strip().lower()
+        room_tags = {
+            int(m["tag_id"])
+            for m in registry_db.list()
+            if str(m.get("room") or "").strip().lower() == target_low
+        }
+        matched = []
+        for item in _scan_catalog(include_tags=True):
+            if item.get("state") != "complete" or not item.get("has_depth"):
+                continue
+            label_low = str(item.get("label") or "").strip().lower()
+            has_tag = bool(room_tags & set(item.get("tags") or []))
+            if target_low in label_low or has_tag:
+                matched.append(item["name"])
+        return matched
+
+    def run_reconstruct(job, req, network, base_info=None, resolved=None, op_mode="full", appearance_mode=None):
         folder = output / job
+        tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
+        tex_ckpt_dir = folder / "texture_checkpoints"
+        evs = job_events.get(job)
+
+        def _check_control():
+            if evs is not None:
+                if evs["cancel"].is_set():
+                    raise JobCancelledError("Cancelled by operator")
+                if evs["pause"].is_set():
+                    raise JobPausedError("Paused by operator at checkpoint")
+
         try:
             captures = [scan(name) for name in req.sessions]
+            _check_control()
             if len(req.sessions) > 1 and network is None:
                 update(job, state="running", stage="Aligning sessions before reconstruction")
                 if len(req.sessions) == 2:
                     _, _, al = _compute_pairwise(
                         folder, job, req.sessions[1], req.sessions[0], allow_assisted=True)
+                    metric_pose(al["T_target_source"])
                     network = {
                         "ready_for_export": True,
+                        "units": "m",
                         "reference": req.sessions[0],
                         "T_reference_session": {
                             req.sessions[0]: np.eye(4).tolist(),
@@ -1872,10 +2318,10 @@ def create_app(workspace, objectcapture_worker=None):
                     }
                 else:
                     network = _compute_network(folder, job, req.sessions, req.sessions[0],
-                                               allow_assisted=True, bundle_adjust=req.bundle_adjust)
+                                               allow_assisted=True, bundle_adjust=resolved["bundle_adjust"] if resolved else req.bundle_adjust)
                     if not network["ready_for_export"]:
                         raise ValueError("Multi-session network rejected: " + network.get("diagnostic_summary", "inspect network.json"))
-            elif len(req.sessions) == 1 and network is None and req.bundle_adjust:
+            elif len(req.sessions) == 1 and network is None and (resolved["bundle_adjust"] if resolved else req.bundle_adjust):
                 update(job, state="running", stage="Optimizing intra-session submaps (removing ARKit drift)")
                 ba = optimize_submaps(
                     {req.sessions[0]: captures[0]},
@@ -1883,38 +2329,92 @@ def create_app(workspace, objectcapture_worker=None):
                     registry_db.as_capture_registry(),
                     req.sessions[0],
                 )
-                if ba["metrics"].get("free_submaps", 0) > 0:
-                    network = {
-                        "ready_for_export": True,
-                        "reference": req.sessions[0],
-                        "T_reference_session": {req.sessions[0]: np.eye(4).tolist()},
-                        "submap_corrections": ba["submap_corrections"],
-                        "submap_metrics": ba["metrics"],
-                    }
+                network = {
+                    "ready_for_export": True,
+                    "units": "m",
+                    "reference": req.sessions[0],
+                    "T_reference_session": {req.sessions[0]: np.eye(4).tolist()},
+                }
+                if not apply_submap_proposal(network, ba):
+                    network["refinement_warning"] = (
+                        f"Submap refinement rejected ({network['submap_validation'].get('reason')}); kept unadjusted trajectory."
+                    )
+                (folder / "network.json").write_text(json.dumps(network, indent=2, allow_nan=False))
+                update(job, submap_validation=network["submap_validation"],
+                       refinement_warning=network.get("refinement_warning"))
+            _check_control()
             alignments = None if network is None else network["T_reference_session"]
             update(job, state="running", stage="Computing metric bounds")
             bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)
-            tiles_dir = root / "tiles" / f"{req.scene_name}-{job[:8]}"
+            cfg = resolved or _resolve_reconstruct_settings(req)[1]
+            mode = appearance_mode if appearance_mode is not None else ("none" if not req.colorize else req.appearance_mode)
             scene_dir = root / "scenes" / req.scene_name
             base_scene_dir, base_tiles_dir = base_info if base_info else (None, None)
-            cb = lambda done, total, msg: update(job, stage=msg, progress=round(done / max(1, total), 3))
-            if base_tiles_dir is not None:
-                update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
-                tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=req.tsdf_backend)
-            else:
-                update(job, stage=f"Integrating TSDF tiles ({req.voxel_mm:g} mm)")
-                tiles_res = run_tiles(captures, tiles_dir, bounds, voxel=req.voxel_mm / 1000.0,
-                                      network=network, frame_step=req.frame_step, progress=cb, backend=req.tsdf_backend)
-            mode = "none" if not req.colorize else req.appearance_mode
+
+            def cb(done, total, msg):
+                _check_control()
+                update(job, stage=msg, progress=round(done / max(1, total), 3))
+
+            existing_tileset = tiles_dir / "tileset.json"
+            resumed_completed_tiles = False
+            if op_mode == "texture_only" and base_tiles_dir is not None:
+                tiles_dir = base_tiles_dir
+                tiles_res = json.loads((tiles_dir / "tileset.json").read_text())
+                reused_tiles_count = len(tiles_res.get("tiles", []))
+                recomputed_tiles_count = 0
+                update(job, stage=f"Re-baking {mode} textures on existing TSDF tiles")
+            elif existing_tileset.is_file():
+                cand_ts = json.loads(existing_tileset.read_text())
+                if cand_ts.get("state") == "complete":
+                    tiles_res = cand_ts
+                    reused_tiles_count = len(tiles_res.get("tiles", []))
+                    recomputed_tiles_count = 0
+                    resumed_completed_tiles = True
+                    job_store.append_log(job, f"Reusing completed TSDF tiles checkpoint ({reused_tiles_count} tiles)")
+            if op_mode != "texture_only" and not resumed_completed_tiles:
+                if base_tiles_dir is not None:
+                    update(job, stage=f"Incrementally extending TSDF tiles from {base_scene_dir.name}")
+                    tiles_res = extend_tiles(base_tiles_dir, captures, tiles_dir, bounds=bounds, network=network, progress=cb, backend=cfg["tsdf_backend"])
+                    reused_tiles_count = tiles_res.get("reused_tiles")
+                    recomputed_tiles_count = tiles_res.get("recomputed_tiles")
+                else:
+                    update(job, stage=f"Integrating TSDF tiles ({cfg['voxel_mm']:g} mm, {cfg['tsdf_backend']})")
+                    tiles_res = run_tiles(
+                        captures, tiles_dir, bounds,
+                        voxel=cfg["voxel_mm"] / 1000.0,
+                        cells=cfg["tile_cells"],
+                        halo=cfg["halo_cells"],
+                        network=network,
+                        confidence=cfg["min_confidence"],
+                        frame_step=cfg["frame_step"],
+                        progress=cb,
+                        backend=cfg["tsdf_backend"],
+                        profile_provenance=cfg,
+                        weld_seams=bool(getattr(req, "weld_seams", False)),
+                    )
+                    reused_tiles_count = tiles_res.get("reused_tiles")
+                    recomputed_tiles_count = tiles_res.get("recomputed_tiles")
+            update(job, tile_checkpoints={"completed_tiles": len(tiles_res.get("tiles", [])), "tiles_dir": tiles_dir.name})
+            _check_control()
             if mode in ("uv", "vertex"):
                 msg = ("Baking photographic UV textures & exporting GLB scene"
                        if mode == "uv" else "Projecting photographic vertex colors & exporting GLB scene")
                 update(job, stage=msg)
+                tex_base_scene = None if op_mode == "texture_only" else base_scene_dir
+                tex_base_tiles = None if op_mode == "texture_only" else base_tiles_dir
+                eff_mask_mode = normalize_tag_mask_mode(getattr(req, "tag_mask_mode", None), mask_tags=req.mask_tags)
                 scene_res = export_colored_scene(
                     tiles_dir, captures, scene_dir,
                     building=req.building, floor=req.floor, room=req.room,
-                    base_scene=base_scene_dir, base_tiles=base_tiles_dir, progress=cb,
-                    mode=mode, atlas_size=req.atlas_size, mask_tags=req.mask_tags, harmonize=req.harmonize,
+                    base_scene=tex_base_scene, base_tiles=tex_base_tiles, progress=cb,
+                    mode=mode, atlas_size=cfg["atlas_size"], mask_tags=req.mask_tags, harmonize=req.harmonize,
+                    tag_mask_mode=eff_mask_mode,
+                    block_size=int(getattr(req, "block_size", 256)),
+                    white_balance=bool(getattr(req, "white_balance", True)),
+                    multi_band=bool(getattr(req, "multi_band", False)),
+                    compress_ktx2=bool(getattr(req, "compress_ktx2", False)),
+                    checkpoint_dir=tex_ckpt_dir,
+                    cancel_event=lambda: evs is not None and (evs["cancel"].is_set() or evs["pause"].is_set()),
                 )
             else:
                 update(job, stage="Generating LOD GLB streaming scene")
@@ -1922,43 +2422,106 @@ def create_app(workspace, objectcapture_worker=None):
                                        building=req.building, floor=req.floor, room=req.room,
                                        base_scene=base_scene_dir, base_tiles=base_tiles_dir)
             (scene_dir / "studio-tiles.json").write_text(json.dumps({"tiles_dir": tiles_dir.name}))
+            tex_blocks = len(list(tex_ckpt_dir.glob("*/block_*.npz"))) if tex_ckpt_dir.is_dir() else 0
             update(job, state="complete", stage="Finished", progress=1.0,
                    scene_name=req.scene_name,
+                   profile=cfg["profile_id"],
+                   operation_mode=op_mode,
+                   backend=tiles_res.get("backend"),
                    triangles=tiles_res["triangles"],
                    tiles=len(scene_res["tiles"]),
-                   reused_tiles=tiles_res.get("reused_tiles"),
-                   recomputed_tiles=tiles_res.get("recomputed_tiles"),
+                   reused_tiles=reused_tiles_count,
+                   recomputed_tiles=recomputed_tiles_count,
+                   boundary_consistency=tiles_res.get("boundary_consistency"),
+                   texture_checkpoints={"blocks_cached": tex_blocks},
                    bounds=bounds)
+        except (JobPausedError, JobCancelledError, BakingCancelledError) as ctrl_exc:
+            is_cancel = isinstance(ctrl_exc, JobCancelledError) or (evs is not None and evs["cancel"].is_set())
+            t_meshes = len(list(tiles_dir.glob("tile-*/mesh.ply"))) if tiles_dir.is_dir() else 0
+            tex_blocks = len(list(tex_ckpt_dir.glob("*/block_*.npz"))) if tex_ckpt_dir.is_dir() else 0
+            update(
+                job,
+                state="cancelled" if is_cancel else "paused",
+                stage="Cancelled" if is_cancel else "Paused at checkpoint",
+                error=str(ctrl_exc),
+                tile_checkpoints={"meshes_on_disk": t_meshes, "tiles_dir": tiles_dir.name},
+                texture_checkpoints={"blocks_cached": tex_blocks},
+            )
         except Exception as e:
             update(job, state="failed", stage="Stopped", error=str(e))
+
+    @app.get("/api/reconstruction/profiles")
+    def reconstruction_profiles():
+        return list_profiles_payload()
+
+    @app.post("/api/reconstruct/estimate")
+    def estimate_reconstruct(req: EstimateRequest):
+        try:
+            op_mode, cfg, app_mode = _resolve_reconstruct_settings(req)
+            network = None
+            sessions = list(req.sessions)
+            if op_mode == "selected_room" and not sessions:
+                sessions = _select_room_sessions(req.room)
+            if req.network_job:
+                if not JOB_ID.fullmatch(req.network_job):
+                    raise ValueError("Invalid alignment job ID")
+                network = _load_alignment_as_network(req.network_job)
+                if not sessions:
+                    sessions = list(network["T_reference_session"].keys())
+            if req.base_scene:
+                _, base_tiles_dir = _find_base_tiles(req.base_scene)
+                base_sources = [s["name"] for s in json.loads((base_tiles_dir / "tileset.json").read_text())["sources"]]
+                for bname in base_sources:
+                    if bname not in sessions:
+                        sessions.append(bname)
+            if not sessions:
+                raise ValueError("Select one or more sessions to estimate")
+            captures = [scan(name) for name in sessions]
+            alignments = None if network is None else network["T_reference_session"]
+            bounds = req.bounds if req.bounds is not None else estimate_bounds(captures, alignments)
+            if req.profile == "auto_hardware":
+                vol_m3 = float(np.prod(np.asarray(bounds[3:], float) - np.asarray(bounds[:3], float)))
+                _, cfg, app_mode = _resolve_reconstruct_settings(req, allow_bounds_volume=vol_m3)
+            est = estimate_reconstruction_workload(
+                captures,
+                bounds,
+                voxel_m=cfg["voxel_mm"] / 1000.0,
+                tile_cells=cfg["tile_cells"],
+                halo_cells=cfg["halo_cells"],
+                frame_step=cfg["frame_step"],
+                atlas_size=cfg["atlas_size"],
+                appearance_mode=app_mode,
+                tsdf_backend=cfg["tsdf_backend"],
+                network=network,
+                operation_mode=op_mode,
+            )
+            est["profile"] = cfg
+            est["bounds"] = [round(float(x), 4) for x in bounds]
+            est["sessions"] = sessions
+            return est
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/api/reconstruct")
     def submit_reconstruct(req: ReconstructRequest):
         try:
             if not SCENE_NAME.fullmatch(req.scene_name):
                 raise ValueError("Invalid scene name")
-            if not 5.0 <= req.voxel_mm <= 100.0:
-                raise ValueError("Voxel spacing must be 5-100 mm")
-            if not 1 <= req.frame_step <= 10:
-                raise ValueError("Frame step must be 1-10")
-            if req.appearance_mode not in ("uv", "vertex", "none"):
-                raise ValueError("Invalid appearance mode")
-            if req.tsdf_backend not in ("auto", "metal", "cpu"):
-                raise ValueError("Invalid TSDF backend")
-            if not 128 <= int(req.atlas_size) <= 4096:
-                raise ValueError("Atlas size must be 128-4096")
+            op_mode, cfg, app_mode = _resolve_reconstruct_settings(req)
             scene_dir = root / "scenes" / req.scene_name
             if scene_dir.exists():
                 raise ValueError("Scene name already exists; choose a new scene name")
             network = None
+            if op_mode == "selected_room" and not req.sessions:
+                req.sessions = _select_room_sessions(req.room)
+                if not req.sessions:
+                    raise ValueError(f"No complete captures found matching room {req.room!r}")
             if req.network_job:
                 if not JOB_ID.fullmatch(req.network_job):
                     raise ValueError("Invalid alignment job ID")
                 network = _load_alignment_as_network(req.network_job)
                 if not req.sessions:
                     req.sessions = list(network["T_reference_session"].keys())
-            if not req.sessions or len(set(req.sessions)) != len(req.sessions):
-                raise ValueError("Select one or more distinct sessions (or pick an alignment job)")
             base_info = None
             if req.base_scene:
                 base_scene_dir, base_tiles_dir = _find_base_tiles(req.base_scene)
@@ -1967,6 +2530,8 @@ def create_app(workspace, objectcapture_worker=None):
                 for bname in base_sources:
                     if bname not in req.sessions:
                         req.sessions.append(bname)
+            if not req.sessions or len(set(req.sessions)) != len(req.sessions):
+                raise ValueError("Select one or more distinct sessions (or pick an alignment job)")
             for name in req.sessions:
                 p = scan(name)
                 m = json.loads((p / "manifest.json").read_text())
@@ -2005,16 +2570,662 @@ def create_app(workspace, objectcapture_worker=None):
                 raise HTTPException(409, "A reconstruction is already active")
             job = uuid4().hex
             (output / job).mkdir()
-            jobs[job] = {"id": job, "state": "queued", "stage": "Queued", "scene_name": req.scene_name}
-        executor.submit(run_reconstruct, job, req, network, base_info)
-        return {"id": job}
+            payload_data = {
+                "request": req.model_dump(),
+                "network_job": req.network_job,
+                "base_scene": req.base_scene,
+                "resolved": cfg,
+                "op_mode": op_mode,
+                "app_mode": app_mode,
+            }
+            _sync_create_job(job, kind="reconstruct", payload=payload_data, scene_name=req.scene_name)
+        executor.submit(run_reconstruct, job, req, network, base_info, cfg, op_mode, app_mode)
+        return {"id": job, "profile": cfg["profile_id"], "operation_mode": op_mode}
+
+    @app.post("/api/cad/register")
+    def register_cad_plan(req: CADRegisterRequest):
+        try:
+            res = register_cad_to_scan(
+                req.controls,
+                req.checkpoints,
+                planar_2d=req.planar_2d,
+                allow_similarity=req.allow_similarity,
+                uncalibrated_drawing=req.uncalibrated_drawing,
+                threshold_m=req.threshold_mm / 1000.0,
+            )
+            res["plan_name"] = req.plan_name
+            (root / "cad_registration.json").write_text(json.dumps(res, indent=2, allow_nan=False))
+            return res
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/cad/compare")
+    def compare_cad_layers(req: CADCompareRequest):
+        try:
+            cad_path = None
+            cad_data = None
+            if req.plan_name:
+                cp = plans / req.plan_name
+                if Path(req.plan_name).name != req.plan_name or not req.plan_name.endswith(".dxf") or cp.is_symlink() or not cp.is_file():
+                    raise ValueError("Invalid CAD plan name")
+                cad_path = cp
+                cad_data = read_plan(cp, req.meters_per_unit)
+
+            T_sc = req.T_scan_cad
+            if T_sc is None and (root / "cad_registration.json").is_file():
+                T_sc = json.loads((root / "cad_registration.json").read_text()).get("T_scan_cad")
+
+            lidar_fp = None
+            if req.lidar_floorplan_stem:
+                fp_file = plans / f"{_safe_plan_stem(req.lidar_floorplan_stem, 'floorplan')}.plan.json"
+                if fp_file.is_file() and not fp_file.is_symlink():
+                    lidar_fp = json.loads(fp_file.read_text())
+
+            rp_model = None
+            if req.roomplan_name:
+                rp_file = plans / req.roomplan_name
+                if Path(req.roomplan_name).name != req.roomplan_name or rp_file.is_symlink() or not rp_file.is_file():
+                    raise ValueError("Invalid RoomPlan name")
+                rp_raw = json.loads(rp_file.read_text())
+                rp_model = parse_roomplan(rp_raw) if isinstance(rp_raw.get("walls"), list) and rp_raw["walls"] and "dimensions" in rp_raw["walls"][0] else rp_raw
+
+            rec_scene = None
+            if req.scene_name and SCENE_NAME.fullmatch(req.scene_name):
+                sc_file = root / "scenes" / req.scene_name / "scene.json"
+                if sc_file.is_file():
+                    rec_scene = json.loads(sc_file.read_text())
+
+            return build_cad_visual_comparison(
+                cad_path,
+                cad_data=cad_data,
+                T_scan_cad=T_sc,
+                lidar_floorplan=lidar_fp,
+                roomplan_model=rp_model,
+                reconstruction_scene=rec_scene,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/hierarchy")
+    def get_hierarchy_index():
+        return hierarchy_db.get_index()
+
+    @app.post("/api/hierarchy/building")
+    def add_hierarchy_building(req: HierarchyBuildingRequest):
+        try:
+            return hierarchy_db.add_building(
+                req.name,
+                building_uuid=req.building_uuid,
+                metric_reference=req.metric_reference,
+                local_origin_m=req.local_origin_m,
+                T_project_building=req.T_project_building,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/floor")
+    def add_hierarchy_floor(req: HierarchyFloorRequest):
+        try:
+            return hierarchy_db.add_floor(
+                req.building_uuid,
+                req.name,
+                floor_uuid=req.floor_uuid,
+                elevation_m=req.elevation_m,
+                local_origin_m=req.local_origin_m,
+                T_building_floor=req.T_building_floor,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/room")
+    def add_hierarchy_room(req: HierarchyRoomRequest):
+        try:
+            return hierarchy_db.add_room(
+                req.building_uuid,
+                req.floor_uuid,
+                req.name,
+                room_uuid=req.room_uuid,
+                local_origin_m=req.local_origin_m,
+                T_floor_room=req.T_floor_room,
+                bounds_m=req.bounds_m,
+                visible=req.visible,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/room/{room_uuid}/attach")
+    def attach_hierarchy_room_content(room_uuid: str, body: dict):
+        try:
+            return hierarchy_db.attach_room_content(
+                room_uuid,
+                capture_sessions=body.get("capture_sessions"),
+                reference_markers=body.get("reference_markers"),
+                room_geometry_version=body.get("room_geometry_version"),
+                architectural_element_version=body.get("architectural_element_version"),
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/object")
+    def add_hierarchy_object(req: HierarchyObjectRequest):
+        try:
+            inv_meta = req.inventory_metadata
+            if inv_meta is None and req.inventory_id:
+                inv_meta = inventory_adapter.lookup(req.inventory_id)
+            return hierarchy_db.add_or_update_object(
+                req.room_uuid,
+                req.object_id,
+                object_uuid=req.object_uuid,
+                coexistence_mode=req.coexistence_mode,
+                local_origin_m=req.local_origin_m,
+                T_room_object=req.T_room_object,
+                visible=req.visible,
+                object_version=req.object_version,
+                photogrammetry=req.photogrammetry,
+                textures=req.textures,
+                detail_version=req.detail_version,
+                inventory_metadata=inv_meta,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        except (ValueError, KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/visibility")
+    def set_hierarchy_visibility(req: HierarchyVisibilityRequest):
+        try:
+            return hierarchy_db.set_visibility(
+                visible=req.visible,
+                building_uuid=req.building_uuid,
+                floor_uuid=req.floor_uuid,
+                room_uuid=req.room_uuid,
+                object_uuid=req.object_uuid,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/hierarchy/stream")
+    def stream_hierarchy_scene(req: HierarchyStreamRequest):
+        try:
+            return hierarchy_db.stream_selective(
+                building_uuid=req.building_uuid,
+                floor_uuid=req.floor_uuid,
+                room_uuid=req.room_uuid,
+                object_uuids=req.object_uuids,
+                layers=req.layers,
+                bounds_m=req.bounds_m,
+                visible_only=req.visible_only,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/compose/hybrid")
+    def compose_hybrid_route(req: ComposeSceneRequest):
+        if not SCENE_NAME.fullmatch(req.base_scene) or not SCENE_NAME.fullmatch(req.scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        base_dir = root / "scenes" / req.base_scene
+        out_dir = root / "scenes" / req.scene_name
+        if not (base_dir / "scene.json").is_file():
+            raise HTTPException(404, "Base scene not found")
+        try:
+            spec = req.model_dump()
+            res = compose_hybrid_room_scene(root, base_dir, spec, out_dir, coexistence_mode=req.coexistence_mode)
+        except (ValueError, KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+        return {
+            "scene_name": req.scene_name,
+            "coexistence_mode": res["coexistence_mode"],
+            "tiles": len(res["tiles"]),
+            "objects": len(res.get("objects", [])),
+            "hybrid_layers": res.get("hybrid_layers"),
+        }
+
+    @app.get("/api/inventory/config")
+    def get_inventory_config():
+        return inventory_adapter.get_status()
+
+    @app.post("/api/inventory/config")
+    def update_inventory_config(body: dict):
+        try:
+            return inventory_adapter.configure(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/inventory/lookup/{inventory_id}")
+    def lookup_inventory_item(inventory_id: str):
+        try:
+            return inventory_adapter.lookup(inventory_id)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/validation/measurements")
+    def list_validation_measurements():
+        return validation_db.list()
+
+    @app.post("/api/validation/measurements")
+    def add_validation_measurement(item: dict):
+        try:
+            return validation_db.add(item)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.delete("/api/validation/measurements/{item_id}")
+    def delete_validation_measurement(item_id: str):
+        if not validation_db.remove(item_id):
+            raise HTTPException(404, "Measurement not found")
+        return {"ok": True}
+
+    @app.post("/api/validation/report")
+    def build_validation_report_route(req: ValidationReportRequest):
+        try:
+            fitted = {}
+            uncertainty = {}
+            if req.network_job:
+                if not JOB_ID.fullmatch(req.network_job):
+                    raise ValueError("Invalid network job ID")
+                net = _load_alignment_as_network(req.network_job)
+                sm_m = net.get("submap_metrics") or {}
+                fitted["network_edges_rmse_m"] = [e.get("global_rmse_m") for e in net.get("edges", []) if e.get("consistent")]
+                fitted["submap_reproj_rmse_px"] = sm_m.get("final_reproj_rmse_px")
+                fitted["submap_icp_rmse_m"] = sm_m.get("final_icp_rmse_m")
+                uncertainty = {
+                    "ba_condition_number": sm_m.get("condition_number"),
+                    "mean_translation_sigma_m": sm_m.get("mean_translation_sigma_m"),
+                    "mean_rotation_sigma_deg": sm_m.get("mean_rotation_sigma_deg"),
+                }
+            if req.cad_registration:
+                fitted["cad_fitted_control_rmse_m"] = (req.cad_registration.get("fitted_control_residuals") or {}).get("rmse_m")
+            return generate_validation_report(
+                validation_db.list(),
+                fitted_residuals=fitted,
+                uncertainty_indicators=uncertainty,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/validation/two-room/template")
+    def get_two_room_validation_template():
+        return create_two_room_protocol_template()
+
+    @app.post("/api/validation/two-room")
+    def evaluate_two_room_validation_route(body: dict):
+        try:
+            return evaluate_two_room_validation(body)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/imports/inspect")
+    def inspect_import_paths(body: dict):
+        paths = body.get("paths") or []
+        if not isinstance(paths, list):
+            raise HTTPException(400, "paths must be a list")
+        return {"results": import_manager.inspect_paths(paths)}
+
+    @app.post("/api/imports/batch")
+    def batch_import_paths(body: dict):
+        paths = body.get("paths") or []
+        if not isinstance(paths, list) or not paths:
+            raise HTTPException(400, "Provide a non-empty list of capture paths")
+        return import_manager.batch_import(paths)
+
+    @app.get("/api/imports/watched")
+    def list_watched_import_dirs():
+        return {"watched_dirs": import_manager.list_watched_dirs()}
+
+    @app.post("/api/imports/watched")
+    def set_watched_import_dirs(body: dict):
+        dirs = body.get("watched_dirs")
+        if not isinstance(dirs, list):
+            raise HTTPException(400, "watched_dirs must be a list")
+        try:
+            return {"watched_dirs": import_manager.set_watched_dirs(dirs)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/imports/scan")
+    def scan_watched_imports():
+        return import_manager.scan_watched_directories()
+
+    @app.post("/api/scenes/{scene_name}/export")
+    def export_scene_formats(scene_name: str, req: SceneExportRequest):
+        if not SCENE_NAME.fullmatch(scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        sc_dir = root / "scenes" / scene_name
+        if sc_dir.is_symlink() or not (sc_dir / "scene.json").is_file():
+            raise HTTPException(404, "Scene not found")
+        raw_out = (req.output_name or scene_name).strip()
+        clean_out = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_out).strip(".-") or scene_name
+        if not SCENE_NAME.fullmatch(clean_out):
+            raise HTTPException(400, "Invalid export output name")
+        out_dir = root / "exports" / clean_out
+        if out_dir.is_symlink():
+            raise HTTPException(409, "Invalid export directory symlink")
+        formats = req.formats or list(ALL_EXPORT_FORMATS)
+        try:
+            report = export_scene_bundle(
+                sc_dir,
+                out_dir,
+                formats,
+                section_axis=req.section_axis,
+                section_coord_m=req.section_coord_m,
+            )
+            return report
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/scenes/{scene_name}/stream-plan")
+    def plan_scene_streaming(scene_name: str, req: StreamPlanRequest):
+        if not SCENE_NAME.fullmatch(scene_name):
+            raise HTTPException(400, "Invalid scene name")
+        sc_dir = root / "scenes" / scene_name
+        if sc_dir.is_symlink() or not (sc_dir / "scene.json").is_file():
+            raise HTTPException(404, "Scene not found")
+        try:
+            streamer = SpatialSceneStreamer.from_scene_dir(sc_dir)
+            return streamer.plan_frame(
+                req.eye,
+                req.target,
+                viewport_height=req.viewport_height,
+                aspect=req.aspect,
+                fov_deg=req.fov_deg,
+                max_sse_px=req.max_sse_px,
+                memory_budget_bytes=req.memory_budget_bytes,
+                max_assets=req.max_assets,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/experimental/splats")
+    def list_experimental_splats():
+        splat_root = root / "experimental_splats"
+        items = []
+        if splat_root.is_dir():
+            for d in sorted(splat_root.iterdir()):
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                mf = d / "splat-manifest.json"
+                if mf.is_file():
+                    try:
+                        data = json.loads(mf.read_text(encoding="utf-8"))
+                        items.append({"name": d.name, **data})
+                    except Exception:
+                        continue
+        return {"splats": items}
+
+    @app.post("/api/experimental/splats")
+    def create_experimental_splats(req: ExperimentalSplatsRequest):
+        if not SCENE_NAME.fullmatch(req.name):
+            raise HTTPException(400, "Invalid splat dataset name")
+        splat_dir = root / "experimental_splats" / req.name
+        if splat_dir.is_symlink():
+            raise HTTPException(409, "Invalid splat directory symlink")
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid alignment job ID")
+            net = _load_alignment_as_network(req.network_job)
+            sess_names = req.sessions or list((net.get("T_reference_session") or {}).keys())
+        else:
+            sess_names = req.sessions
+        if not sess_names:
+            raise HTTPException(400, "Provide sessions or network_job for experimental splats")
+        caps = [scan(name) for name in sess_names]
+        try:
+            return build_experimental_splats(
+                caps,
+                splat_dir,
+                network=net,
+                frame_step=req.frame_step,
+                max_gaussians=req.max_gaussians,
+                min_confidence=req.min_confidence,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/experimental/splats/{name}/preview")
+    def get_experimental_splat_preview(name: str):
+        if not SCENE_NAME.fullmatch(name):
+            raise HTTPException(400, "Invalid splat dataset name")
+        splat_dir = root / "experimental_splats" / name
+        if splat_dir.is_symlink() or not (splat_dir / "splats.ply").is_file():
+            raise HTTPException(404, "Experimental splat dataset not found")
+        try:
+            return Response(content=load_splat_preview_bytes(splat_dir), media_type="application/octet-stream")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/external-photos")
+    def list_external_photo_datasets():
+        ext_root = root / "external_photos"
+        datasets = []
+        if ext_root.is_dir():
+            for d in sorted(ext_root.iterdir()):
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                mf = d / "dataset.json"
+                if mf.is_file():
+                    try:
+                        datasets.append(json.loads(mf.read_text(encoding="utf-8")))
+                    except Exception:
+                        continue
+        return {"datasets": datasets}
+
+    @app.post("/api/external-photos/import")
+    def import_external_photos_route(req: ExternalPhotosImportRequest):
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid network job ID")
+            net = _load_alignment_as_network(req.network_job)
+        try:
+            return import_external_camera_photos(
+                root,
+                req.paths,
+                req.dataset_name,
+                reference_session=req.reference_session,
+                network=net,
+                fov_deg=req.fov_deg,
+                max_reproj_rmse_px=req.max_reproj_rmse_px,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/external-photos/{dataset}/detect-tags")
+    def redetect_external_photos_route(dataset: str, req: ExternalPhotosDetectRequest):
+        if not DATASET_NAME_RE.fullmatch(dataset):
+            raise HTTPException(400, "Invalid dataset name")
+        net = None
+        if req.network_job:
+            if not JOB_ID.fullmatch(req.network_job):
+                raise HTTPException(400, "Invalid network job ID")
+            net = _load_alignment_as_network(req.network_job)
+        try:
+            return redetect_external_dataset_tags(
+                root,
+                dataset,
+                reference_session=req.reference_session,
+                network=net,
+                max_reproj_rmse_px=req.max_reproj_rmse_px,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/external-photos/{dataset}/bake-texture")
+    def bake_external_photos_route(dataset: str, req: ExternalPhotosBakeRequest):
+        if not DATASET_NAME_RE.fullmatch(dataset):
+            raise HTTPException(400, "Invalid dataset name")
+        try:
+            return bake_external_photos_onto_scene(
+                root,
+                dataset,
+                req.target_scene,
+                req.output_scene,
+                atlas_size=req.atlas_size,
+                block_size=req.block_size,
+                tag_mask_mode=req.tag_mask_mode,
+                white_balance=req.white_balance,
+                harmonize=req.harmonize,
+                multi_band=req.multi_band,
+                compress_ktx2=req.compress_ktx2,
+                depth_tolerance_m=req.depth_tolerance_m,
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.get("/api/diagnostics")
+    def studio_diagnostics():
+        return {
+            **collect_system_diagnostics(root, job_store.list_jobs(limit=25)),
+            "resource_limits": job_store.get_resource_limits(),
+        }
+
+    @app.get("/api/settings/resources")
+    def get_resource_settings():
+        return job_store.get_resource_limits()
+
+    @app.post("/api/settings/resources")
+    def update_resource_settings(body: dict):
+        return job_store.set_resource_limits(body)
+
+    @app.get("/api/jobs")
+    def list_all_jobs():
+        return job_store.list_jobs(limit=100)
 
     @app.get("/api/jobs/{job}")
     def status(job: str):
         with lock:
-            if job not in jobs:
+            if job in jobs:
+                return dict(jobs[job])
+        rec = job_store.get_job(job)
+        if rec is None:
+            raise HTTPException(404)
+        return rec
+
+    @app.get("/api/jobs/{job}/logs")
+    def job_logs(job: str):
+        if job_store.get_job(job) is None and job not in jobs:
+            raise HTTPException(404)
+        return job_store.get_logs(job, limit=300)
+
+    @app.post("/api/jobs/{job}/cancel")
+    def cancel_job(job: str):
+        procs_to_stop = []
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
                 raise HTTPException(404)
-            return dict(jobs[job])
+            evs = job_events.get(job)
+            if evs is not None:
+                evs["cancel"].set()
+                procs_to_stop = list(evs.get("processes", []))
+            if rec["state"] in ("queued", "paused"):
+                updated = job_store.update_job(job, state="cancelled", stage="Cancelled")
+                if updated:
+                    jobs[job] = updated
+                return jobs[job]
+            job_store.append_log(job, "Cancellation requested by operator", level="WARN")
+        for proc in procs_to_stop:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
+        with lock:
+            return dict(jobs.get(job) or job_store.get_job(job))
+
+    @app.post("/api/jobs/{job}/kill")
+    def kill_job(job: str):
+        nonlocal executor
+        procs_to_kill = []
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            evs = job_events.get(job)
+            if evs is not None:
+                evs["cancel"].set()
+                evs.setdefault("kill", evs["cancel"]).set()
+                procs_to_kill = list(evs.get("processes", []))
+            if rec["state"] in ("queued", "running", "paused"):
+                updated = job_store.update_job(
+                    job,
+                    state="cancelled",
+                    stage="Killed by operator",
+                    error="Force-killed by operator",
+                )
+                if updated:
+                    jobs[job] = updated
+                job_store.append_log(job, "Job force-killed by operator", level="WARN")
+                if rec["state"] == "running":
+                    old_exec = executor
+                    executor = ThreadPoolExecutor(max_workers=1)
+                    old_exec.shutdown(wait=False, cancel_futures=True)
+        for proc in procs_to_kill:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except OSError:
+                pass
+        with lock:
+            return dict(jobs.get(job) or job_store.get_job(job))
+
+    @app.post("/api/jobs/{job}/pause")
+    def pause_job(job: str):
+        with lock:
+            rec = jobs.get(job) or job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            if rec["kind"] != "reconstruct":
+                raise HTTPException(400, "Pause is supported for reconstruction jobs cleanly at tile/texture checkpoints")
+            if job in job_events:
+                job_events[job]["pause"].set()
+            if rec["state"] == "queued":
+                updated = job_store.update_job(job, state="paused", stage="Paused before execution")
+                if updated:
+                    jobs[job] = updated
+                return jobs[job]
+            job_store.append_log(job, "Pause requested by operator", level="INFO")
+            return rec
+
+    @app.post("/api/jobs/{job}/resume")
+    def resume_job(job: str):
+        if not JOB_ID.fullmatch(job):
+            raise HTTPException(404)
+        with lock:
+            rec = job_store.get_job(job)
+            if rec is None:
+                raise HTTPException(404)
+            if rec["kind"] != "reconstruct":
+                raise HTTPException(400, "Only reconstruction jobs support checkpoint resume")
+            if rec["state"] not in ("paused", "failed", "cancelled"):
+                raise HTTPException(409, f"Job state {rec['state']!r} is not resumable")
+            if any(j["state"] in ("queued", "running") for j in jobs.values()):
+                raise HTTPException(409, "Another reconstruction job is active")
+            payload = job_store.get_payload(job)
+            if not payload or "request" not in payload:
+                raise HTTPException(400, "Job has no persisted recovery payload")
+            from threading import Event
+            job_events[job] = {"cancel": Event(), "pause": Event(), "kill": Event(), "processes": []}
+            updated = job_store.update_job(job, state="queued", stage="Resuming from checkpoints", error=None)
+            jobs[job] = updated
+            req = ReconstructRequest(**payload["request"])
+            net = _load_alignment_as_network(payload["network_job"]) if payload.get("network_job") else None
+            b_info = _find_base_tiles(payload["base_scene"]) if payload.get("base_scene") else None
+            cfg = payload.get("resolved")
+            op_m = payload.get("op_mode", "full")
+            app_m = payload.get("app_mode", "uv")
+        executor.submit(run_reconstruct, job, req, net, b_info, cfg, op_m, app_m)
+        return updated
 
     @app.get("/api/jobs/{job}/files/{name}")
     def download(job: str,name: str):

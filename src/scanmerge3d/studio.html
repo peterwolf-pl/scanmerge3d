@@ -31,19 +31,57 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 .viewport-box:fullscreen,.viewport-box.is-fullscreen{position:fixed;inset:0;z-index:9999;background:#0e1012;padding:14px;display:flex;flex-direction:column;width:100vw;height:100vh;margin:0;border:none}
 .viewport-box:fullscreen canvas,.viewport-box.is-fullscreen canvas{flex:1 1 auto;height:auto !important;min-height:0;max-height:none !important;width:100%}
 .viewport-box:fullscreen pre,.viewport-box.is-fullscreen pre{max-height:120px}
+#activeJobBar{display:none;position:sticky;top:0;z-index:200;background:#1b2229;border-bottom:1px solid #3c4854;padding:10px 24px;box-shadow:0 4px 12px rgba(0,0,0,.4)}
+#activeJobBar.visible{display:block}
+#activeJobBar.is-failed,#activeJobBar.is-cancelled{background:#28191b;border-bottom-color:#6e363c}
+#activeJobBar.is-complete{background:#18261d;border-bottom-color:#2d6a3e}
+.job-bar-row{max-width:1132px;margin:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.job-bar-meta{flex:1 1 260px;min-width:200px}
+.job-bar-title{font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.job-bar-stage{font-size:12px;color:#b8c7d4;margin-top:2px}
+.job-bar-track{flex:2 1 240px;height:10px;background:#0d1013;border:1px solid #353f48;border-radius:999px;overflow:hidden}
+.job-bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#3d8bfd,#46d8ad);transition:width .25s ease}
+.job-bar-fill.indeterminate{width:35% !important;animation:jobSlide 1.3s ease-in-out infinite}
+@keyframes jobSlide{0%{transform:translateX(-110%)}100%{transform:translateX(310%)}}
+button.danger{background:#6e2226;border-color:#a8383f;color:#fff}
+button.danger:hover:not(:disabled){border-color:#ff7b82;background:#882b30}
 </style>
 <header>
   <strong>SCANMERGE 3D / RECONSTRUCTION STUDIO</strong>
   <small>Metric SE(3) &amp; Local Apple Silicon Workspace</small>
 </header>
+<div id="activeJobBar" aria-live="polite">
+  <div class="job-bar-row">
+    <div class="job-bar-meta">
+      <div class="job-bar-title">
+        <span id="activeJobTitle">Active job</span>
+        <span id="activeJobPct" style="font-variant-numeric:tabular-nums;color:#a7d9ff">0%</span>
+      </div>
+      <div id="activeJobStage" class="job-bar-stage">Waiting...</div>
+    </div>
+    <div class="job-bar-track"><div id="activeJobFill" class="job-bar-fill"></div></div>
+    <div style="display:flex;gap:6px;align-items:center">
+      <button id="jobPauseBtn" class="small" style="display:none">Pause</button>
+      <button id="jobCancelBtn" class="small">Cancel</button>
+      <button id="jobKillBtn" class="small danger">Kill</button>
+      <button id="jobDismissBtn" class="small" style="display:none">Hide</button>
+    </div>
+  </div>
+</div>
 <main>
 <section>
   <h2>Capture sessions</h2>
   <p>Copy complete <code>.scanmerge</code> folders into the workspace captures directory, or transfer via iPhone. Click <strong>Preview 3D</strong> to view any LiDAR scan immediately.</p>
   <div class="row">
     <button id="refresh">Refresh sessions</button>
+    <input id="batchImportPaths" placeholder="Batch / drop capture folder path(s), comma-separated" style="flex:1;min-width:260px">
+    <button id="batchImportBtn" type="button">Import captures</button>
+    <input id="watchedDirsInput" placeholder="Watched import folder(s)" style="width:220px">
+    <button id="watchedSaveBtn" type="button">Watch dir</button>
+    <button id="watchedScanBtn" type="button">Scan watched</button>
     <small id="lanTransferBadge">LAN auto-transfer: checking…</small>
   </div>
+  <pre id="importReportOut" style="display:none"></pre>
   <table>
     <thead><tr><th>Session</th><th>Frames</th><th>Native tags</th><th>State</th><th>Actions</th></tr></thead>
     <tbody id="rows"></tbody>
@@ -100,7 +138,25 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
     <canvas id="sceneCanvas"></canvas>
     <p id="sceneInfo">No scene selected</p>
   </div>
-  <small>Bounded preview, not archival measurement. Invisible tiles are unloaded.</small>
+  <div class="row" style="margin-top:6px">
+    <label class="inline">SSE px <input id="streamSsePx" type="number" min="0.5" max="20" step="0.5" value="2.5" style="width:64px"></label>
+    <label class="inline">Budget MiB <input id="streamBudgetMiB" type="number" min="64" max="4096" step="64" value="384" style="width:76px"></label>
+    <label class="inline">Mode <select id="presentationMode">
+      <option value="metric" selected>Metric reconstruction</option>
+      <option value="splats">Photorealistic visualization (experimental splats)</option>
+    </select></label>
+  </div>
+  <div class="row" style="margin-top:4px">
+    <select id="sceneExportFormats" style="flex:1">
+      <option value="all" selected>All archival + viz (GLB, PLY, OBJ, STL, LAS, E57, 3D Tiles, DXF, IFC)</option>
+      <option value="archival">Archival metric (E57, LAS, PLY, OBJ, STL)</option>
+      <option value="visualization">Visualization (GLB, USDZ, OGC 3D Tiles, DXF, IFC)</option>
+    </select>
+    <button id="sceneExportBtn" type="button">Export bundle</button>
+    <button id="splatRefreshBtn" type="button">Experimental splats</button>
+  </div>
+  <pre id="scenePhase11Out" style="display:none;max-height:180px;overflow:auto"></pre>
+  <small>Bounded preview, not archival measurement. Experimental Gaussian Splats are presentation-only and never substitute for metric geometry.</small>
 </section>
 </div>
 
@@ -125,10 +181,22 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <label>Base alignment to extend (optional) <select id="netBaseJob"><option value="">From scratch (recompute all selected)</option></select></label>
   <select id="network" multiple size="5" style="width:100%"></select>
   <div class="row">
-    <label class="inline"><input type="checkbox" id="netAssisted" checked> Allow 1–2 tag + ICP fallback links</label>
-    <label class="inline"><input type="checkbox" id="netBundleAdjust" checked> Submap bundle adjustment (remove ARKit drift)</label>
+    <label class="inline"><input id="netAssisted" checked type="checkbox"> Allow 1–2 tag + ICP fallback links</label>
+    <label class="inline"><input id="netBundleAdjust" checked type="checkbox"> Submap bundle adjustment (remove ARKit drift)</label>
+    <label>Hierarchy <select id="netBaLevel">
+      <option value="submap" selected>Submap</option>
+      <option value="session">Session</option>
+      <option value="room">Room</option>
+      <option value="floor">Floor</option>
+      <option value="building">Building</option>
+    </select></label>
+    <label class="inline"><input id="netAdaptiveSubmaps" type="checkbox"> Adaptive partitioning</label>
+    <label class="inline"><input id="netInterpolateSubmaps" type="checkbox"> SLERP submap interpolation</label>
     <button id="runNetwork">Optimize and export network</button>
+    <button id="refreshNetGraph" type="button">Inspect tag connectivity graph</button>
   </div>
+  <svg id="netGraphSvg" viewBox="0 0 640 240" style="width:100%;max-height:240px;background:#0e1217;border:1px solid #2b323b;border-radius:6px;margin-top:8px"></svg>
+  <pre id="netGraphDetails">Click "Inspect tag connectivity graph" to view shared markers, conditioning, independent validation, and capture recommendations.</pre>
 </section>
 </div>
 
@@ -141,23 +209,55 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
     </div>
     <div style="flex:1;min-width:240px">
       <label>Scene name <input id="recSceneName" value="room-01" placeholder="room-01"></label>
-      <label>Extend existing scene (incremental — reuses untouched tiles) <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
-      <label>Voxel spacing (mm) <input id="recVoxel" type="number" min="5" max="100" step="5" value="10"></label>
-      <label>TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy</option></select></label>
-      <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (slowest, full)</option><option value="2" selected>Every 2nd frame (2x faster)</option><option value="4">Every 4th frame (quick preview)</option></select></label>
-      <label>Alignment job (optional — auto-fills sessions if left unselected) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
-      <label>Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas (museum quality)</option><option value="vertex">Vertex colors (fast)</option><option value="none">Geometry only (no RGB)</option></select></label>
-      <label>Texture atlas size <select id="recAtlasSize"><option value="512">512 px (preview)</option><option value="1024" selected>1024 px (standard)</option><option value="2048">2048 px (museum archival)</option></select></label>
-      <label class="inline"><input id="recMaskTags" type="checkbox" checked> Mask AprilTags out of wall textures</label>
+      <label>Reconstruction profile <select id="recProfile"><option value="auto_hardware" selected>Automatic (Hardware-aware)</option><option value="preview">Preview (50 mm / 64 / step 4)</option><option value="standard">Standard (20 mm / 96 / step 2)</option><option value="high">High (10 mm / 96 / step 1)</option><option value="ultra">Ultra (5 mm / 64 / 4096 UV)</option><option value="custom">Custom</option></select></label>
+      <label>Operation mode <select id="recOpMode"><option value="full" selected>Full reconstruction</option><option value="geometry_only">Geometry only (no RGB)</option><option value="texture_only">Texture-only regeneration</option><option value="selected_region">Selected 3D region (bounds)</option><option value="selected_room">Selected room</option><option value="incremental">Incremental extend base scene</option></select></label>
+      <label>Extend / base scene <select id="recBaseScene"><option value="">New scene from scratch</option></select></label>
+      <div class="row">
+        <label style="flex:1">Voxel (mm) <input id="recVoxel" type="number" min="3" max="200" step="1" value="20"></label>
+        <label style="flex:1">Tile cells <input id="recTileCells" type="number" min="8" max="180" step="8" value="96"></label>
+        <label style="flex:1">Halo cells <input id="recHaloCells" type="number" min="4" max="16" step="2" value="4"></label>
+      </div>
+      <div class="row">
+        <label style="flex:1">TSDF backend <select id="recBackend"><option value="auto" selected>Auto (Metal GPU if available)</option><option value="metal">Apple Metal GPU</option><option value="cpu">CPU NumPy (Dense Reference)</option><option value="sparse">Sparse Block-Hashed TSDF</option></select></label>
+        <label style="flex:1">Min LiDAR conf <select id="recMinConf"><option value="1">1 (Preview / wide)</option><option value="2" selected>2 (High confidence)</option><option value="0">0 (All)</option></select></label>
+      </div>
+      <label>Frame sampling <select id="recFrameStep"><option value="1">Every frame (full)</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame (preview)</option></select></label>
+      <label>Alignment job (optional) <select id="recNetworkJob"><option value="">Auto-detect / align</option></select></label>
+      <div class="row">
+        <label style="flex:1">Appearance <select id="recAppearance"><option value="uv" selected>Photographic UV atlas</option><option value="vertex">Vertex colors</option><option value="none">Geometry only</option></select></label>
+        <label style="flex:1">Texture atlas <select id="recAtlasSize"><option value="512">512 px</option><option value="1024" selected>1024 px</option><option value="2048">2048 px</option><option value="4096">4096 px</option></select></label>
+      </div>
+      <div class="row">
+        <label style="flex:1">Room filter <input id="recRoom" placeholder="e.g. Press Hall"></label>
+        <label style="flex:1">Region bounds (minX,minY,minZ,maxX,maxY,maxZ) <input id="recBounds" placeholder="optional 6 floats"></label>
+      </div>
+      <div class="row">
+        <label style="flex:1">AprilTag masking mode <select id="recTagMaskMode">
+          <option value="prefer_clean" selected>Prefer clean (fallback allowed)</option>
+          <option value="strict_clean">Strict clean (exclude all markers &amp; report gaps)</option>
+          <option value="archival">Archival (preserve marker appearance)</option>
+        </select></label>
+        <label style="flex:1">Bake block size <select id="recBlockSize">
+          <option value="128">128 x 128</option>
+          <option value="256" selected>256 x 256</option>
+          <option value="512">512 x 512</option>
+        </select></label>
+      </div>
       <label class="inline"><input id="recHarmonize" type="checkbox" checked> Harmonize exposure across frames</label>
+      <label class="inline"><input id="recWhiteBalance" type="checkbox" checked> White balance consistency</label>
+      <label class="inline"><input id="recMultiBand" type="checkbox"> Multi-band detail preservation</label>
+      <label class="inline"><input id="recCompressKtx2" type="checkbox"> Export optional KTX2 visual texture (preserves archival PNG)</label>
       <label class="inline"><input id="recBundleAdjust" type="checkbox" checked> Submap bundle adjustment (remove ARKit drift)</label>
+      <label class="inline"><input id="recWeldSeams" type="checkbox"> Weld consistent seams across adjacent tile boundaries</label>
     </div>
   </div>
   <p id="recCapInfo"><small>Checking Metal GPU TSDF accelerator...</small></p>
   <div class="row">
+    <button id="recEstimate" type="button">Estimate workload</button>
     <button id="recRun">Reconstruct &amp; stream scene</button>
     <span id="recInfo"><small>Computes bounds automatically from depth observations.</small></span>
   </div>
+  <pre id="recEstimateOut" style="display:none"></pre>
 </section>
 
 <section>
@@ -188,6 +288,7 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
       <label>Y (m) <input id="my" type="number" step="any" style="width:100px"></label>
       <label>Z (m) <input id="mz" type="number" step="any" style="width:100px"></label>
       <label>Note <input id="markerNote"></label>
+      <label class="inline"><input id="markerCheckpoint" type="checkbox"> Independent checkpoint (excluded from optimization)</label>
       <button>Save marker</button>
     </div>
   </form>
@@ -233,8 +334,8 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
 </section>
 
 <section>
-  <h2>CAD floor plan</h2>
-  <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID.</p>
+  <h2>CAD floor plan, calibration &amp; multi-layer comparison</h2>
+  <p>Copy DXF files to the workspace plans directory. Filename without extension is the floor ID. DXF coordinates remain uncertain priors until calibrated with surveyed control points (similarity scale is disabled unless explicitly marked uncalibrated).</p>
   <div class="row">
     <select id="planSelect"></select>
     <button id="planRefresh">Refresh</button>
@@ -244,9 +345,91 @@ canvas{display:block;width:100%;height:420px;background:#090b0d;touch-action:non
   <p id="planInfo"></p>
   <div id="planBox" class="viewport-box">
     <div id="layerList"></div>
+    <div id="cadCmpLayers" class="row" style="margin-bottom:6px"></div>
     <canvas id="planCanvas"></canvas>
     <p><button id="planFit">Fit plan</button> <button type="button" class="fs-btn" data-fs="planBox">Fullscreen</button> <label class="inline"><input id="placeMode" type="checkbox"> Click to place marker (fills form above)</label><small>Drag to pan, scroll to zoom. Coordinates remain CAD priors.</small></p>
   </div>
+  <div class="grid2" style="margin-top:10px">
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>CAD-to-Scan calibration (metric SE(2) default)</h3>
+      <label>Control points JSON (min 3 pairs: [{"cad":[x,y], "scan":[x,y,z]}])
+        <textarea id="cadControlsJson" rows="3" style="width:100%" placeholder='[{"cad":[0,0],"scan":[0,0,0]},{"cad":[4,0],"scan":[4,0,0]},{"cad":[0,3],"scan":[0,0,3]}]'></textarea>
+      </label>
+      <label>Withheld checkpoints JSON (optional, never fitted)
+        <textarea id="cadCheckpointsJson" rows="2" style="width:100%" placeholder='[]'></textarea>
+      </label>
+      <div class="row">
+        <label class="inline"><input id="cadUncalibrated" type="checkbox"> Drawing is uncalibrated (unknown paper scale)</label>
+        <label class="inline"><input id="cadAllowSimilarity" type="checkbox"> Allow uniform similarity scaling</label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="cadRegisterBtn" type="button">Calibrate CAD transform</button>
+      </div>
+      <pre id="cadRegResult">No CAD calibration computed yet.</pre>
+    </div>
+    <div style="border:1px solid #303a43;padding:10px;border-radius:6px">
+      <h3>4-layer visual comparison</h3>
+      <div class="row">
+        <label>LiDAR floorplan <select id="cadCompareLidar"><option value="">(None)</option></select></label>
+        <label>RoomPlan <select id="cadCompareRoomplan"><option value="">(None)</option></select></label>
+        <label>Reconstruction scene <select id="cadCompareScene"><option value="">(None)</option></select></label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button id="cadCompareBtn" type="button">Compare CAD / LiDAR / RoomPlan / Reconstruction</button>
+      </div>
+      <pre id="cadCmpStats">Overlay CAD plan with extracted LiDAR walls, RoomPlan geometry, and registered reconstruction.</pre>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Independent measurement validation workspace</h2>
+  <p>Record independent physical ground-truth measurements (laser disto, calibrated scale bar, total-station / surveyed marker, machine dimension, or floor elevation). Internal optimization residuals are reported separately and never conflated with independent physical accuracy.</p>
+  <div class="row">
+    <label>Type <select id="valType">
+      <option value="laser_distance">Laser distance</option>
+      <option value="scale_bar">Scale bar</option>
+      <option value="surveyed_marker">Surveyed marker</option>
+      <option value="independent_checkpoint">Independent checkpoint</option>
+      <option value="machine_dimension">Known machine dimension</option>
+      <option value="floor_elevation">Floor elevation reference</option>
+    </select></label>
+    <label>Label <input id="valLabel" placeholder="e.g. Press frame width" style="width:180px"></label>
+    <label>Reference value / XYZ (m) <input id="valRefInput" placeholder="e.g. 2.500 or 1.0,0.0,2.0" style="width:190px"></label>
+    <label>Reconstructed value / XYZ (m) <input id="valObsInput" placeholder="e.g. 2.503 or 1.002,0.001,1.999" style="width:200px"></label>
+    <button id="valAddBtn" type="button">Add measurement</button>
+  </div>
+  <div class="row" style="margin-top:6px">
+    <label>Compare alongside network job <select id="valNetworkJob"><option value="">(Optional network job)</option></select></label>
+    <button id="valReportBtn" type="button">Generate independent accuracy report</button>
+    <button id="valRefreshBtn" type="button">Refresh measurements</button>
+  </div>
+  <pre id="valMeasurements">No independent validation measurements saved.</pre>
+  <pre id="valReportOut">Generate a validation report to inspect MAE, RMSE, median, max, P95, and systematic bias.</pre>
+</section>
+
+<section>
+  <h2>Museum hierarchy, selective streaming &amp; read-only inventory (Phase 9)</h2>
+  <p>Manage hierarchical museum records (Project &rarr; Building &rarr; Floor &rarr; Room &rarr; Objects) with selective lazy streaming and an optional read-only inventory adapter (disabled by default; never mutates <code>baza.mkal.pl</code>).</p>
+  <div class="row">
+    <button id="hierRefreshBtn" type="button">Refresh hierarchy index</button>
+    <button id="hierStreamBtn" type="button">Stream visible rooms &amp; layers</button>
+    <label>Building UUID <input id="hierBuildingUuid" placeholder="(all visible)" style="width:170px"></label>
+    <label>Room UUID <input id="hierRoomUuid" placeholder="(all visible)" style="width:170px"></label>
+  </div>
+  <pre id="hierOut">Click "Refresh hierarchy index" to inspect museum buildings, floors, and room manifests without loading full geometry.</pre>
+  <div class="row" style="margin-top:6px">
+    <label>baza.mkal.pl mode <select id="invMode">
+      <option value="disabled" selected>Disabled (default)</option>
+      <option value="local_snapshot">Local JSON snapshot (offline read-only)</option>
+      <option value="http_configured">Configured HTTPS template (read-only GET)</option>
+    </select></label>
+    <label>Snapshot / URL template <input id="invSource" placeholder="/path/snapshot.json or https://baza.mkal.pl/.../{inventory_id}" style="width:300px"></label>
+    <button id="invSaveBtn" type="button">Save inventory config</button>
+    <input id="invLookupId" placeholder="Inventory ID" style="width:130px">
+    <button id="invLookupBtn" type="button">Lookup (read-only)</button>
+  </div>
+  <pre id="invOut">Inventory adapter is disabled by default.</pre>
 </section>
 
 <div class="grid2">
@@ -336,6 +519,12 @@ async function refreshResults(){
         nb.append(new Option(lbl,item.id));
       }
     }
+    const vnj=el('valNetworkJob'), curVnj=vnj?.value;
+    if(vnj){
+      vnj.replaceChildren(new Option('(Optional network job)',''));
+      for(const item of savedResults)if(item.kind==='network')vnj.append(new Option(item.id.slice(0,8)+' ('+item.clouds.length+' scans)',item.id));
+      if(curVnj&&vnj.querySelector(`option[value="${curVnj}"]`))vnj.value=curVnj;
+    }
     if(curRn&&rn.querySelector(`option[value="${curRn}"]`))rn.value=curRn;
     if(curNb&&nb.querySelector(`option[value="${curNb}"]`))nb.value=curNb;
     const oj=el('pubJob');
@@ -346,13 +535,17 @@ async function refreshResults(){
       if(curO)oj.value=curO;
     }
     const scenes=await request('/api/scenes').catch(()=>[]);
-    const rbs=el('recBaseScene'), cbs=el('compBaseScene');
+    const rbs=el('recBaseScene'), cbs=el('compBaseScene'), ccs=el('cadCompareScene');
+    const curCcs=ccs?.value;
     rbs.replaceChildren(new Option('New scene from scratch',''));
     if(cbs)cbs.replaceChildren();
+    if(ccs)ccs.replaceChildren(new Option('(None)',''));
     for(const sc of scenes){
       if(sc.extendable)rbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
       if(cbs)cbs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
+      if(ccs)ccs.append(new Option(sc.name+' ('+sc.tiles+' tiles)',sc.name));
     }
+    if(curCcs&&ccs?.querySelector(`option[value="${curCcs}"]`))ccs.value=curCcs;
   }catch(e){el('status').textContent=e.message}
 }
 el('resultLoad').onclick=()=>{
@@ -477,15 +670,73 @@ async function pollJob(id,onComplete,onTick){
   while(true){
     const s=await request('/api/jobs/'+id);
     el('status').textContent=JSON.stringify(s,null,2);
+    renderJobBarFromJob(s);
     onTick?.(s);
-    if(['complete','failed'].includes(s.state)){
+    if(['complete','failed','cancelled','paused'].includes(s.state)){
       if(s.state==='complete')await onComplete(s);
+      else if(s.state==='cancelled'||s.state==='paused')el('status').textContent=s.stage+': '+(s.error||s.state);
       await refreshResults();
       break;
     }
     await new Promise(r=>setTimeout(r,800));
   }
 }
+
+let currentBarJobId=null, dismissedJobId=null;
+function renderJobBarFromJob(job){
+  const bar=el('activeJobBar');
+  if(!bar)return;
+  if(!job){
+    bar.classList.remove('visible','is-failed','is-cancelled','is-complete');
+    currentBarJobId=null;
+    return;
+  }
+  const active=['running','queued'].includes(job.state);
+  if(!active && dismissedJobId===job.id){
+    bar.classList.remove('visible');
+    return;
+  }
+  currentBarJobId=job.id;
+  bar.classList.add('visible');
+  bar.classList.toggle('is-failed',job.state==='failed');
+  bar.classList.toggle('is-cancelled',job.state==='cancelled');
+  bar.classList.toggle('is-complete',job.state==='complete');
+  const label=(job.kind||'job').toUpperCase()+(job.scene_name?' · '+job.scene_name:'')+' ['+job.id.slice(0,8)+'] · '+job.state;
+  el('activeJobTitle').textContent=label;
+  const hasPct=typeof job.progress==='number' && Number.isFinite(job.progress);
+  const pct=hasPct?Math.max(0,Math.min(100,Math.round(job.progress*100))):0;
+  el('activeJobPct').textContent=(active && (!hasPct || job.progress===0))?'Working…':pct+'%';
+  el('activeJobStage').textContent=(job.stage||'Working')+(job.error?' — '+job.error:'');
+  const fill=el('activeJobFill');
+  if(active && (!hasPct || job.progress===0)){
+    fill.classList.add('indeterminate');
+    fill.style.width='35%';
+  }else{
+    fill.classList.remove('indeterminate');
+    fill.style.width=pct+'%';
+  }
+  el('jobPauseBtn').style.display=(active && job.kind==='reconstruct')?'inline-block':'none';
+  el('jobCancelBtn').style.display=active?'inline-block':'none';
+  el('jobKillBtn').style.display=active?'inline-block':'none';
+  el('jobDismissBtn').style.display=active?'none':'inline-block';
+}
+async function refreshActiveJob(){
+  try{
+    const list=await request('/api/jobs');
+    if(!Array.isArray(list)||!list.length){renderJobBarFromJob(null);return;}
+    const active=list.find(j=>j.state==='running'||j.state==='queued');
+    if(active){dismissedJobId=null;renderJobBarFromJob(active);return;}
+    if(currentBarJobId){
+      const prev=list.find(j=>j.id===currentBarJobId);
+      if(prev){renderJobBarFromJob(prev);return;}
+    }
+    renderJobBarFromJob(null);
+  }catch(_){}
+}
+el('jobPauseBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/pause',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobCancelBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/cancel',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobKillBtn').onclick=async()=>{if(!currentBarJobId)return;try{const s=await request('/api/jobs/'+currentBarJobId+'/kill',{method:'POST'});renderJobBarFromJob(s);}catch(e){el('status').textContent=e.message;}};
+el('jobDismissBtn').onclick=()=>{if(currentBarJobId)dismissedJobId=currentBarJobId;el('activeJobBar').classList.remove('visible');};
 
 const syncPairMode=()=>{
   const geom=el('pairMode').value==='geometry';
@@ -513,7 +764,7 @@ el('run').onclick=async()=>{
 };
 
 async function markerRefresh(){try{const m=await request('/api/markers');el('markers').textContent=JSON.stringify(m,null,2);window.setPlanMarkers?.(m)}catch(e){el('markers').textContent=e.message}}
-el('markerForm').onsubmit=async e=>{e.preventDefault();const n=id=>el(id).value===''?null:Number(el(id).value);try{const id=n('tagID');await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:n('tagSize')/1000,floor:el('floor').value,room:el('room').value,x_m:n('mx'),y_m:n('my'),z_m:n('mz'),yaw_deg:n('yaw'),note:el('markerNote').value})});await markerRefresh()}catch(e){el('markers').textContent=e.message}};
+el('markerForm').onsubmit=async e=>{e.preventDefault();const n=id=>el(id).value===''?null:Number(el(id).value);try{const id=n('tagID');await request('/api/markers/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag_id:id,measured_size_m:n('tagSize')/1000,floor:el('floor').value,room:el('room').value,x_m:n('mx'),y_m:n('my'),z_m:n('mz'),yaw_deg:n('yaw'),note:el('markerNote').value,is_checkpoint:el('markerCheckpoint').checked})});await markerRefresh()}catch(e){el('markers').textContent=e.message}};
 el('bulkRegisterTags').onclick=async()=>{
   const mm=Number(el('bulkTagSize').value);
   if(!detectedTagIDs.length){el('markers').textContent='No detected tag IDs found in captures.';return}
@@ -526,39 +777,156 @@ el('bulkRegisterTags').onclick=async()=>{
   }catch(e){el('markers').textContent=e.message}
 };
 
+function renderNetGraph(g){
+  const svg=el('netGraphSvg'),details=el('netGraphDetails');
+  if(!svg||!details)return;
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  const nodes=g.nodes||[],edges=g.edges||[];
+  const ns='http://www.w3.org/2000/svg';
+  const pos={};
+  const cx=320,cy=120,rx=220,ry=78;
+  nodes.forEach((n,i)=>{
+    const a=(2*Math.PI*i/Math.max(1,nodes.length))-Math.PI/2;
+    pos[n.id]={x:nodes.length===1?cx:cx+rx*Math.cos(a),y:nodes.length===1?cy:cy+ry*Math.sin(a)};
+  });
+  for(const e of edges){
+    const p1=pos[e.a],p2=pos[e.b];if(!p1||!p2)continue;
+    const stroke=e.quality==='strong'?'#3fb950':e.quality==='marginal'?'#d29922':'#f85149';
+    const line=document.createElementNS(ns,'line');
+    line.setAttribute('x1',p1.x);line.setAttribute('y1',p1.y);line.setAttribute('x2',p2.x);line.setAttribute('y2',p2.y);
+    line.setAttribute('stroke',stroke);line.setAttribute('stroke-width',e.quality==='strong'?'3':'2');
+    if(e.quality!=='strong')line.setAttribute('stroke-dasharray','5 4');
+    svg.appendChild(line);
+    const lbl=document.createElementNS(ns,'text');
+    lbl.setAttribute('x',(p1.x+p2.x)/2);lbl.setAttribute('y',(p1.y+p2.y)/2-4);
+    lbl.setAttribute('fill','#c9d1d9');lbl.setAttribute('font-size','10');lbl.setAttribute('text-anchor','middle');
+    const rmse=e.registration_residual_m!=null?` ${(e.registration_residual_m*1000).toFixed(1)}mm`:'';
+    lbl.textContent=`${e.accepted_marker_count}/${e.shared_count} tags${rmse}`;
+    svg.appendChild(lbl);
+  }
+  for(const n of nodes){
+    const p=pos[n.id];
+    const disc=n.connected===false;
+    const c=document.createElementNS(ns,'circle');
+    c.setAttribute('cx',p.x);c.setAttribute('cy',p.y);c.setAttribute('r','16');
+    c.setAttribute('fill',disc?'#5a1d22':n.is_reference?'#1f6feb':'#21262d');
+    c.setAttribute('stroke',disc?'#f85149':'#58a6ff');c.setAttribute('stroke-width','2');
+    svg.appendChild(c);
+    const t=document.createElementNS(ns,'text');
+    t.setAttribute('x',p.x);t.setAttribute('y',p.y+28);t.setAttribute('fill','#e6edf3');
+    t.setAttribute('font-size','10');t.setAttribute('text-anchor','middle');
+    t.textContent=`${n.id.slice(0,12)} (${n.accepted_marker_count})`;
+    svg.appendChild(t);
+  }
+  const summary={
+    target_shared_markers:g.target_shared_markers,
+    minimum_required_shared_markers:g.minimum_required_shared_markers,
+    disconnected_sessions:g.disconnected_sessions,
+    weak_connections:g.weak_connections,
+    independent_validation:g.independent_validation,
+    recommendations:g.recommendations,
+    edges:edges.map(e=>({pair:`${e.a.slice(0,8)}<->${e.b.slice(0,8)}`,quality:e.quality,shared:e.shared_markers,accepted:e.accepted_markers,rejected:e.rejected_markers,residual_mm:e.registration_residual_m!=null?Number((e.registration_residual_m*1000).toFixed(2)):null,conditioning:e.geometric_conditioning,reason:e.reason||null}))
+  };
+  details.textContent=JSON.stringify(summary,null,2);
+}
+
+async function refreshNetGraph(jobId=null){
+  try{
+    const selected=Array.from(el('network').selectedOptions,o=>o.value);
+    const qs=new URLSearchParams();
+    if(selected.length)qs.set('sessions',selected.join(','));
+    if(jobId)qs.set('job_id',jobId);
+    const g=await request('/api/network/graph?'+qs.toString());
+    renderNetGraph(g);
+  }catch(e){if(el('netGraphDetails'))el('netGraphDetails').textContent=e.message}
+}
+if(el('refreshNetGraph'))el('refreshNetGraph').onclick=()=>refreshNetGraph(el('netBaseJob')?.value||null);
+
 el('runNetwork').onclick=async()=>{
   el('runNetwork').disabled=true;el('run').disabled=true;el('files').replaceChildren();
   const baseJob=el('netBaseJob').value||null;
   try{
-    const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:baseJob?null:el('target').value,base_job:baseJob,sessions:Array.from(el('network').selectedOptions,o=>o.value),allow_assisted:el('netAssisted').checked,bundle_adjust:el('netBundleAdjust').checked})});
+    const j=await request('/api/network',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference:baseJob?null:el('target').value,base_job:baseJob,sessions:Array.from(el('network').selectedOptions,o=>o.value),allow_assisted:el('netAssisted').checked,bundle_adjust:el('netBundleAdjust').checked,ba_level:el('netBaLevel')?.value||'submap',adaptive_submaps:Boolean(el('netAdaptiveSubmaps')?.checked),interpolate_submaps:Boolean(el('netInterpolateSubmaps')?.checked)})});
     await pollJob(j.id,async s=>{
       window.setCloudJob?.(j.id,(s.files||[]).filter(n=>n.endsWith('.ply')));
       for(const name of s.files||[]){const a=document.createElement('a');a.href='/api/jobs/'+j.id+'/files/'+name;a.textContent=name;el('files').append(a)}
     });
+    await refreshNetGraph(j.id);
     if(el('recNetworkJob').querySelector(`option[value="${j.id}"]`))el('recNetworkJob').value=j.id;
   }catch(e){el('status').textContent=e.message}
   finally{el('runNetwork').disabled=false;el('run').disabled=false}
 };
 
+let recPresets=null;
+async function loadRecProfiles(){
+  try{
+    const d=await request('/api/reconstruction/profiles');
+    recPresets=d.presets||{};
+    applyRecProfile(el('recProfile')?.value||'auto_hardware');
+  }catch(_){}
+}
+function applyRecProfile(pid){
+  const p=recPresets?.[pid];if(!p)return;
+  if(el('recVoxel'))el('recVoxel').value=p.voxel_mm;
+  if(el('recTileCells'))el('recTileCells').value=p.tile_cells;
+  if(el('recHaloCells'))el('recHaloCells').value=p.halo_cells;
+  if(el('recFrameStep'))el('recFrameStep').value=String(p.frame_step);
+  if(el('recMinConf'))el('recMinConf').value=String(p.min_confidence);
+  if(el('recAtlasSize'))el('recAtlasSize').value=String(p.atlas_size);
+  if(el('recBundleAdjust'))el('recBundleAdjust').checked=!!p.bundle_adjust;
+  if(el('recBackend'))el('recBackend').value=p.tsdf_backend||'auto';
+}
+if(el('recProfile'))el('recProfile').onchange=e=>applyRecProfile(e.target.value);
+function gatherRecPayload(){
+  const rawBounds=(el('recBounds')?.value||'').trim();
+  const bounds=rawBounds?rawBounds.split(/[\s,]+/).map(Number):null;
+  const opMode=el('recOpMode')?.value||'full';
+  const appearanceMode=opMode==='geometry_only'?'none':el('recAppearance').value;
+  return {
+    sessions:Array.from(el('recSessions').selectedOptions,o=>o.value),
+    scene_name:el('recSceneName').value.trim(),
+    profile:el('recProfile')?.value||'custom',
+    operation_mode:opMode,
+    voxel_mm:Number(el('recVoxel').value),
+    tile_cells:Number(el('recTileCells')?.value||96),
+    halo_cells:Number(el('recHaloCells')?.value||4),
+    frame_step:Number(el('recFrameStep').value),
+    min_confidence:Number(el('recMinConf')?.value||2),
+    colorize:appearanceMode!=='none',
+    appearance_mode:appearanceMode,
+    atlas_size:Number(el('recAtlasSize').value),
+    mask_tags:el('recTagMaskMode')?.value!=='archival',
+    tag_mask_mode:el('recTagMaskMode')?.value||'prefer_clean',
+    block_size:Number(el('recBlockSize')?.value||256),
+    harmonize:el('recHarmonize').checked,
+    white_balance:!!el('recWhiteBalance')?.checked,
+    multi_band:!!el('recMultiBand')?.checked,
+    compress_ktx2:!!el('recCompressKtx2')?.checked,
+    bundle_adjust:el('recBundleAdjust').checked,
+    weld_seams:!!el('recWeldSeams')?.checked,
+    tsdf_backend:el('recBackend').value,
+    network_job:el('recNetworkJob').value||null,
+    base_scene:el('recBaseScene').value||null,
+    room:el('recRoom')?.value.trim()||'',
+    bounds
+  };
+}
+if(el('recEstimate'))el('recEstimate').onclick=async()=>{
+  const out=el('recEstimateOut');out.style.display='block';out.textContent='Estimating workload...';
+  try{
+    const p=gatherRecPayload();
+    const est=await request('/api/reconstruct/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});
+    out.textContent=JSON.stringify({voxels:est.estimated_voxels,tiles:est.estimated_tiles,non_empty_tiles:est.estimated_non_empty_tiles,peak_ram_mib:est.peak_working_memory_mib,gpu_mib:est.gpu_memory_mib,temp_disk_mib:est.temp_disk_mib,texture_ram_mib:est.texture_memory_mib,expected_output_mib:est.expected_output_mib,warnings:est.warnings},null,2);
+  }catch(e){out.textContent=e.message}
+};
+loadRecProfiles();
 el('recSessions').onchange=()=>{if(el('recNetworkJob'))el('recNetworkJob').value='';};
 el('recRun').onclick=async()=>{
   el('recRun').disabled=true;
-  const sessions=Array.from(el('recSessions').selectedOptions,o=>o.value);
-  const sceneName=el('recSceneName').value.trim();
-  const voxel=Number(el('recVoxel').value);
-  const frameStep=Number(el('recFrameStep').value);
-  const tsdfBackend=el('recBackend').value;
-  const networkJob=el('recNetworkJob').value||null;
-  const baseScene=el('recBaseScene').value||null;
-  const appearanceMode=el('recAppearance').value;
-  const atlasSize=Number(el('recAtlasSize').value);
-  const maskTags=el('recMaskTags').checked;
-  const harmonize=el('recHarmonize').checked;
-  const bundleAdjust=el('recBundleAdjust').checked;
-  const colorize=appearanceMode!=='none';
+  const payload=gatherRecPayload();
   el('recInfo').textContent='Submitting TSDF reconstruction...';
   try{
-    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessions,scene_name:sceneName,voxel_mm:voxel,frame_step:frameStep,colorize,appearance_mode:appearanceMode,atlas_size:atlasSize,mask_tags:maskTags,harmonize,bundle_adjust:bundleAdjust,tsdf_backend:tsdfBackend,network_job:networkJob,base_scene:baseScene})});
+    const j=await request('/api/reconstruct',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     await pollJob(j.id,async s=>{
       const reuseInfo=s.reused_tiles!=null?` | reused ${s.reused_tiles}, recomputed ${s.recomputed_tiles} tiles`:'';
       el('recInfo').textContent='Ready: '+s.scene_name+' ('+(s.triangles||0).toLocaleString()+' triangles'+reuseInfo+')';
@@ -636,6 +1004,9 @@ async function fpRefresh(){
     const savedSel=el('fpSavedSelect'), curSaved=savedSel.value;
     savedSel.replaceChildren(...(fp.generated||[]).map(g=>new Option(g.stem+' ('+(g.metrics?.object_count??0)+' obj'+(g.annotation_count?', '+g.annotation_count+' flagged':'')+')', g.stem)));
     if(curSaved)savedSel.value=curSaved;
+    const cl=el('cadCompareLidar'), cr=el('cadCompareRoomplan');
+    if(cl){const curCl=cl.value;cl.replaceChildren(new Option('(None)',''),...(fp.generated||[]).map(g=>new Option(g.stem,g.stem)));if(curCl)cl.value=curCl;}
+    if(cr){const curCr=cr.value;cr.replaceChildren(new Option('(None)',''),...(fp.roomplans||[]).map(n=>new Option(n,n)));if(curCr)cr.value=curCr;}
     if(fp.generated&&fp.generated.length){
       const active=fp.generated.find(g=>g.stem===savedSel.value)||fp.generated[fp.generated.length-1];
       renderFpDownloads(active.stem, active.metrics, active.scene_name, active.annotation_count||0);
@@ -836,6 +1207,173 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();refreshTransferStatus();
-setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();}},4000);
+let lastCadReg=null;
+if(el('cadRegisterBtn'))el('cadRegisterBtn').onclick=async()=>{
+  try{
+    const controls=JSON.parse(el('cadControlsJson').value||'[]');
+    const checkpoints=JSON.parse(el('cadCheckpointsJson').value||'[]');
+    const r=await request('/api/cad/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      plan_name:el('planSelect')?.value||null,
+      controls,checkpoints,
+      planar_2d:true,
+      allow_similarity:el('cadAllowSimilarity').checked,
+      uncalibrated_drawing:el('cadUncalibrated').checked,
+    })});
+    lastCadReg=r;
+    el('cadRegResult').textContent=JSON.stringify(r,null,2);
+  }catch(e){el('cadRegResult').textContent=e.message;}
+};
+if(el('cadCompareBtn'))el('cadCompareBtn').onclick=async()=>{
+  try{
+    const cmp=await request('/api/cad/compare',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      plan_name:el('planSelect')?.value||null,
+      meters_per_unit:el('planScale')?.value?Number(el('planScale').value):null,
+      T_scan_cad:lastCadReg?.T_scan_cad||null,
+      lidar_floorplan_stem:el('cadCompareLidar')?.value||null,
+      roomplan_name:el('cadCompareRoomplan')?.value||null,
+      scene_name:el('cadCompareScene')?.value||null,
+    })});
+    window.setPlanComparison?.(cmp);
+    el('cadCmpStats').textContent=JSON.stringify(cmp.cad_to_lidar_vertex_discrepancy??cmp.layers,null,2);
+  }catch(e){el('cadCmpStats').textContent=e.message;}
+};
+async function valRefresh(){
+  try{
+    const items=await request('/api/validation/measurements');
+    el('valMeasurements').textContent=items.length?JSON.stringify(items,null,2):'No independent validation measurements saved.';
+  }catch(e){if(el('valMeasurements'))el('valMeasurements').textContent=e.message;}
+}
+if(el('valRefreshBtn'))el('valRefreshBtn').onclick=valRefresh;
+if(el('valAddBtn'))el('valAddBtn').onclick=async()=>{
+  try{
+    const t=el('valType').value, lbl=el('valLabel').value.trim(), refRaw=el('valRefInput').value.trim(), obsRaw=el('valObsInput').value.trim();
+    const body={type:t,label:lbl||t};
+    if(t==='surveyed_marker'||t==='independent_checkpoint'){
+      body.reference_xyz_m=refRaw.split(',').map(Number);
+      body.observed_xyz_m=obsRaw.split(',').map(Number);
+    }else if(t==='floor_elevation'){
+      body.reference_elevation_m=Number(refRaw);
+      body.observed_elevation_m=Number(obsRaw);
+    }else if(t==='laser_distance'){
+      body.measured_distance_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }else if(t==='scale_bar'){
+      body.reference_length_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }else{
+      body.measured_dimension_m=Number(refRaw);
+      body.reconstructed_value_m=Number(obsRaw);
+    }
+    await request('/api/validation/measurements',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    await valRefresh();
+  }catch(e){el('valReportOut').textContent=e.message;}
+};
+if(el('valReportBtn'))el('valReportBtn').onclick=async()=>{
+  try{
+    const rep=await request('/api/validation/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      network_job:el('valNetworkJob')?.value||null,
+      cad_registration:lastCadReg,
+    })});
+    el('valReportOut').textContent=JSON.stringify(rep,null,2);
+  }catch(e){el('valReportOut').textContent=e.message;}
+};
+
+async function hierRefresh(){
+  try{
+    const idx=await request('/api/hierarchy');
+    if(el('hierOut'))el('hierOut').textContent=JSON.stringify(idx,null,2);
+    const inv=await request('/api/inventory/config');
+    if(el('invMode'))el('invMode').value=inv.mode||'disabled';
+    if(el('invOut'))el('invOut').textContent=JSON.stringify(inv,null,2);
+  }catch(_){}
+}
+if(el('hierRefreshBtn'))el('hierRefreshBtn').onclick=hierRefresh;
+if(el('hierStreamBtn'))el('hierStreamBtn').onclick=async()=>{
+  try{
+    const res=await request('/api/hierarchy/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      building_uuid:el('hierBuildingUuid')?.value.trim()||null,
+      room_uuid:el('hierRoomUuid')?.value.trim()||null,
+      visible_only:true,
+    })});
+    el('hierOut').textContent=JSON.stringify(res,null,2);
+  }catch(e){el('hierOut').textContent=e.message;}
+};
+if(el('invSaveBtn'))el('invSaveBtn').onclick=async()=>{
+  try{
+    const mode=el('invMode').value, src=el('invSource').value.trim();
+    const res=await request('/api/inventory/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      enabled:mode!=='disabled',
+      mode,
+      snapshot_path:mode==='local_snapshot'?src:null,
+      http_url_template:mode==='http_configured'?src:null,
+    })});
+    el('invOut').textContent=JSON.stringify(res,null,2);
+  }catch(e){el('invOut').textContent=e.message;}
+};
+if(el('invLookupBtn'))el('invLookupBtn').onclick=async()=>{
+  try{
+    const iid=el('invLookupId').value.trim();
+    if(!iid)throw Error('Enter inventory ID');
+    el('invOut').textContent=JSON.stringify(await request('/api/inventory/lookup/'+encodeURIComponent(iid)),null,2);
+  }catch(e){el('invOut').textContent=e.message;}
+};
+
+if(el('batchImportBtn'))el('batchImportBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    const paths=(el('batchImportPaths').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+    const res=await request('/api/imports/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths})});
+    out.textContent=JSON.stringify(res,null,2);
+    await refresh();
+  }catch(e){out.textContent=e.message;}
+};
+if(el('watchedSaveBtn'))el('watchedSaveBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    const watched_dirs=(el('watchedDirsInput').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+    out.textContent=JSON.stringify(await request('/api/imports/watched',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({watched_dirs})}),null,2);
+  }catch(e){out.textContent=e.message;}
+};
+if(el('watchedScanBtn'))el('watchedScanBtn').onclick=async()=>{
+  const out=el('importReportOut');if(out)out.style.display='block';
+  try{
+    out.textContent=JSON.stringify(await request('/api/imports/scan',{method:'POST'}),null,2);
+    await refresh();
+  }catch(e){out.textContent=e.message;}
+};
+
+if(el('streamSsePx'))el('streamSsePx').onchange=()=>{if(window.setStreamSsePx)window.setStreamSsePx(el('streamSsePx').value);};
+if(el('streamBudgetMiB'))el('streamBudgetMiB').onchange=()=>{if(window.setStreamStreamingBudgetMiB)window.setStreamStreamingBudgetMiB(el('streamBudgetMiB').value);};
+if(el('presentationMode'))el('presentationMode').onchange=()=>{
+  const mode=el('presentationMode').value;
+  const out=el('scenePhase11Out');
+  if(out){out.style.display='block';out.textContent=mode==='splats'
+    ?'Presentation mode: Photorealistic visualization (experimental splats). Not metric ground truth — switch back to Metric reconstruction for measurements.'
+    :'Presentation mode: Metric reconstruction (archival SE(3) double-precision geometry).';}
+};
+if(el('sceneExportBtn'))el('sceneExportBtn').onclick=async()=>{
+  const out=el('scenePhase11Out');if(out)out.style.display='block';
+  try{
+    const sc=el('sceneSelect')?.value;
+    if(!sc)throw Error('Select a scene first');
+    const preset=el('sceneExportFormats')?.value||'all';
+    const formats=preset==='archival'?['e57','las','ply','obj','stl']
+      :preset==='visualization'?['glb','usdz','ogc_3dtiles','dxf_section','ifc']
+      :null;
+    const res=await request('/api/scenes/'+encodeURIComponent(sc)+'/export',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({formats})
+    });
+    out.textContent=JSON.stringify(res,null,2);
+  }catch(e){out.textContent=e.message;}
+};
+if(el('splatRefreshBtn'))el('splatRefreshBtn').onclick=async()=>{
+  const out=el('scenePhase11Out');if(out)out.style.display='block';
+  try{
+    out.textContent=JSON.stringify(await request('/api/experimental/splats'),null,2);
+  }catch(e){out.textContent=e.message;}
+};
+
+refresh();refreshResults();markerRefresh();photoRefresh();assetRefresh();capRefresh();fpRefresh();valRefresh();hierRefresh();refreshTransferStatus();refreshActiveJob();
+setInterval(()=>{if(document.visibilityState==='visible'){refresh(true);refreshTransferStatus();refreshActiveJob();}},2000);
 </script><script src="/studio-visual.js"></script><script src="/studio-scene.js"></script></html>

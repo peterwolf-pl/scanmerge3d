@@ -136,3 +136,79 @@ def test_room_geometry_pull_and_annotations_roundtrip(tmp_path):
         assert len(sc.get("/api/floorplans/demo/plan").json()["annotations"]) == 1
         dl = sc.delete(f"/api/floorplans/demo/annotations/{ann_id}", headers={"origin": "http://127.0.0.1:8765"})
         assert dl.status_code == 200 and dl.json()["remaining"] == 0
+
+
+def test_object_take_lan_sync_and_idempotent_reoffer(tmp_path):
+    import hashlib
+    import io
+    import plistlib
+    from uuid import uuid4
+    from PIL import Image
+    from scanmerge3d import object_take
+
+    ident = str(uuid4())
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(80, 120, 160)).save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+    exif_bytes = plistlib.dumps({"Make": "Apple"}, fmt=plistlib.FMT_BINARY)
+    take_bytes = json.dumps({
+        "session_id": ident,
+        "object_label": "Valve Assembly",
+        "created_at": "2026-12-10T12:00:00Z",
+        "device_model": "iPhone",
+        "os_version": "iOS 18",
+        "state": "finished",
+        "photo_count": 1,
+    }).encode()
+    photo_meta_bytes = json.dumps({
+        "file": f"photos/{ident}/photo_00000000.jpg",
+        "acquisition": "arkit_high_resolution_frame",
+        "timestamp_s": 1.25,
+        "rgb_width": 16,
+        "rgb_height": 16,
+        "intrinsics": [[10.0, 0.0, 8.0], [0.0, 10.0, 8.0], [0.0, 0.0, 1.0]],
+        "T_arkit_camera": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+    }).encode()
+
+    files = {
+        "take.json": take_bytes,
+        f"photos/{ident}/photo_00000000.jpg": jpg_bytes,
+        "metadata/photo_00000000/photo.json": photo_meta_bytes,
+        "metadata/photo_00000000/exif.plist": exif_bytes,
+    }
+    offer = {
+        "session_id": ident,
+        "files": [
+            {"path": k, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
+            for k, v in files.items()
+        ],
+    }
+    headers = {"authorization": "Bearer " + "o" * 32}
+
+    ws = tmp_path.resolve()
+    with TestClient(create_app(ws, "o" * 32)) as tc:
+        r0 = tc.post("/v1/object-take/offer", json=offer, headers=headers)
+        assert r0.status_code == 200
+        assert r0.json()["published"] is False
+        assert set(r0.json()["missing"]) == set(files)
+
+        for rel, content in files.items():
+            put_r = tc.put(f"/v1/object-take/{ident}/file/{rel}", content=content, headers=headers)
+            assert put_r.status_code == 200 and put_r.json()["verified"] is True
+
+        pub = tc.post(f"/v1/object-take/{ident}/publish", headers=headers)
+        assert pub.status_code == 200
+        assert pub.json()["published"] is True
+        assert pub.json()["count"] == 1
+
+        # Re-offering the same take is idempotent
+        r1 = tc.post("/v1/object-take/offer", json=offer, headers=headers)
+        assert r1.status_code == 200
+        assert r1.json()["published"] is True
+
+        st = tc.get("/v1/status", headers=headers).json()
+        assert ident in st["object_takes"]
+
+    inputs, warnings = object_take.catalog(ws)
+    assert warnings == []
+    assert any(item["folder"] == ident and item["label"] == "Valve Assembly" for item in inputs)
